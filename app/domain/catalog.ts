@@ -27,15 +27,6 @@ export function parseVariant(key: string) {
   const [arch, , linkage, license] = key.split("-");
   return { arch, linkage, license };
 }
-export function assetUrl(repo: string, tag: string, asset: Asset) {
-  return (
-    repo.replace(/\/+$/, "") +
-    "/releases/download/" +
-    encodeURIComponent(tag) +
-    "/" +
-    encodeURIComponent(asset.file)
-  );
-}
 export function formatSize(size: number) {
   return (size / 1048576).toFixed(1) + " MiB";
 }

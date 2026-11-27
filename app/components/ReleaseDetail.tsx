@@ -76,8 +76,6 @@ export function ReleaseDetail({
               key={d.kind}
               tooltip={optionMeaning(lang, d.kind)}
               asset={d.asset}
-              tag={entry.tag}
-              repo={repo}
               lang={lang}
             >
               {assetLabel(d.kind, lang, true)}
@@ -87,8 +85,6 @@ export function ReleaseDetail({
         <AssetInspector
           linkage={linkage}
           variant={v}
-          tag={entry.tag}
-          repo={repo}
           lang={lang}
           label={label}
           date={entry.date}

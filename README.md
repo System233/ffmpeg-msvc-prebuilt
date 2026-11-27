@@ -17,7 +17,7 @@ pnpm test:e2e
 pnpm exec tsx scripts/measure.ts
 ```
 
-Set BASE_URL to /ffmpeg-msvc-prebuilt/ for the GitHub Pages project subpath. Set VITE_SITE_URL and VITE_GITHUB_REPO_URL for a different deployment or repository. The build validates the complete snapshot, generates schema types, emits pages to build/client, and publishes the original data shards alongside HTML. The home page embeds only the initial release and compact variant choices; other versions are loaded from the deployed JSON shards on demand. LTS is read directly from the authoritative metadata, never inferred from version numbers. Use BUILD_DIR, PREVIEW_ROOT and PORT to isolate local build and test outputs.
+Set BASE_URL to /ffmpeg-msvc-prebuilt/ for the GitHub Pages project subpath. Set VITE_SITE_URL and VITE_GITHUB_REPO_URL for a different deployment or repository navigation. Asset downloads use the URL in the catalog directly. The build validates the complete snapshot, generates schema types, emits pages to build/client, and publishes the original data shards alongside HTML. The home page embeds only the initial release and compact variant choices; other versions are loaded from the deployed JSON shards on demand. LTS is read directly from the authoritative metadata, never inferred from version numbers. Use BUILD_DIR, PREVIEW_ROOT and PORT to isolate local build and test outputs.
 
 English pages without a language prefix and Chinese pages under /zh/ are prerendered. Historic /en/ URLs redirect to canonical English pages while preserving queries and fragments when JavaScript is enabled; legacy VitePress .html redirects are generated only from genuine migrated tags and refs.
 

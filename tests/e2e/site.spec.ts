@@ -1,10 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { allEntries, searchOptions } from "../../app/domain/catalog.server";
-import {
-  assetUrl,
-  legacyId,
-  defaultVersionOptions,
-} from "../../app/domain/catalog";
+import { legacyId, defaultVersionOptions } from "../../app/domain/catalog";
 const entries = allEntries();
 const stable = entries.find((e) => e.channel === "release")!;
 const legacy = entries.find((e) => e.channel === "release" && legacyId(e));
@@ -67,16 +63,7 @@ test("all assets have direct download hrefs in both languages' static HTML", asy
       const html = await response.text();
       for (const v of Object.values(e.variants))
         for (const a of [v.binary, v.develop, v.debug].filter(Boolean)) {
-          expect(html).toContain(
-            'href="' +
-              assetUrl(
-                process.env.VITE_GITHUB_REPO_URL ??
-                  "https://github.com/System233/ffmpeg-msvc-prebuilt",
-                e.tag,
-                a!,
-              ) +
-              '"',
-          );
+          expect(html).toContain('href="' + a!.url + '"');
         }
     }
 });

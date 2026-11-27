@@ -10,8 +10,6 @@ import { optionMeaning } from "../lib/option-copy";
 type Props = {
   variant: Variant;
   linkage: string;
-  tag: string;
-  repo: string;
   lang: Language;
   label: string;
   date: string;
@@ -20,8 +18,6 @@ type Props = {
 export function PackageDownloads({
   variant,
   linkage,
-  tag,
-  repo,
   lang,
   label,
   date,
@@ -38,8 +34,6 @@ export function PackageDownloads({
             secondary={d.kind !== "binary"}
             tooltip={optionMeaning(lang, d.kind)}
             asset={d.asset}
-            tag={tag}
-            repo={repo}
             lang={lang}
           >
             {assetLabel(d.kind, lang, true)}
@@ -48,8 +42,6 @@ export function PackageDownloads({
         <AssetInspector
           variant={variant}
           linkage={linkage}
-          tag={tag}
-          repo={repo}
           lang={lang}
           label={label}
           date={date}

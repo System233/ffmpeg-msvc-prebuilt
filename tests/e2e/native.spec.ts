@@ -10,7 +10,7 @@ test("dated batch order, explicit sparse selection, reused filename and lazy loa
   const first = page.locator("a.download-link").first();
   await expect(first).toHaveAttribute(
     "href",
-    /ffmpeg-9\.1-261125R10\/ffmpeg-9\.1_x64-windows-shared-lgpl-261125\.zip$/,
+    "https://downloads.example.com/artifacts/ffmpeg-9.1-261125R10/ffmpeg-9.1_x64-windows-shared-lgpl-261125.zip",
   );
   await page
     .getByRole("group", { name: "Architecture" })
@@ -79,6 +79,16 @@ test("native metadata inspector and legacy links", async ({ page }) => {
   await expect(d.getByText("2", { exact: true })).toBeVisible();
   await expect(d.getByText("2026-11-25", { exact: true })).toBeVisible();
   await d.getByRole("button", { name: "Debug", exact: true }).click();
+  await expect(
+    d.getByText(
+      "https://downloads.example.com/artifacts/ffmpeg-9.1-261125R10/ffmpeg-9.1_x64-windows-shared-lgpl-debug-261125.zip",
+      { exact: true },
+    ),
+  ).toBeVisible();
+  await expect(d.locator(".matching-binary")).toHaveAttribute(
+    "href",
+    "https://downloads.example.com/artifacts/ffmpeg-9.1-261125R10/ffmpeg-9.1_x64-windows-shared-lgpl-261125.zip",
+  );
   await expect(
     d.getByText(
       "Requires matching Binary. Extract both archives into the same directory.",

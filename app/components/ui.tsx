@@ -4,7 +4,7 @@ import { Check, Download, Copy, Info, X } from "lucide-react";
 import { useEffect, useRef, useState, useId } from "react";
 import type { ReactNode } from "react";
 import type { Asset, Variant } from "../domain/catalog";
-import { assetUrl, formatSize } from "../domain/catalog";
+import { formatSize } from "../domain/catalog";
 import { t, type Language } from "../i18n";
 import { describeAssets, type AssetKind } from "../domain/assets";
 import {
@@ -108,8 +108,6 @@ export function CopyButton({
 }
 export function AssetLink({
   asset,
-  tag,
-  repo,
   lang,
   children,
   primary = false,
@@ -117,8 +115,6 @@ export function AssetLink({
   tooltip,
 }: {
   asset: Asset;
-  tag: string;
-  repo: string;
   lang: Language;
   children?: ReactNode;
   primary?: boolean;
@@ -132,7 +128,7 @@ export function AssetLink({
           "download-link" +
           (primary ? " primary" : secondary ? " secondary" : "")
         }
-        href={assetUrl(repo, tag, asset)}
+        href={asset.url}
         title={tooltip ? undefined : asset.file}
       >
         <Download size={15} aria-hidden="true" />
@@ -147,8 +143,6 @@ type InfoProps = {
   linkage: string;
   initialKind?: AssetKind;
   variant: Variant;
-  tag: string;
-  repo: string;
   lang: Language;
   label: string;
   date: string;
@@ -157,8 +151,6 @@ export function AssetInspector({
   linkage,
   initialKind = "binary",
   variant,
-  tag,
-  repo,
   lang,
   label,
   date,
@@ -253,10 +245,7 @@ export function AssetInspector({
               <p className="muted">{assetDependency(selected, lang)}</p>
             )}
             {selected.requiresBinary && (
-              <a
-                className="matching-binary"
-                href={assetUrl(repo, tag, variant.binary)}
-              >
+              <a className="matching-binary" href={variant.binary.url}>
                 <Download size={15} aria-hidden="true" />
                 {t(lang, "ui.matchingBinary")}
               </a>
@@ -267,7 +256,7 @@ export function AssetInspector({
             {value(t(lang, "ui.filename"), asset.file, true)}
             {value(t(lang, "ui.size"), formatSize(asset.size))}
             {value("SHA-256", asset.sha256, true)}
-            {value(t(lang, "ui.downloadUrl"), assetUrl(repo, tag, asset), true)}
+            {value(t(lang, "ui.downloadUrl"), asset.url, true)}
             {variant.abi && value("ABI", variant.abi, true)}
             {variant.format !== undefined &&
               value(t(lang, "ui.packageFormat"), String(variant.format))}

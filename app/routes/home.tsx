@@ -38,8 +38,7 @@ export const meta = ({
   },
 ];
 export default function Home() {
-  const { options, search, initial, repo, faq } =
-      useLoaderData<typeof loader>(),
+  const { options, search, initial, faq } = useLoaderData<typeof loader>(),
     lang = language(useParams().lang);
   const [urlParams, setParams] = useSearchParams();
   const hydrated = useHydrated();
@@ -218,8 +217,6 @@ export default function Home() {
                   <PackageDownloads
                     variant={variant}
                     linkage={selection.linkage}
-                    tag={tag}
-                    repo={repo}
                     lang={lang}
                     label={
                       selection.arch.toUpperCase() +

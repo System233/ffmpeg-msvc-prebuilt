@@ -10,7 +10,6 @@ import {
   variantKey,
   parseVariant,
   getVariant,
-  assetUrl,
   formatSize,
   legacyId,
   selectVariant,
@@ -25,7 +24,12 @@ import {
 describe("catalog domain", () => {
   const entries = allEntries();
   it("distinguishes historical standalone Develop from Debug add-on", () => {
-    const binary = { file: "binary.zip", size: 1, sha256: "a".repeat(64) };
+    const binary = {
+      file: "binary.zip",
+      url: "https://example.com/binary.zip",
+      size: 1,
+      sha256: "a".repeat(64),
+    };
     expect(
       describeAssets(
         {
@@ -73,13 +77,7 @@ describe("catalog domain", () => {
         expect(getVariant(entry, arch, linkage, license)).toEqual(v);
         for (const a of [v.binary, v.develop, v.debug].filter(Boolean)) {
           expect(a!.sha256).toMatch(/^[0-9a-f]{64}$/);
-          expect(
-            assetUrl(
-              "https://github.com/System233/ffmpeg-msvc-prebuilt",
-              entry.tag,
-              a!,
-            ),
-          ).toContain("/releases/download/" + entry.tag + "/" + a!.file);
+          expect(new URL(a!.url).protocol).toBe("https:");
           expect(a!.size).toBeGreaterThan(0);
         }
       }
@@ -119,7 +117,12 @@ describe("catalog domain", () => {
 });
 
 describe("asset set validation", () => {
-  const binary = { file: "binary.zip", size: 1, sha256: "a".repeat(64) },
+  const binary = {
+      file: "binary.zip",
+      url: "https://example.com/binary.zip",
+      size: 1,
+      sha256: "a".repeat(64),
+    },
     develop = { ...binary, file: "develop.zip" },
     debug = { ...binary, file: "debug.zip" };
   const native = { binary, abi: "b".repeat(64) };

@@ -78,7 +78,7 @@ export function latest() {
   const initial = options[0]
     ? entries(options[0].shard).find((e) => e.tag === options[0].tag)
     : undefined;
-  return { options, search, initial, repo };
+  return { options, search, initial };
 }
 export function majorEntries(major: string) {
   return catalogSummary().releases.filter(

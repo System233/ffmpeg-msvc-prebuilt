@@ -13,6 +13,7 @@ const index: Index = {
 };
 const asset = (file: string, size = 1048576) => ({
   file,
+  url: "https://downloads.example.com/artifacts/" + encodeURIComponent(file),
   size,
   sha256: createHash("sha256").update(file).digest("hex"),
 });
@@ -145,6 +146,17 @@ const shards: Record<string, Shard> = {
     ],
   },
 };
+// The fixture deliberately uses a different origin and path from the website repository.
+for (const shard of Object.values(shards))
+  for (const release of shard.releases)
+    for (const variant of Object.values(release.variants))
+      for (const asset of [variant.binary, variant.develop, variant.debug])
+        if (asset)
+          asset.url =
+            "https://downloads.example.com/artifacts/" +
+            encodeURIComponent(release.tag) +
+            "/" +
+            encodeURIComponent(asset.file);
 writeFileSync(root + "/index.json", JSON.stringify(index));
 for (const [key, value] of Object.entries(shards))
   writeFileSync(root + "/" + key + ".json", JSON.stringify(value));
