@@ -148,8 +148,6 @@ def _resume_submitted_pr(pr: dict, incident: str, report: dict, base: str, *, ve
         raise ValueError("Auto-Heal PR summary exceeds size budget")
     if updated != original:
         write_pr_body(pr["number"], updated)
-    if report["source"].get("event") not in ("workflow_dispatch", "schedule", "pull_request"):
-        _ensure_auto_merge(view)
     return True
 
 
@@ -234,6 +232,8 @@ def deliver(report: dict, yaml: str, output: Path, audit_output: Path | None = N
         print("No authorized fix proposed; no GitHub mutation.")
         return
     approved = read_approved_audit(identity, audit_output or Path("audit-output"))
+    if report["source"].get("event") not in ("workflow_dispatch", "schedule", "pull_request"):
+        raise ValueError("Unsupported repair source event")
     base = identity["base_sha"]
     verified_tree = identity["candidate_tree"]
     audit_report = AuditReport(int(os.environ.get("GITHUB_RUN_ID", "0")),
@@ -322,20 +322,16 @@ def deliver(report: dict, yaml: str, output: Path, audit_output: Path | None = N
         git("worktree", "add", "--detach", str(workspace), base)
         try:
             round_no = next_round(previous_rounds[-1].number if previous_rounds else 0)
-            before = git("show", f"HEAD:ffmpeg/{yaml}.yaml", cwd=workspace)
             git("apply", "--index", "--check", str(patch_path.resolve()), cwd=workspace)
             git("apply", "--index", str(patch_path.resolve()), cwd=workspace)
             git("diff", "--cached", "--check", cwd=workspace)
             if git("write-tree", cwd=workspace) != verified_tree:
                 raise ValueError("Candidate patch tree differs from independent native verification")
             modified = changes(workspace)
-            if report["source"].get("event") in ("workflow_dispatch", "schedule", "pull_request"):
-                verified_paths = check_worktree(yaml, base, workspace)
-                paths = [path for _, path in modified]
-                if set(paths) != set(verified_paths):
-                    raise ValueError("Repair index does not equal verified scope")
-            else:
-                paths = validate_changes(yaml, modified, workspace, before=before)
+            verified_paths = check_worktree(yaml, base, workspace)
+            paths = [path for _, path in modified]
+            if set(paths) != set(verified_paths):
+                raise ValueError("Repair index does not equal verified scope")
             if paths != manifest.get("paths"):
                 raise ValueError("Applied changes do not match original manifest")
             check_modes(workspace)
@@ -395,8 +391,6 @@ def deliver(report: dict, yaml: str, output: Path, audit_output: Path | None = N
             raise RuntimeError("PR creation could not be verified")
         verify_pr(latest, branch)
         pr_history.publish_event(latest["number"], events[-1], previous_events)
-    if report["source"].get("event") not in ("workflow_dispatch", "schedule", "pull_request"):
-        _ensure_auto_merge(latest)
 
 
 def sync_status(report: dict) -> None:
@@ -480,6 +474,5 @@ def sync_status(report: dict) -> None:
     # Auto-merge. A successful CI sync resumes this final idempotent step.
     if report.get("automatic_version_pr") and not automatic_pr(fresh, github.repository()):
         return
-    if fresh.get("state") == "open" and (report.get("verified_version_ci") or
-            ("verified_version_ci" not in report and outcome == "success")):
+    if fresh.get("state") == "open" and report.get("verified_version_ci") is True:
         _ensure_auto_merge(fresh)

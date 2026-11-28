@@ -120,15 +120,11 @@ def plan_release(environ=None) -> dict:
                                     output=GENERATED_PORTS / "seed-plan.json",
                                     target_evidence=evidence / "targets", dependency_batches=dependency_batches)
         result["request"]["download_specs"] = downloads
-    result["seed_keys"] = keys
     result["request"]["vcpkg_tag"] = env["VCPKG_TAG"]
     seed_caches = {t: cache_request("seed", tag=env["VCPKG_TAG"], triplet=t, abi=abi)
                    for t, abi in keys.items()}
     download = (cache_request("downloads", tag=env["VCPKG_TAG"], download_specs=downloads,
                               recipe_hash=env["CACHE_RECIPE"]) if keys else {})
-    for job in result["jobs"]:
-        job["seed_key"] = seed_caches[job["triplet"]]["key"]
-    result["download_cache"] = download.get("key", "")
     # Runner paths are intentionally not part of the immutable release plan.
     write_json(Path("ffbuild-plan.json"), result)
     write_github_output(result, Path(env["GITHUB_OUTPUT"]))
@@ -160,13 +156,13 @@ def prepare_cache(triplet: str, expected: str, *, matched_key: str = "") -> str:
     if triplet == "arm-windows":
         patch_arm_sdk()
     refreshed = populate_cache(triplet=triplet, plan=plan, cache_dir=cache,
-                               prefer_cache=same_identity, evidence=Path("abi-evidence/seed-verified"))
+                               evidence=Path("abi-evidence/seed-verified"))
     prune_seed_cache(plan, cache)
-    if not refreshed:
-        return ""
-    if same_identity:
+    if not same_identity:
+        return key
+    if refreshed:
         return f"{key}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
-    return key
+    return ""
 
 
 def repair_cache_plan(triplets: list[str]) -> dict:
@@ -286,8 +282,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "repair-cache-plan":
         _cache_outputs(repair_cache_plan(json.loads(os.environ[args.triplets_env])))
     elif args.command == "submit-dependencies":
-        runtime = Path(os.environ.get("RUNNER_TEMP", str(Path(__file__).resolve().parents[2] / "_work"))) / "ffbuild"
-        submit_dependencies(vcpkg_root=Path(os.environ.get("VCPKG_ROOT", str(runtime / "vcpkg"))), triplet=args.triplet)
+        submit_dependencies(vcpkg_root=Path(os.environ["VCPKG_ROOT"]), triplet=args.triplet)
     elif args.command == "prepare-host":
         if args.triplet == "arm-windows":
             patch_arm_sdk()
@@ -302,9 +297,7 @@ def main(argv: list[str] | None = None) -> None:
         from .cache_guard import load_job, restore_dependencies
         from .port import ffmpeg_port_name
         from .versions import GENERATED_PORTS
-        from .native_abi import require_planned_abi
         job = load_job(args.job_env)
-        require_planned_abi(job)
         root = Path(os.environ["VCPKG_ROOT"])
         cache = args.cache_dir or Path(os.environ["FFBUILD_CACHE_DIR"])
         env = dict(os.environ, VCPKG_BINARY_SOURCES=f"clear;files,{cache.resolve()},read")

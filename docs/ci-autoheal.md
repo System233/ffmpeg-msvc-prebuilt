@@ -1,4 +1,4 @@
-# Multi-version FFmpeg CI Auto-Heal
+# FFmpeg CI Auto-Heal
 
 ## Scope and ownership
 
@@ -21,11 +21,11 @@ build script, third-party Port, data branch content, or another version YAML.
    native ffbuild-plan, exact matrix identity, vcpkg ABI, and build log artifacts.
    Artifacts include their exact run attempt in the names (e.g. `ffbuild-plan-a2`
    and `build-logs-a2-8.1.1-<variant-id>`) to prevent cross-attempt confusion.
-   It produces autoheal-triage.json and a matrix of eligible version incidents.
+   It produces autoheal-triage.json and at most one eligible repair target.
 3. Triage does not guess missing plan or artifact identities. Shared Plan,
    Download, Prepare/Seed, ABI, Runner, Package, and Publish failures are
    diagnosed, not sent to the source repair agent.
-4. Eligible versions run as separate Repair matrix jobs (parallelism at most 2).
+4. The eligible single-version target runs in one Repair job.
    A Windows 2022 worker restores the exact dependency Seed and pinned source,
    then runs Pi with native FFmpeg/Tester build access. The supervisor rebuilds
    each chosen representative from a clean install root before committing.
@@ -67,7 +67,7 @@ The report schema (version 1) contains:
 - source: run_id, run_attempt, head_sha, event, branch, conclusion, URL;
 - groups: YAML, phase, classification, repairable decision, signature, jobs;
 - per job: GitHub job ID, native variant ID, triplet, native ABI, exact artifact;
-- additional nonrepairable diagnostic jobs and an eligible Repair matrix.
+- additional nonrepairable diagnostic jobs and the eligible single Repair target (or an empty target).
 
 A run attempt is different from a Pi invocation and from a Repair round.
 The JSON record must always match the authenticated GitHub API source.

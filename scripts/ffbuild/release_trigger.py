@@ -137,10 +137,6 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
     requested = environ.get("TARGET_VERSION", "")
     validation = environ.get("VALIDATION_ONLY", "").lower() == "true"
     skip = environ.get("SKIP_PUBLISH", "").lower() == "true"
-    history = environ.get("REQUESTED_HISTORY", "").lower() == "true"
-    shards = environ.get("REQUESTED_SHARDS", "1") or "1"
-    if history:
-        raise ValueError("History-wide builds are prohibited")
     event_name = environ.get("GITHUB_EVENT_NAME")
     target_arch = environ.get("TARGET_ARCH", "")
     target_license = environ.get("TARGET_LICENSE", "")
@@ -157,10 +153,9 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
     if (target_arch or target_license) and not manual_validation:
         raise ValueError("Selective targets are allowed only for explicit manual validation")
     if production or manual_validation:
-        if (shards != "1" or (environ.get("REQUESTED_SHARD_INDEX") or "0") != "0" or
-                (production and (validation or skip or
-                    environ.get("REQUESTED_FORCE", "").lower() == "true" or
-                    environ.get("SKIP_RELEASE", "").lower() == "true"))):
+        if production and (validation or skip or
+                environ.get("REQUESTED_FORCE", "").lower() == "true" or
+                environ.get("SKIP_RELEASE", "").lower() == "true"):
             raise ValueError("Production requires the complete single-version publication scope")
         version = version_name(requested)
         if event_name == "schedule" and version != "master":
@@ -184,7 +179,7 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
     if environ.get("GITHUB_EVENT_NAME") == "pull_request":
         pr = payload["pull_request"]
         selected = automatic_pr(pr, environ["GITHUB_REPOSITORY"])
-        if not selected or selected[0] != requested or shards != "1":
+        if not selected or selected[0] != requested:
             raise ValueError("Unauthorized automatic PR build target")
         # Recheck scope against the actual merge candidate, not just the head.
         from .autoheal.scope import check_pr

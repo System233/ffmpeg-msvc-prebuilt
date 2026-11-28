@@ -368,6 +368,55 @@ class DatedPublication(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Public license evidence differs from original audit"):
                 publish(artifacts_dir=output, data_dir=root / "unused", dry_run=True)
 
+    def test_distribution_hashes_and_audit_are_verified_once_per_variant(self):
+        from collections import Counter
+        from ffbuild import publication
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            for linkage in ("static","shared"):
+                output=root/linkage/"assets"
+                record=package_variant(make_variant(root/linkage/"build","2026-11-25",
+                    "x64-windows",linkage,b"license fixture"),output)
+                actual=publication._digest
+                calls=Counter()
+                def counted(path):
+                    calls[path.name]+=1
+                    return actual(path)
+                with patch.object(publication,"_digest",side_effect=counted), \
+                     patch.object(publication,"distribution_evidence",wraps=publication.distribution_evidence) as evidence:
+                    self.assertEqual(["ffmpeg-9.1-261125"],publish(artifacts_dir=output,data_dir=root/"unused",dry_run=True))
+                self.assertEqual({name:1 for name in [audit_name(record),*(asset["file"] for asset in record["assets"].values())]},dict(calls))
+                evidence.assert_called_once()
+
+    def test_debug_public_license_must_equal_audited_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            output=root/"assets"
+            record=package_variant(make_variant(root/"build","2026-11-25",
+                "x64-windows","shared",b"license fixture"),output)
+            debug=output/record["assets"]["debug"]["file"]
+            audit=output/audit_name(record)
+            def rewrite(path, transform):
+                replacement=path.with_suffix(".replacement.zip")
+                with zipfile.ZipFile(path) as original,zipfile.ZipFile(replacement,"w") as target:
+                    for name in original.namelist():
+                        target.writestr(name,transform(name,original.read(name)))
+                replacement.replace(path)
+            rewrite(debug,lambda name,raw: b"different license" if name=="LICENSE.txt" else raw)
+            record["assets"]["debug"].update(size=debug.stat().st_size,
+                digest="sha256:"+hashlib.sha256(debug.read_bytes()).hexdigest())
+            def bind(name,raw):
+                if name!="metadata/BUILD_PROVENANCE.json":
+                    return raw
+                provenance=json.loads(raw)
+                provenance["assets"]=record["assets"]
+                return json.dumps(provenance).encode()
+            rewrite(audit,bind)
+            record["compliance"]["audit_sha256"]=hashlib.sha256(audit.read_bytes()).hexdigest()
+            next(output.glob("*.var.yaml")).write_text(yaml.safe_dump(record),encoding="utf8")
+            with self.assertRaisesRegex(ValueError,"inconsistent compliance files"):
+                publish(artifacts_dir=output,data_dir=root/"unused",dry_run=True)
+
     def test_reject_other_share_namespace(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

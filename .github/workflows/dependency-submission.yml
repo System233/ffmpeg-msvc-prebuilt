@@ -8,6 +8,12 @@ on:
       - ports/**
       - ffmpeg/**
       - triplets/**
+      - scripts/ffbuild/**
+      - scripts/ffvcpkg/**
+      - requirements.txt
+      - pyproject.toml
+      - .github/actions/setup-vcpkg/**
+      - .github/actions/vcpkg-bootstrap/**
       - .github/ci.env
       - .github/workflows/build-release.yml
   schedule:

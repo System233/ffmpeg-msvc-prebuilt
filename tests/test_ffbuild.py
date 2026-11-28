@@ -14,7 +14,7 @@ import yaml
 
 from ffbuild.dependencies import overlay_port_names
 from ffbuild.publication import publish
-from ffbuild.planner import impacted_versions, write_github_output
+from ffbuild.planner import write_github_output
 from ffbuild.targets import Target
 from ffbuild.versions import ROOT, dependency_names, spec_files
 
@@ -83,29 +83,9 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(16, len({job["id"] for job in result["jobs"]}))
         self.assertTrue(all(job["package"].startswith("ffmpeg[") for job in result["jobs"]))
 
-    def test_changed_lame_port_impacts_all_consumer_versions(self):
-        candidates = ["3.4.14", "8.1.3", "9.1"]
-        self.assertEqual(
-            candidates,
-            impacted_versions({"ports/mp3lame/disable-mpglib.patch"}, candidates),
-        )
-
-    def test_unrelated_ports_and_patches_not_selected(self):
-        candidates = ["3.4.14", "8.1.3", "9.1"]
-        self.assertEqual(
-            [], impacted_versions({"ports/unrelated/portfile.cmake"}, candidates),
-        )
-        self.assertEqual(
-            ["8.1.3"],
-            impacted_versions({"patches/8.x/0004-dependencies-8.1.patch"}, candidates),
-        )
-
-    def test_config_parent_changes_are_detected(self):
+    def test_config_inheritance(self):
         self.assertIn("ffmpeg/8.1.yaml", spec_files("8.1.3"))
         self.assertIn("ffmpeg/base.yaml", spec_files("8.1.3"))
-        self.assertEqual(
-            ["8.1.3"], impacted_versions({"ffmpeg/8.1.yaml"}, ["3.4.14", "8.1.3"]),
-        )
 
     def test_lame_is_reachable_for_lgpl_build(self):
         dependencies = dependency_names("8.1.3", "lgpl")

@@ -24,8 +24,6 @@ runs:
   using: composite
   steps:
     - uses: ./.github/actions/setup-python
-      with:
-        requirements: requirements.txt
     - name: Configure native CI environment
       id: config
       shell: pwsh

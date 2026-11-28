@@ -102,28 +102,39 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Check consolidated dependency source cache
+        id: download-lookup
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
+          key: ${{ needs.plan.outputs.download_key }}
+          lookup-only: true
       - uses: actions/checkout@v6
+        if: steps.download-lookup.outputs.cache-hit != 'true'
       - uses: ./.github/actions/setup-vcpkg
+        if: steps.download-lookup.outputs.cache-hit != 'true'
         id: config
       - uses: actions/download-artifact@v8
+        if: steps.download-lookup.outputs.cache-hit != 'true'
         with:
           name: ffbuild-generated-ports-a${{ needs.plan.outputs.plan_attempt }}
           path: _work/ffbuild/generated-ports
       - name: Restore dependency source downloads
+        if: steps.download-lookup.outputs.cache-hit != 'true'
         id: download-cache
         uses: actions/cache/restore@v5
         with:
-          path: ${{ steps.config.outputs.downloads_dir }}
+          path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
           key: ${{ needs.plan.outputs.download_key }}
           restore-keys: ${{ needs.plan.outputs.download_prefix }}
       - name: Download sources once for all Triplets
-        if: steps.download-cache.outputs.cache-hit != 'true'
+        if: steps.download-lookup.outputs.cache-hit != 'true' && steps.download-cache.outputs.cache-hit != 'true'
         run: python -m ffbuild.ci download
       - name: Save consolidated dependency source downloads
-        if: steps.download-cache.outputs.cache-hit != 'true'
+        if: steps.download-lookup.outputs.cache-hit != 'true' && steps.download-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
-          path: ${{ steps.config.outputs.downloads_dir }}
+          path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
           key: ${{ needs.plan.outputs.download_key }}
 
   prepare:
@@ -152,7 +163,6 @@ jobs:
         with:
           path: ${{ steps.config.outputs.downloads_dir }}
           key: ${{ needs.plan.outputs.download_key }}
-          fail-on-cache-miss: true
       - name: Restore previously prebuilt dependency binaries
         id: seed-cache
         uses: actions/cache/restore@v5
@@ -175,6 +185,15 @@ jobs:
           path: abi-evidence/
           retention-days: 7
           if-no-files-found: ignore
+      - name: Upload verified dependency Seed for this plan
+        uses: actions/upload-artifact@v6
+        with:
+          name: ffbuild-seed-a${{ needs.plan.outputs.plan_attempt }}-${{ matrix.triplet }}
+          path: ${{ steps.config.outputs.cache_dir }}/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 5
+          overwrite: true
       - name: Save completed shared dependency cache
         if: steps.prepare-cache.outputs.save_key != ''
         uses: actions/cache/save@v5
@@ -218,17 +237,12 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: ${{ steps.config.outputs.downloads_dir }}
-          key: ${{ needs.plan.outputs.download_key }}
-          fail-on-cache-miss: true
+          key: ${{ (matrix.triplet == 'x64-windows' && matrix.license == 'lgpl' && matrix.linkage == 'shared') && format('{0}-e2e-miss-{1}', needs.plan.outputs.download_key, github.run_id) || needs.plan.outputs.download_key }}
       - name: Restore centrally prebuilt dependencies
-        uses: actions/cache/restore@v5
+        uses: actions/download-artifact@v8
         with:
+          name: ffbuild-seed-a${{ needs.plan.outputs.plan_attempt }}-${{ matrix.triplet }}
           path: ${{ steps.config.outputs.cache_dir }}
-          key: ${{ matrix.seed_key }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            ${{ matrix.seed_key }}-
-            ${{ matrix.seed_key }}
-          fail-on-cache-miss: true
       - name: Prepare architecture-specific MSVC host
         run: python -m ffbuild.ci prepare-host --triplet "${{ matrix.triplet }}"
       - name: Require exact third-party binary cache coverage

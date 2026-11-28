@@ -157,8 +157,9 @@ CI's work order is:
    selection workaround is applied **before** the ABI scan, matching Prepare
    and Build runners so the planned compiler ABI does not depend on a different
    SDK selection.
-2. `download` restores a shared vcpkg downloads cache, or runs `ffbuild.ci download` across all configured Triplets and
-   saves the consolidated downloads. Previously published download caches are
+2. `download` checks for an exact shared vcpkg downloads cache without transferring it.
+   On a miss it restores the previous cache, runs `ffbuild.ci download` across all configured Triplets,
+   and saves the consolidated downloads. Previously published download caches are
    used as fallback sources. Download-only execution resolves package specs,
    not binary ABI equality across runners.
 3. `prepare` runs once per **needed Triplet**, restoring a prior binary Seed
@@ -171,9 +172,14 @@ CI's work order is:
    After verification,
    unneeded vcpkg ABI archives from earlier current-namespace plans are removed only from
    the dedicated CI cache; local and shared repair caches are not pruned.
-4. Each `build` Worker restores the shared source downloads and the **exact
-   same completed Seed ABI identity, read-only from GitHub Actions**. A missing cache fails the job instead of silently
-   rebuilding all dependencies independently. The worker vcpkg binary source
+   Prepare uploads the verified archive set once per needed Triplet as an
+   attempt-bound artifact (five-day retention, matching generated Ports).
+   The persistent binary cache is only an accelerator for future Prepare runs.
+4. Each `build` Worker downloads the exact Plan's verified Seed artifact,
+   independently of eviction of persistent caches. Source downloads are an
+   optional accelerator: vcpkg downloads missing sources and pinned tools as needed.
+   Missing Seed artifacts or external binary ABIs fail the job rather than
+   rebuilding dependencies independently. The worker vcpkg binary source
    itself is `read` rather than `readwrite`, preventing redundant FFmpeg ZIP
    writes on a space-constrained Windows Runner. **Before building, the Worker
    queries vcpkg's native ABI graph including the FFmpeg Consumer Tester and
@@ -191,8 +197,8 @@ It excludes FFmpeg, Tester, dependency grouping labels and any virtual Port.
 Each incompatible native dependency batch is recovered independently; successful batches are not restarted. GitHub cache entries cannot be overwritten. If an existing cache for the exact
 ABI identity cannot be restored but native population succeeds, Prepare saves
 a replacement under the same ABI key with a run/attempt suffix. Restore prefers
-that generation before the canonical key. Healthy cache hits never create a
-new generation; Workers cannot fall back to a different ABI identity.
+that generation before the canonical key. Healthy cache hits never create a new persistent generation. Workers use
+only the verified Seed artifact for their Plan and Triplet.
 The dependency plan retains package names and specs for diagnostics and
 execution, not as additional cache-key inputs. Source download cache identity
 uses the union of native external specs and dependency recipe files, not
@@ -215,17 +221,16 @@ tests. The matrix is the Cartesian product of the declared axes.
 `setup-vcpkg` initializes the Python and vcpkg environment once per native
 Runner. The CI Plan command generates the complete immutable release plan,
 native Seed plans, and cache identities. The Download and Prepare jobs
-consume that plan. Exact Worker restores use the official GitHub cache
-Action directly. Download, Prepare and Auto-Heal also use the official
-cache restore Action, with incremental reuse restricted to their current
-cache namespace and matching vcpkg version.
+consume that plan. Prepare hands the verified Seed to Workers via native
+artifact upload/download. Download, Prepare and Auto-Heal use the official
+cache restore Action for persistent incremental reuse, restricted to their
+current cache namespace and matching vcpkg version.
 Auto-Heal restores only the incident Triplets with the same cache action;
 four positional restore slots cover the supported Windows architectures.
 Native ABI validation and final cache-only verification still fail closed.
 Dependency submission uses one Windows Runner, one source snapshot and
 one generated Port set across all configured Triplets.
-Local Python bootstrap requires VCPKG_TAG or an explicit tag if vcpkg is
-not installed. All native install modes consume VCPKG_INSTALL_OPTIONS
+Local tooling requires an already bootstrapped vcpkg installation. All native install modes consume VCPKG_INSTALL_OPTIONS
 and reject configuration that omits VCPKG_FORCE_DOWNLOADED_BINARIES=1 or the mandatory
 --x-abi-tools-use-exact-versions guard.
 The setup action also preserves PYTHONIOENCODING=utf-8. Its `install --dry-run` command supports

@@ -44,11 +44,7 @@ class DependencyCacheGateTests(unittest.TestCase):
             cache = Path(tmp)
             for abi in ("c" * 64, "d" * 64):
                 cache_archive(cache, abi).write_bytes(b"vcpkg zip")
-            with mock.patch("ffbuild.cache_guard.native_abi_query", return_value=GRAPH) as native:
-                self.assertEqual(2, verify_dependency_cache(JOB, cache))
-                native.assert_called_once_with(
-                    [JOB["package"], JOB["tester_port"]], "x64-windows",
-                    port_overlay=ROOT / "_work/ffbuild/generated-ports/ffmpeg-8-1-3")
+            self.assertEqual(2, verify_dependency_cache(JOB, cache, abi_map=GRAPH))
             self.assertFalse(cache_archive(cache, "a" * 64).exists())
             self.assertFalse(cache_archive(cache, "b" * 64).exists())
 
@@ -68,35 +64,31 @@ class DependencyCacheGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp)
             cache_archive(cache, "c" * 64).write_bytes(b"vcpkg zip")
-            with mock.patch("ffbuild.cache_guard.native_abi_query", return_value=GRAPH):
-                with self.assertRaisesRegex(RuntimeError, "1/2.*mp3lame"):
-                    verify_dependency_cache(JOB, cache)
+            with self.assertRaisesRegex(RuntimeError, "1/2.*mp3lame"):
+                verify_dependency_cache(JOB, cache, abi_map=GRAPH)
 
     def test_zero_byte_cached_package_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp)
             cache_archive(cache, "c" * 64).write_bytes(b"")
             cache_archive(cache, "d" * 64).write_bytes(b"vcpkg zip")
-            with mock.patch("ffbuild.cache_guard.native_abi_query", return_value=GRAPH):
-                with self.assertRaisesRegex(RuntimeError, "libilbc"):
-                    verify_dependency_cache(JOB, cache)
+            with self.assertRaisesRegex(RuntimeError, "libilbc"):
+                verify_dependency_cache(JOB, cache, abi_map=GRAPH)
 
     def test_missing_target_or_tester_is_not_a_valid_graph(self):
         with tempfile.TemporaryDirectory() as tmp:
             for missing in (JOB["port"], JOB["tester_port"]):
                 graph = {name: abi for name, abi in GRAPH.items()
                          if not name.startswith(missing + "_")}
-                with mock.patch("ffbuild.cache_guard.native_abi_query", return_value=graph):
-                    with self.assertRaisesRegex(RuntimeError, "missing selected FFmpeg/Tester"):
-                        verify_dependency_cache(JOB, Path(tmp))
+                with self.assertRaisesRegex(RuntimeError, "missing selected FFmpeg/Tester"):
+                    verify_dependency_cache(JOB, Path(tmp), abi_map=graph)
 
     def test_empty_dependency_graph_must_not_pass(self):
         graph = {name: abi for name, abi in GRAPH.items()
                  if name.startswith(("ffmpeg_", "ffmpeg-tester_"))}
         with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch("ffbuild.cache_guard.native_abi_query", return_value=graph):
-                with self.assertRaisesRegex(RuntimeError, "external dependency graph"):
-                    verify_dependency_cache(JOB, Path(tmp))
+            with self.assertRaisesRegex(RuntimeError, "external dependency graph"):
+                verify_dependency_cache(JOB, Path(tmp), abi_map=graph)
 
     def test_actual_dependency_recompilation_is_rejected_after_build(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -116,11 +108,11 @@ class DependencyCacheGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.dict(os.environ, {}, clear=True):
                 with self.assertRaisesRegex(ValueError, "Missing CI job"):
-                    verify_dependency_cache(load_job("FFBUILD_JOB"), Path(tmp))
+                    verify_dependency_cache(load_job("FFBUILD_JOB"), Path(tmp), abi_map=GRAPH)
             with mock.patch.dict(os.environ, {"FFBUILD_JOB": json.dumps(JOB)}):
                 with mock.patch("ffbuild.cache_guard.native_abi_query", return_value=GRAPH):
                     with self.assertRaisesRegex(RuntimeError, "incomplete"):
-                        verify_dependency_cache(load_job("FFBUILD_JOB"), Path(tmp))
+                        verify_dependency_cache(load_job("FFBUILD_JOB"), Path(tmp), abi_map=GRAPH)
 
     def test_planned_restore_rejects_missing_abi_before_native_resolution(self):
         from ffbuild.cache_guard import restore_dependencies

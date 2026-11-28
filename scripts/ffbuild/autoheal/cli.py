@@ -58,9 +58,6 @@ def build_parser() -> argparse.ArgumentParser:
     deliver.add_argument("--yaml", required=True)
     deliver.add_argument("--output", type=Path, default=Path("repair-output"))
     deliver.add_argument("--audit-output", type=Path, default=Path("audit-output"))
-    impacts = commands.add_parser("impacts-master", help="Does a PR affect the master YAML?")
-    impacts.add_argument("--base", required=True)
-    impacts.add_argument("--head", required=True)
     check = commands.add_parser("check-pr", help="Validate a bot PR total file scope")
     check.add_argument("--yaml", required=True)
     check.add_argument("--base", required=True)
@@ -81,19 +78,14 @@ def main(argv: list[str] | None = None) -> None:
             if not path:
                 raise ValueError("GITHUB_OUTPUT is required")
             with open(path, "a", encoding="utf-8") as output:
-                output.write("matrix=" + json.dumps(report["repair_matrix"], separators=(",", ":")) + "\n")
-                output.write("has_repairs=" + str(bool(report["repair_matrix"])).lower() + "\n")
+                output.write("repair_target=" + report["repair_target"] + "\n")
                 bot = (report["pr"] if report.get("pr") and
                        report["pr"]["author"] == "ffmpeg-dev[bot]" and
                        report.get("automatic_version_pr") else None)
                 output.write("bot_pr=" + str(bot["number"] if bot else "") + "\n")
-                output.write("bot_branch=" + (bot["head"] if bot else "") + "\n")
                 output.write("bot_target=" + ((bot["head"].split("/")[1] if bot["head"].startswith("autoheal/") else bot["head"].removeprefix("auto/ffmpeg-")) if bot else "") + "\n")
-        print(json.dumps({"groups": len(report["groups"]), "repairable": len(report["repair_matrix"]),
+        print(json.dumps({"groups": len(report["groups"]), "repairable": int(bool(report["repair_target"])),
                           "run_id": args.run_id}))
-    elif args.action == "impacts-master":
-        from ..planner import changed_paths, impacted_versions
-        print(str(bool(impacted_versions(changed_paths(args.base, args.head), ["master"]))).lower())
     elif args.action == "check-worktree":
         from .scope import check_worktree
         from ..versions import ROOT

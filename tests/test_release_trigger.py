@@ -100,7 +100,6 @@ class TriggerTests(unittest.TestCase):
             self.assertEqual("8.1.3", selected["version"])
             for extra in ({"GITHUB_REF": "refs/tags/ffmpeg-8.1.3-261125"},
                           {"GITHUB_REF": "refs/heads/feature"}, {"GITHUB_EVENT_NAME": "push"},
-                          {"REQUESTED_SHARDS": "2"}, {"REQUESTED_SHARD_INDEX": "1"},
                           {"TARGET_VERSION": "7.1"}, {"REQUESTED_FORCE":"true"},
                           {"GITHUB_EVENT_NAME": "schedule"}):
                 with self.assertRaises(ValueError):

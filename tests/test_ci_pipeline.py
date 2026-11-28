@@ -57,7 +57,6 @@ class ReleasePlan(unittest.TestCase):
                 self.assertEqual(PIN,result["request"]["seed_master"])
                 self.assertEqual(2,result["request"]["plan_attempt"])
                 self.assertEqual("f"*64,result["request"]["download_specs"])
-                self.assertEqual("ffbuild-downloads-2031.02.03-"+"f"*64+"-"+"c"*64,result["download_cache"])
                 outputs=dict(line.split("=",1) for line in (root/"output").read_text().splitlines())
                 self.assertEqual(result["jobs"],json.loads(outputs["matrix"]))
                 prepare=json.loads(outputs["prepare_matrix"])
@@ -66,8 +65,11 @@ class ReleasePlan(unittest.TestCase):
                 self.assertEqual({"triplet","abi","seed_key","prefix"},set(prepare[0]))
                 self.assertEqual("ffbuild-downloads-2031.02.03-",outputs["download_prefix"])
                 self.assertEqual("ffbuild-seed-2031.02.03-x64-windows-"+"a"*64,prepare[0]["seed_key"])
-                self.assertTrue(all(j["seed_key"]==prepare[0]["seed_key"] for j in result["jobs"]))
-                self.assertEqual(result["download_cache"],outputs["download_key"])
+                self.assertTrue(all("seed_key" not in j for j in result["jobs"]))
+                self.assertEqual("ffbuild-downloads-2031.02.03-"+"f"*64+"-"+"c"*64,outputs["download_key"])
+                self.assertNotIn("matrix",result)
+                self.assertNotIn("seed_keys",result)
+                self.assertNotIn("download_cache",result)
                 self.assertEqual("2",outputs["plan_attempt"])
                 self.assertNotIn("seed_keys",outputs)
                 self.assertNotIn("download_specs",outputs)
@@ -103,10 +105,9 @@ class ReleasePlan(unittest.TestCase):
                 self.assertNotIn("seed_master",result["request"])
                 self.assertFalse(result["publication_required"])
                 self.assertEqual([],result["jobs"])
-                self.assertEqual({},result["seed_keys"])
-                self.assertEqual("",result["download_cache"])
                 outputs=dict(line.split("=",1) for line in (root/"output").read_text().splitlines())
                 self.assertEqual([],json.loads(outputs["prepare_matrix"]))
+                self.assertEqual("",outputs["download_key"])
                 self.assertEqual("false",outputs["publication_required"])
 
     def test_incomplete_native_matrix_never_emits_plan_or_cache_keys(self):
@@ -141,13 +142,14 @@ class CacheExecution(unittest.TestCase):
         for matched,refreshed,expected in (
             (base,False,""),(base+"-11-1",False,""),
             ("",True,base),("ffbuild-seed-2031.02.03-x64-windows-"+"b"*64,True,base),
+            ("ffbuild-seed-2031.02.03-x64-windows-"+"b"*64,False,base),
             (base,True,base+"-12-3"),(base+"-11-1",True,base+"-12-3")):
             with self.subTest(matched=matched,refreshed=refreshed),patch.dict(os.environ,env), \
                  patch("ffbuild.seed.load_seed_plan",return_value={"key":"a"*64}), \
                  patch("ffbuild.seed.populate_cache",return_value=refreshed) as populate, \
                  patch("ffbuild.seed.prune_seed_cache") as prune:
                 self.assertEqual(expected,ci.prepare_cache("x64-windows","a"*64,matched_key=matched))
-                self.assertEqual(matched==base or matched.startswith(base+"-"),populate.call_args.kwargs["prefer_cache"])
+                self.assertNotIn("prefer_cache",populate.call_args.kwargs)
                 prune.assert_called_once()
         with patch.dict(os.environ,env), \
              patch("ffbuild.seed.load_seed_plan",return_value={"key":"a"*64}), \
@@ -157,20 +159,40 @@ class CacheExecution(unittest.TestCase):
                 ci.prepare_cache("x64-windows","a"*64,matched_key=base)
             prune.assert_not_called()
 
-    def test_worker_and_prepare_prefer_repaired_same_abi_without_cross_abi_fallback(self):
+    def test_worker_uses_verified_run_artifact_even_if_persistent_cache_evicted(self):
         import yaml
         from ffbuild.versions import ROOT
         jobs=yaml.safe_load((ROOT/".github/workflows/build-release.yml").read_text(encoding="utf8"))["jobs"]
-        prepare=next(s for s in jobs["prepare"]["steps"] if s.get("id")=="seed-cache")
-        worker=next(s for s in jobs["build"]["steps"] if s.get("name")=="Restore centrally prebuilt dependencies")
-        p=prepare["with"];w=worker["with"]
-        self.assertEqual(p["key"],w["key"])
-        self.assertEqual(p["restore-keys"].splitlines()[:2],w["restore-keys"].splitlines())
-        self.assertIn("matrix.prefix",p["restore-keys"])
-        self.assertNotIn("matrix.prefix",w["restore-keys"])
-        save=next(s for s in jobs["prepare"]["steps"] if s.get("name")=="Save completed shared dependency cache")
+        prepare=jobs["prepare"]["steps"]
+        worker=jobs["build"]["steps"]
+        seed=next(s for s in prepare if s.get("id")=="seed-cache")
+        self.assertIn("matrix.prefix",seed["with"]["restore-keys"])
+        save=next(s for s in prepare if s.get("name")=="Save completed shared dependency cache")
         self.assertIn("steps.prepare-cache.outputs.save_key",save["if"])
-        self.assertIn("steps.prepare-cache.outputs.save_key",save["with"]["key"])
+        upload=next(s for s in prepare if s.get("name")=="Upload verified dependency Seed for this plan")
+        restore=next(s for s in worker if s.get("name")=="Restore centrally prebuilt dependencies")
+        self.assertTrue(restore["uses"].startswith("actions/download-artifact@"))
+        self.assertEqual(upload["with"]["name"],restore["with"]["name"])
+        self.assertIn("needs.plan.outputs.plan_attempt",restore["with"]["name"])
+        self.assertIn("matrix.triplet",restore["with"]["name"])
+        self.assertEqual("error",upload["with"]["if-no-files-found"])
+        self.assertTrue(upload["with"]["overwrite"])
+        self.assertNotIn("if",upload)
+        self.assertLess(prepare.index(next(s for s in prepare if s.get("id")=="prepare-cache")),prepare.index(upload))
+        self.assertLess(worker.index(restore),worker.index(next(s for s in worker if s.get("name")=="Require exact third-party binary cache coverage")))
+
+    def test_download_lookup_skips_transfer_and_bootstrap_on_exact_hit(self):
+        import yaml
+        from ffbuild.versions import ROOT
+        steps=yaml.safe_load((ROOT/".github/workflows/build-release.yml").read_text(encoding="utf8"))["jobs"]["download"]["steps"]
+        lookup=next(s for s in steps if s.get("id")=="download-lookup")
+        restore=next(s for s in steps if s.get("id")=="download-cache")
+        self.assertTrue(lookup["with"]["lookup-only"])
+        self.assertNotIn("restore-keys",lookup["with"])
+        self.assertEqual(lookup["with"]["path"],restore["with"]["path"])
+        self.assertEqual(lookup["with"]["key"],restore["with"]["key"])
+        for step in steps[steps.index(lookup)+1:]:
+            self.assertIn("steps.download-lookup.outputs.cache-hit != 'true'",step["if"])
 
     def test_download_uses_all_configured_architectures_without_build(self):
         with patch.dict(os.environ,{"TRIPLETS":"x64-windows arm64-windows"}), \
@@ -213,7 +235,7 @@ class CurrentCIContract(unittest.TestCase):
             for job in ([doc["runs"]] if path.name=="action.yml" else doc["jobs"].values()):
                 for step in job.get("steps",[]):
                     if step.get("uses","").startswith("actions/cache/restore@"):
-                        self.assertLessEqual(set(step["with"]),{"path","key","restore-keys","fail-on-cache-miss"})
+                        self.assertLessEqual(set(step["with"]),{"path","key","restore-keys","fail-on-cache-miss","lookup-only"})
                         if "restore-keys" in step["with"]:
                             self.assertTrue(any(x in step["with"]["restore-keys"] for x in ("prefix","matrix.seed_key")))
         self.assertFalse((ROOT/".github/actions/restore-cache/action.yml").exists())
@@ -227,11 +249,11 @@ class CurrentCIContract(unittest.TestCase):
     def test_worker_missing_native_graph_is_rejected_before_vcpkg(self):
         job={"yaml":"8.1.3","package":"ffmpeg[all-lgpl]","port":"ffmpeg",
              "tester_port":"ffmpeg-tester","triplet":"x64-windows","abi_hash":"a"*64}
-        with patch.dict(os.environ,{"FFBUILD_JOB":json.dumps(job)}), \
-             patch("ffbuild.cache_guard.restore_dependencies") as restore:
+        with patch.dict(os.environ,{"FFBUILD_JOB":json.dumps(job),"VCPKG_ROOT":"root","FFBUILD_CACHE_DIR":"cache"}), \
+             patch("ffbuild.cache_guard.native_abi_query") as query:
             with self.assertRaisesRegex(ValueError,"native_graph_sha256"):
                 ci.main(["restore-dependencies"])
-            restore.assert_not_called()
+            query.assert_not_called()
 
     def test_repair_requires_current_source_and_download_identity(self):
         from ffbuild.autoheal import repair

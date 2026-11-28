@@ -96,8 +96,8 @@ class SimulatedSafetyCases(unittest.TestCase):
                                return_value="libavcodec/source.c:11: error C2065: bad symbol"):
             report = triage.triage_run(1234)
         self.assertTrue(report["trusted_repair_source"])
-        self.assertEqual(1, len(report["repair_matrix"]))
-        self.assertTrue(report["repair_matrix"][0]["branch"].endswith("-r1234"))
+        self.assertEqual("8.1.1", report["repair_target"])
+        self.assertTrue(report["groups"][0]["branch"].endswith("-r1234"))
 
     def test_untrusted_log_cannot_inject_managed_pr_end_marker(self):
         value = report()
