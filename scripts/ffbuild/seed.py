@@ -229,15 +229,17 @@ class CacheUnavailable(RuntimeError):
         self.abis = set(abis)
 
 
-def require_seed_archives(plan: dict, cache: Path) -> None:
+def require_seed_archives(plan: dict, cache: Path) -> set[str]:
     missing = []
-    for abi in sorted(abi_set(plan["batches"])):
+    required = abi_set(plan["batches"])
+    for abi in sorted(required):
         archive = cache / abi[:2] / (abi + ".zip")
         if not archive.is_file() or not archive.stat().st_size:
             missing.append(abi)
     if missing:
         raise CacheUnavailable(f"Seed cache incomplete: {len(missing)} native ABI archives absent\n" +
                            "\n".join(missing), missing)
+    return required
 
 
 
@@ -247,8 +249,7 @@ def prune_seed_cache(plan: dict, cache: Path) -> int:
     Never call this on the shared local/repair cache (which may contain other
     Triplets). Only vcpkg files-provider archive names are eligible.
     """
-    require_seed_archives(plan, cache)
-    required = abi_set(plan["batches"])
+    required = require_seed_archives(plan, cache)
     removed = 0
     for archive in cache.glob("*/*.zip"):
         if (not archive.is_symlink() and not archive.parent.is_symlink() and
@@ -262,15 +263,12 @@ def prepare_seed(*, triplet: str, overlay: Path = GENERATED_PORTS,
                  binary: Path | None = None, install_root: Path | None = None,
                  only_downloads: bool = False, plan: dict | None = None,
                  cache_only: bool = False, cache_dir: Path | None = None,
-                 evidence: Path | None = None, verify_after: bool = False) -> tuple[str, ...]:
+                 evidence: Path | None = None) -> tuple[str, ...]:
     """Execute validated external-only batches in isolated installation roots."""
-    from .cache_guard import installed_abis
     if triplet not in TRIPLETS:
         raise ValueError(f"Unsupported FFmpeg Triplet: {triplet}")
     if only_downloads and cache_only:
         raise ValueError("Download-only and cache-only are mutually exclusive")
-    if verify_after and (only_downloads or cache_only or cache_dir is None):
-        raise ValueError("Verified population requires a writable binary cache")
     if plan is None:
         _, plan = seed_identity(triplet=triplet, overlay=overlay, binary=binary, evidence=evidence)
     validate_plan(plan, triplet)
@@ -279,56 +277,59 @@ def prepare_seed(*, triplet: str, overlay: Path = GENERATED_PORTS,
             raise ValueError("Cache-only Seed requires an explicit binary cache")
         require_seed_archives(plan, cache_dir)
     root = install_root or Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / "ffbuild-seed-roots"
-    root.mkdir(parents=True, exist_ok=True)
-    env = environment()
-    if cache_dir is not None:
-        env["VCPKG_BINARY_SOURCES"] = f"clear;files,{cache_dir.resolve()},{'read' if cache_only else 'readwrite'}"
     completed = []
     for index, batch in enumerate(plan["batches"]):
-        # Native resolver must match before any package may compile.
         if not only_downloads:
             verify_batch(batch, triplet, binary=binary,
                          evidence=evidence / f"batch-{index}" if evidence else None)
-        for read_only in ((False, True) if verify_after else (cache_only,)):
-            with tempfile.TemporaryDirectory(prefix=f"seed-{index}-", dir=root) as temporary:
-                arguments = ["install", *sorted(batch["specs"].values()), f"--triplet={triplet}",
-                             "--recurse", f"--x-install-root={temporary}",
-                             f"--overlay-ports={(ROOT / 'ports').resolve()}",
-                             f"--overlay-triplets={(ROOT / 'triplets').resolve()}",
-                             "--no-print-usage"]
-                if only_downloads:
-                    arguments.append("--only-downloads")
-                elif read_only:
-                    arguments.extend(("--only-binarycaching", "--clean-packages-after-build"))
-                else:
-                    arguments.extend(("--clean-buildtrees-after-build", "--clean-packages-after-build"))
-                phase = "download" if only_downloads else ("verify" if read_only else "populate")
-                print(f"vcpkg Seed {triplet}: {phase} batch {index + 1}/{len(plan['batches'])}", flush=True)
-                batch_env = dict(env)
-                if read_only:
-                    batch_env["VCPKG_BINARY_SOURCES"] = f"clear;files,{cache_dir.resolve()},read"
-                try:
-                    subprocess.run(vcpkg_command(arguments, binary=binary, env=batch_env),
-                                   cwd=ROOT, env=batch_env, check=True)
-                except subprocess.CalledProcessError as exc:
-                    if read_only:
-                        raise CacheUnavailable(f"Native cache restore failed for batch {index + 1}", batch["abis"].values()) from exc
-                    raise
-                if not only_downloads and installed_abis(Path(temporary)) != batch["abis"]:
-                    raise CacheUnavailable(f"Installed dependency ABIs differ from batch {index + 1}", batch["abis"].values())
-
+        _execute_batch(batch, triplet, index=index, total=len(plan["batches"]),
+                       binary=binary, root=root, cache_dir=cache_dir,
+                       only_downloads=only_downloads, read_only=cache_only)
         completed.append(graph_digest(batch))
     return tuple(completed)
 
 
-def discard_damaged_archives(plan: dict, cache: Path, affected: set[str]) -> int:
+def _execute_batch(batch: dict, triplet: str, *, index: int, total: int,
+                   binary: Path | None, root: Path, cache_dir: Path | None,
+                   only_downloads: bool = False, read_only: bool = False) -> None:
+    from .cache_guard import installed_abis
+    root.mkdir(parents=True, exist_ok=True)
+    env = environment()
+    if cache_dir is not None:
+        env["VCPKG_BINARY_SOURCES"] = f"clear;files,{cache_dir.resolve()},{'read' if read_only else 'readwrite'}"
+    with tempfile.TemporaryDirectory(prefix=f"seed-{index}-", dir=root) as temporary:
+        arguments = ["install", *sorted(batch["specs"].values()), f"--triplet={triplet}",
+                     "--recurse", f"--x-install-root={temporary}",
+                     f"--overlay-ports={(ROOT / 'ports').resolve()}",
+                     f"--overlay-triplets={(ROOT / 'triplets').resolve()}",
+                     "--no-print-usage"]
+        if only_downloads:
+            arguments.append("--only-downloads")
+        elif read_only:
+            arguments.extend(("--only-binarycaching", "--clean-packages-after-build"))
+        else:
+            arguments.extend(("--clean-buildtrees-after-build", "--clean-packages-after-build"))
+        phase = "download" if only_downloads else ("verify" if read_only else "populate")
+        print(f"vcpkg Seed {triplet}: {phase} batch {index + 1}/{total}", flush=True)
+        try:
+            subprocess.run(vcpkg_command(arguments, binary=binary, env=env),
+                           cwd=ROOT, env=env, check=True)
+        except subprocess.CalledProcessError as exc:
+            if read_only:
+                raise CacheUnavailable(f"Native cache restore failed for batch {index + 1}", batch["abis"].values()) from exc
+            raise
+        if not only_downloads and installed_abis(Path(temporary)) != batch["abis"]:
+            raise CacheUnavailable(f"Installed dependency ABIs differ from batch {index + 1}", batch["abis"].values())
+
+
+def discard_damaged_archives(batches: list[dict], cache: Path, affected: set[str]) -> int:
     """Remove only demonstrably damaged local files after a failed restore.
 
     The native files provider deliberately does not replace an existing ZIP.
     Normal cache hits and successful population never run this recovery scan.
     """
     removed = 0
-    packages = {abi: abi_identifier(key)[0] for batch in plan["batches"]
+    packages = {abi: abi_identifier(key)[0] for batch in batches
                 for key, abi in batch["abis"].items() if abi in affected}
     for abi, package in packages.items():
         if not _ABI.fullmatch(abi):
@@ -350,34 +351,42 @@ def discard_damaged_archives(plan: dict, cache: Path, affected: set[str]) -> int
 
 
 def populate_cache(*, triplet: str, plan: dict, cache_dir: Path,
-                   prefer_cache: bool = True, evidence: Path | None = None,
-                   binary: Path | None = None, install_root: Path | None = None) -> bool:
-    """Reuse existing archives, fill missing/unusable entries, then verify.
-
-    Returns True only if the cache required population. A dependency ABI
-    change is handled by the current plan, never by comparison with old ZIPs.
-    Native graph or build errors are not swallowed.
-    """
+                   evidence: Path | None = None, binary: Path | None = None,
+                   install_root: Path | None = None) -> bool:
+    """Fill missing/unusable archives and verify each batch independently."""
     validate_plan(plan, triplet)
+    root = install_root or Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / "ffbuild-seed-roots"
     refreshed = False
     for index, batch in enumerate(plan["batches"]):
-        current = {"triplet": triplet, "batches": [batch], "key": seed_hash([batch])}
-        options = dict(triplet=triplet, plan=current, cache_dir=cache_dir,
-                       evidence=evidence / f"batch-{index}" if evidence else None,
-                       binary=binary, install_root=install_root)
-        if prefer_cache:
+        verify_batch(batch, triplet, binary=binary,
+                     evidence=evidence / f"batch-{index}" if evidence else None)
+        options = dict(index=index, total=len(plan["batches"]), binary=binary,
+                       root=root, cache_dir=cache_dir)
+        # A different cache key does not mean that a batch needs population.
+        # Skip an inevitably failing native restore only if archives are absent.
+        archives = [cache_dir / abi[:2] / (abi + ".zip") for abi in set(batch["abis"].values())]
+        complete = True
+        for path in archives:
+            if not path.is_file():
+                complete = False
+            elif path.stat().st_size == 0:
+                complete = False
+                if not path.is_symlink() and not path.parent.is_symlink():
+                    path.unlink()
+        if complete:
             try:
-                prepare_seed(**options, cache_only=True)
+                _execute_batch(batch, triplet, **options, read_only=True)
                 continue
             except CacheUnavailable as exc:
                 print(f"Refreshing native dependency cache: {exc}", flush=True)
-                discard_damaged_archives(current, cache_dir, exc.abis)
+                discard_damaged_archives([batch], cache_dir, exc.abis)
+        _execute_batch(batch, triplet, **options)
         try:
-            prepare_seed(**options, verify_after=True)
+            _execute_batch(batch, triplet, **options, read_only=True)
         except CacheUnavailable as exc:
-            # Retry only the failed batch, and only after confirmed corruption.
-            if not discard_damaged_archives(current, cache_dir, exc.abis):
+            if not discard_damaged_archives([batch], cache_dir, exc.abis):
                 raise
-            prepare_seed(**options, verify_after=True)
+            _execute_batch(batch, triplet, **options)
+            _execute_batch(batch, triplet, **options, read_only=True)
         refreshed = True
     return refreshed

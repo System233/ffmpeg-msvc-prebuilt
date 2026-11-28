@@ -328,16 +328,15 @@ class BodySynchronizationTests(unittest.TestCase):
 
 class TrustAndContractTests(unittest.TestCase):
     def test_unknown_or_fork_pr_is_never_trusted(self):
-        pr = {"user": {"login": "ffmpeg-dev[bot]"},
-              "head": {"ref": "autoheal/8.1.1/abc",
-                       "repo": {"full_name": "outsider/fork"}},
-              "base": {"ref": "main"}}
-        with mock.patch.dict("os.environ", {"GITHUB_REPOSITORY": "owner/repo"}):
-            self.assertFalse(github.has_trusted_pr(pr))
-            pr["head"]["repo"]["full_name"] = "owner/repo"
-            self.assertTrue(github.has_trusted_pr(pr))
-            pr["user"]["login"] = "human"
-            self.assertFalse(github.has_trusted_pr(pr))
+        from ffbuild.release_trigger import automatic_pr
+        pr = {"user":{"login":"ffmpeg-dev[bot]"},
+              "head":{"ref":"autoheal/8.1.1/"+"a"*16,"repo":{"full_name":"outsider/fork"}},
+              "base":{"ref":"main"},"labels":[{"name":"version:8.1.1"}]}
+        self.assertIsNone(automatic_pr(pr,"owner/repo"))
+        pr["head"]["repo"]["full_name"]="owner/repo"
+        self.assertEqual(("8.1.1","repair"),automatic_pr(pr,"owner/repo"))
+        pr["user"]["login"]="human"
+        self.assertIsNone(automatic_pr(pr,"owner/repo"))
 
     def test_validation_rejects_forged_or_missing_target(self):
         row = plan_row()
@@ -433,34 +432,66 @@ class BotContinuationTests(unittest.TestCase):
              mock.patch("ffbuild.autoheal.triage._sample_log", return_value=SOURCE_LOG):
             return triage.triage_run(12345, 1)
 
+    def test_partial_retry_reuses_attempt_history_for_complete_matrix(self):
+        from ffbuild import run_artifacts
+        from ffbuild.native_abi import build_requests
+        from ffbuild.identity import variant_name
+        rows,blocked=build_requests(version="8.1.1")
+        self.assertFalse(blocked)
+        for row in rows:
+            row.update(abi_hash=ABI,id=variant_name(row["version"],0,row["triplet"],
+                       row["linkage"],row["license"],abi_hash=ABI))
+        first=[job(r,conclusion="success") for r in rows[:-1]]
+        last=[job(rows[-1],conclusion="success")]
+        source=dict(run_data("success"),event="pull_request",run_attempt=3,status="completed")
+        pr={"number":42,"user":{"login":"ffmpeg-dev[bot]"},"body":"",
+            "labels":[{"name":"version:8.1.1"}],
+            "head":{"ref":"auto/ffmpeg-8.1.1","sha":SHA,
+                    "repo":{"full_name":"System233/ffmpeg-msvc-prebuilt"}},
+            "base":{"ref":"main"}}
+        info={"run_started_at":"2026-11-23T01:00:00Z"}
+        history=[(1,info,first),(2,info,[]),(3,info,last)]
+        plan={"jobs":rows,"request":{"plan_attempt":1,"repository_commit":"d"*40,
+                                     "pr_head":SHA,"pr_base":"e"*40}}
+        with mock.patch.dict(os.environ,{"GITHUB_REPOSITORY":"System233/ffmpeg-msvc-prebuilt"}), \
+             mock.patch.object(github,"run_data",return_value=(source,3,last,[])), \
+             mock.patch.object(github,"api",return_value=info), \
+             mock.patch.object(github,"pr_for_run",return_value=pr), \
+             mock.patch.object(triage,"_plan_from_artifact",side_effect=[None,plan]), \
+             mock.patch.object(run_artifacts,"plan_artifact",return_value=(1,{},history)), \
+             mock.patch.object(run_artifacts,"attempts",side_effect=AssertionError("history fetched twice")), \
+             mock.patch("ffbuild.autoheal.pr_history.load_new_version_rounds",return_value=[]):
+            result=triage.triage_run(12345,3)
+        self.assertTrue(result["verified_version_ci"])
+
     def test_second_round_reuses_bot_branch_and_original_signature(self):
         report = self._simulate(1)
         self.assertTrue(report["trusted_repair_source"])
-        self.assertEqual(1, len(report["repair_matrix"]))
+        self.assertEqual("8.1.1", report["repair_target"])
         self.assertEqual(SIG, report["groups"][0]["signature"])
         self.assertEqual(ledger.branch_name("8.1.1", SIG),
-                         report["repair_matrix"][0]["branch"])
+                         report["groups"][0]["branch"])
 
     def test_round_budget_blocks_third_attempt(self):
         report = self._simulate(2)
-        self.assertEqual([], report["repair_matrix"])
+        self.assertEqual("", report["repair_target"])
 
     def test_commit_round_allows_repair_after_stale_body_is_recovered(self):
         report = self._simulate(0, tampered_trailer=True)
         self.assertTrue(report["trusted_repair_source"])
         self.assertTrue(report["pr_body_out_of_sync"])
-        self.assertEqual(1, len(report["repair_matrix"]))
+        self.assertEqual("8.1.1", report["repair_target"])
 
     def test_pr_body_round_is_reconciled_from_authoritative_bot_commit(self):
         result = self._simulate(1, tampered_trailer=True)
         self.assertTrue(result["trusted_repair_source"])
         self.assertTrue(result["pr_body_out_of_sync"])
-        self.assertEqual([], result["repair_matrix"])  # commit already at round 2
+        self.assertEqual("", result["repair_target"])  # commit already at round 2
 
     def test_old_ci_run_cannot_modify_newer_bot_pr(self):
         report = self._simulate(1, stale=True)
         self.assertFalse(report["trusted_repair_source"])
-        self.assertEqual([], report["repair_matrix"])
+        self.assertEqual("", report["repair_target"])
 
 
 class PatchReplayTests(unittest.TestCase):

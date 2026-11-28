@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Commit and push only validated v2 Data catalog index changes."""
+"""Commit and push only validated Data catalog index changes."""
 
 from __future__ import annotations
 
@@ -75,6 +75,16 @@ def git_push(directory: str, branch: str, max_retries: int, delay: float) -> Non
     sys.exit(1)
 
 
+def commit_catalog(directory: Path, message: str, *, max_retries: int = 3, delay: float = 5.0) -> None:
+    from .catalog import stage_index
+    stage_index(directory)
+    if not has_staged_changes(str(directory)):
+        print("No changes to commit on data branch.")
+        return
+    git_commit(str(directory), message)
+    git_push(str(directory), "data", max_retries=max_retries, delay=delay)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Stage, commit, and push changes on a data branch."
@@ -108,38 +118,9 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    directory: str = args.directory
-    branch: str = args.branch
-    message: str = args.message
-    max_retries: int = args.max_retries
-    delay: float = args.delay
-
-    if branch != "data":
+    if args.branch != "data":
         raise ValueError("Catalog commits may target only the data branch")
-    from ffbuild.catalog import stage_index
-    stage_index(Path(directory))
-
-    # 3. Bail out early if nothing to commit
-    if not has_staged_changes(directory):
-        print("No changes to commit on data branch.")
-        sys.exit(0)
-
-    # 4. Commit
-    print(f"Committing with message: {message!r}...")
-    git_commit(directory, message)
-
-    # 5. Push with retry
-    print(f"Pushing to {branch!r} (max {max_retries} attempt(s))...")
-    try:
-        git_push(directory, branch, max_retries, delay=delay)
-    except subprocess.CalledProcessError:
-        print(
-            f"ERROR: failed to push after {max_retries} attempts",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
-    print("Done.")
+    commit_catalog(Path(args.directory), args.message, max_retries=args.max_retries, delay=args.delay)
 
 
 if __name__ == "__main__":

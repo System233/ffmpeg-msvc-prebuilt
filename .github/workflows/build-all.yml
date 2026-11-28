@@ -30,8 +30,6 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-python
         if: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login == 'ffmpeg-dev[bot]' && github.event.pull_request.head.repo.full_name == github.repository }}
-        with:
-          requirements: requirements.txt
       - name: Authenticate and scope automatic version PR
         if: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login == 'ffmpeg-dev[bot]' && github.event.pull_request.head.repo.full_name == github.repository }}
         id: scope
@@ -46,8 +44,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-python
-        with:
-          requirements: requirements.txt
       - run: python -m ffbuild validate
       - run: python -m unittest discover -s tests
 

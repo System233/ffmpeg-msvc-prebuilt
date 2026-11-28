@@ -6,16 +6,11 @@ Planning consumes only verified native vcpkg ABI scans.
 from __future__ import annotations
 
 import json
-import subprocess
 from typing import Any
 
 from .identity import utc_release_date, date_suffix, public_version
-from .dependencies import overlay_port_names
 from .state import PublishedState
-from .versions import (
-    ROOT, config, dependency_names,
-    spec_files,
-)
+
 
 
 def plan_native(scan: dict, *, state: PublishedState | None = None,
@@ -67,63 +62,12 @@ def plan_native(scan: dict, *, state: PublishedState | None = None,
                 changed_groups.add(group)
     selected_reuse = [row for row in reused if public_version(row["job"]) in changed_groups]
     descriptions = sorted({record["version"] for record in scan["jobs"]})
-    return {"schema": 3, "jobs": jobs, "matrix": jobs,
+    return {"schema": 3, "jobs": jobs,
             "release_date": release_date, "publication_required": bool(changed_groups),
             "reuse": selected_reuse,
             "blocked": scan.get("blocked", []),
             "versions": [{"version": version, "pending_variants": counts.get(version, 0)}
                          for version in descriptions]}
-
-
-def changed_paths(base: str, head: str) -> set[str]:
-    result = subprocess.run(
-        ["git", "diff", "--name-only", base, head, "--"],
-        cwd=ROOT, capture_output=True, text=True,
-    )
-    if result.returncode:
-        raise RuntimeError(f"git diff failed: {result.stderr.strip()}")
-    return set(result.stdout.splitlines())
-
-
-def impacted_versions(paths: set[str], candidates: list[str]) -> list[str]:
-    """Conservative dependency-aware impact detection, including inherited specs."""
-    if not paths:
-        return []
-    shared = any(
-        p.startswith(("ffbuild/", "ffvcpkg/", "scripts/ffbuild/", "scripts/ffvcpkg/", "scripts/cmake/", "licenses/", ".github/actions/"))
-        or p in {"vcpkg-configuration.json", "requirements.txt", "pyproject.toml",
-                 ".github/workflows/build-all.yml", ".github/workflows/build-release.yml", ".github/ci.env"}
-        for p in paths
-    )
-    impacted = []
-    changed_ports = {
-        p.split("/")[1] for p in paths if p.startswith("ports/") and len(p.split("/")) >= 3
-    }
-    changed_triplets = any(p.startswith("triplets/") for p in paths)
-    for version in candidates:
-        spec = config(version)
-        if shared or spec_files(version).intersection(paths):
-            impacted.append(version)
-            continue
-        if any(p == f"patches/{name}" for name in spec.get("patches", []) for p in paths):
-            impacted.append(version)
-            continue
-        if changed_triplets:
-            impacted.append(version)
-            continue
-        if changed_ports:
-            linked = set()
-            # Without an upstream pin it is unsafe to exclude any changed
-            # overlay from Master impact analysis.
-            if version == "master":
-                impacted.append(version)
-                continue
-            from .targets import matrix_axes
-            for license_ in matrix_axes()["LICENSES"]:
-                linked.update(overlay_port_names(dependency_names(version, license_)))
-            if linked.intersection(changed_ports):
-                impacted.append(version)
-    return impacted
 
 
 def write_github_output(result: dict, path: Path) -> None:

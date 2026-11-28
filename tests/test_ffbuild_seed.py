@@ -167,8 +167,8 @@ class SharedDependencySeedTests(unittest.TestCase):
             with mock.patch("ffbuild.seed.verify_batch") as verify, \
                  mock.patch("ffbuild.seed.subprocess.run") as run, \
                  mock.patch("ffbuild.cache_guard.installed_abis",return_value=a["abis"]):
-                prepare_seed(triplet="x64-windows",plan=plan_for([a]),binary=Path("vcpkg.exe"),
-                             cache_dir=root/"cache",install_root=root/"roots",verify_after=True)
+                populate_cache(triplet="x64-windows",plan=plan_for([a]),binary=Path("vcpkg.exe"),
+                               cache_dir=root/"cache",install_root=root/"roots")
                 verify.assert_called_once()
                 self.assertEqual(2,run.call_count)
                 first,second=run.call_args_list
@@ -178,6 +178,23 @@ class SharedDependencySeedTests(unittest.TestCase):
                 self.assertTrue(second.kwargs["env"]["VCPKG_BINARY_SOURCES"].endswith(",read"))
                 self.assertNotEqual(next(x for x in first.args[0] if x.startswith("--x-install-root=")),
                                     next(x for x in second.args[0] if x.startswith("--x-install-root=")))
+
+    def test_zero_byte_archive_removed_before_population(self):
+        a=batch(("lib","x64-windows","a","core"))
+        abi=next(iter(a["abis"].values()))
+        with tempfile.TemporaryDirectory() as tmp:
+            cache=Path(tmp)
+            archive=cache/abi[:2]/(abi+".zip")
+            archive.parent.mkdir()
+            archive.touch()
+            calls=[]
+            def execute(batch,triplet,**kw):
+                calls.append((kw.get("read_only",False),archive.exists()))
+                if not kw.get("read_only"):
+                    archive.write_bytes(b"native fixture")
+            with mock.patch("ffbuild.seed.verify_batch"),mock.patch("ffbuild.seed._execute_batch",side_effect=execute):
+                self.assertTrue(populate_cache(triplet="x64-windows",plan=plan_for([a]),cache_dir=cache))
+            self.assertEqual([(False,False),(True,True)],calls)
 
     def test_discard_only_confirmed_corruption_in_failed_batch(self):
         from ffbuild.seed import discard_damaged_archives
@@ -201,7 +218,7 @@ class SharedDependencySeedTests(unittest.TestCase):
                 else:
                     with zipfile.ZipFile(file,"w") as z:
                         z.writestr(f"share/{package}/vcpkg_abi_info.txt",healthy_info)
-            self.assertEqual(2,discard_damaged_archives(plan,cache,{healthy,wrong,bad}))
+            self.assertEqual(2,discard_damaged_archives(plan['batches'],cache,{healthy,wrong,bad}))
             self.assertTrue((cache/healthy[:2]/(healthy+".zip")).is_file())
             self.assertTrue((cache/unrelated[:2]/(unrelated+".zip")).is_file())
             self.assertFalse((cache/wrong[:2]/(wrong+".zip")).exists())
@@ -212,23 +229,30 @@ class SharedDependencySeedTests(unittest.TestCase):
         b=batch(("other","x64-windows","b","core"))
         c=batch(("healthy","x64-windows","c","core"))
         plan=plan_for([a,b,c])
-        for prefer in (True,False):
+        with tempfile.TemporaryDirectory() as temporary:
+            cache=Path(temporary)
+            for value in (a,b,c):
+                abi=next(iter(value["abis"].values()))
+                archive=cache/abi[:2]/(abi+".zip")
+                archive.parent.mkdir(exist_ok=True)
+                archive.write_bytes(b"fixture")
             visited=[]
             recovered=set()
-            def prepare(**kwargs):
-                current=kwargs["plan"]["batches"][0]
+            def execute(current,triplet,**kwargs):
                 key=next(iter(current["abis"]))
-                visited.append((key,kwargs.get("cache_only",False)))
-                if current != c and key not in recovered:
-                    if not kwargs.get("cache_only"):
-                        recovered.add(key)
-                    raise CacheUnavailable("corruption",current["abis"].values())
-            with mock.patch("ffbuild.seed.prepare_seed",side_effect=prepare), \
+                visited.append((key,kwargs.get("read_only",False)))
+                if current!=c and key not in recovered:
+                    if kwargs.get("read_only"):
+                        raise CacheUnavailable("corruption",current["abis"].values())
+                    recovered.add(key)
+            with mock.patch("ffbuild.seed._execute_batch",side_effect=execute), \
+                 mock.patch("ffbuild.seed.verify_batch") as verify, \
                  mock.patch("ffbuild.seed.discard_damaged_archives",return_value=1):
-                self.assertTrue(populate_cache(triplet="x64-windows",plan=plan,cache_dir=Path("cache"),prefer_cache=prefer))
-            names=[name for name,_ in visited]
-            self.assertEqual(1,names.count("healthy_x64-windows"))
-            self.assertEqual(sorted(names,key=lambda name: ["lib_x64-windows","other_x64-windows","healthy_x64-windows"].index(name)),names)
+                self.assertTrue(populate_cache(triplet="x64-windows",plan=plan,cache_dir=cache))
+            self.assertEqual(3,verify.call_count)
+            self.assertEqual([("lib_x64-windows",True),("lib_x64-windows",False),("lib_x64-windows",True),
+                              ("other_x64-windows",True),("other_x64-windows",False),("other_x64-windows",True),
+                              ("healthy_x64-windows",True)],visited)
 
     def test_seed_reuses_already_observed_target_graph_without_changing_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -251,26 +275,26 @@ class SharedDependencySeedTests(unittest.TestCase):
 
     def test_refresh_reuses_old_cache_and_does_not_swallow_graph_errors(self):
         a=batch(("lib","x64-windows","a","core"))
-        plan=plan_for([a])
-        cache=Path("cache")
-        args=dict(triplet="x64-windows",plan=plan,cache_dir=cache)
-        with mock.patch("ffbuild.seed.prepare_seed") as prepare:
-            self.assertFalse(populate_cache(**args))
-            self.assertTrue(prepare.call_args.kwargs["cache_only"])
-        with mock.patch("ffbuild.seed.prepare_seed",side_effect=[CacheUnavailable("corrupt"),None]) as prepare:
-            self.assertTrue(populate_cache(**args))
-            self.assertEqual(2,prepare.call_count)
-            self.assertTrue(prepare.call_args_list[0].kwargs["cache_only"])
-            self.assertTrue(prepare.call_args_list[1].kwargs["verify_after"])
-            self.assertEqual(cache,prepare.call_args_list[1].kwargs["cache_dir"])
-        with mock.patch("ffbuild.seed.prepare_seed") as prepare:
-            self.assertTrue(populate_cache(**args,prefer_cache=False))
-            prepare.assert_called_once()
-            self.assertTrue(prepare.call_args.kwargs["verify_after"])
-        with mock.patch("ffbuild.seed.prepare_seed",side_effect=RuntimeError("ABI drift")) as prepare:
-            with self.assertRaisesRegex(RuntimeError,"ABI drift"):
-                populate_cache(**args)
-            prepare.assert_called_once()
+        b=batch(("new","x64-windows","b","core"))
+        plan=plan_for([a,b])
+        with tempfile.TemporaryDirectory() as temporary:
+            cache=Path(temporary)
+            abi=next(iter(a["abis"].values()))
+            archive=cache/abi[:2]/(abi+".zip")
+            archive.parent.mkdir()
+            archive.write_bytes(b"fixture")
+            args=dict(triplet="x64-windows",plan=plan,cache_dir=cache)
+            with mock.patch("ffbuild.seed.verify_batch") as verify, \
+                 mock.patch("ffbuild.seed._execute_batch") as run:
+                self.assertTrue(populate_cache(**args))
+                self.assertEqual(2,verify.call_count)
+                self.assertEqual([a,b,b],[c.args[0] for c in run.call_args_list])
+                self.assertEqual([True,False,True],[c.kwargs.get("read_only",False) for c in run.call_args_list])
+            with mock.patch("ffbuild.seed.verify_batch",side_effect=RuntimeError("ABI drift")), \
+                 mock.patch("ffbuild.seed._execute_batch") as run:
+                with self.assertRaisesRegex(RuntimeError,"ABI drift"):
+                    populate_cache(**args)
+                run.assert_not_called()
 
     def test_download_only_and_cache_only(self):
         a=batch(("lib","arm64-windows","a","core"),("tool","x64-windows","b","core"))
@@ -371,20 +395,16 @@ class SharedDependencySeedTests(unittest.TestCase):
         self.assertEqual(["plan","prepare"],jobs["build"]["needs"])
         self.assertEqual(["plan","download"],jobs["prepare"]["needs"])
         self.assertEqual("plan",jobs["download"]["needs"])
-        download=jobs["download"]["steps"]
-        source=next(s for s in download if s.get("uses","").startswith("actions/cache/save@"))
+        source=next(s for s in jobs["download"]["steps"] if s.get("uses","").startswith("actions/cache/save@"))
         for name in ("prepare","build"):
             restored=next(s for s in jobs[name]["steps"] if s.get("name")=="Restore shared dependency source downloads")
             self.assertEqual(source["with"]["key"],restored["with"]["key"])
-            self.assertTrue(restored["with"]["fail-on-cache-miss"])
+            self.assertNotIn("fail-on-cache-miss",restored["with"])
         prepared=next(s for s in jobs["prepare"]["steps"] if s.get("uses","").startswith("actions/cache/save@"))
-        restored=next(s for s in jobs["build"]["steps"] if s.get("name")=="Restore centrally prebuilt dependencies")
         self.assertIn("steps.prepare-cache.outputs.save_key", prepared["with"]["key"])
-        self.assertIn("matrix.seed_key", restored["with"]["key"])
-        self.assertEqual(2,len(restored["with"]["restore-keys"].splitlines()))
-        self.assertTrue(all("matrix.seed_key" in key for key in restored["with"]["restore-keys"].splitlines()))
-        self.assertTrue(restored["with"]["fail-on-cache-miss"])
-        self.assertFalse(any(s.get("uses","").startswith("actions/cache/save@") for s in jobs["build"]["steps"]))
+        worker=jobs["build"]["steps"]
+        self.assertFalse(any(s.get("uses","").startswith("actions/cache/save@") for s in worker))
+        self.assertFalse(any(s.get("uses","").startswith("actions/cache/restore@") and "seed" in s.get("with",{}).get("key","") for s in worker))
 
     def test_dependency_submission_generates_one_source_snapshot_for_all_configured_triplets(self):
         from ffbuild.builder import submit_dependencies
@@ -453,14 +473,14 @@ class NativeSeedFixture(unittest.TestCase):
                 self.assertEqual(a,a2)
                 self.assertEqual(seed_hash([a,b]),seed_hash([a2,b]))
                 self.assertTrue(populate_cache(triplet="x64-windows",plan=plan_for([a]),binary=binary,
-                                               cache_dir=cache,install_root=root/"roots",prefer_cache=False))
+                                               cache_dir=cache,install_root=root/"roots"))
                 self.assertTrue(marker.exists());marker.unlink()
                 abi=next(iter(a["abis"].values()))
                 original_archive=cache/abi[:2]/(abi+".zip")
                 original_hash=hashlib.sha256(original_archive.read_bytes()).hexdigest()
                 self.assertNotEqual(plan_for([a])["key"],plan["key"])
                 self.assertTrue(populate_cache(triplet="x64-windows",plan=plan,binary=binary,
-                                               cache_dir=cache,install_root=root/"roots",prefer_cache=False))
+                                               cache_dir=cache,install_root=root/"roots"))
                 self.assertTrue(marker.exists());marker.unlink()
                 self.assertEqual(original_hash,hashlib.sha256(original_archive.read_bytes()).hexdigest())
                 self.assertFalse(target_marker.exists())
@@ -484,7 +504,7 @@ class NativeSeedFixture(unittest.TestCase):
                     abi=next(iter(value["abis"].values()))
                     (cache/abi[:2]/(abi+".zip")).write_bytes(b"not a ZIP")
                 self.assertTrue(populate_cache(triplet="x64-windows",plan=plan,binary=binary,cache_dir=cache,
-                                               install_root=root/"roots",prefer_cache=False))
+                                               install_root=root/"roots"))
                 self.assertTrue(marker.exists()); marker.unlink()
                 self.assertFalse(target_marker.exists())
                 self.assertFalse(populate_cache(triplet="x64-windows",plan=plan,binary=binary,cache_dir=cache,

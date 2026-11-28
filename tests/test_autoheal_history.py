@@ -137,6 +137,7 @@ def ci_report(sha: str, conclusion: str, attempt: int = 1, run_id: int = 203):
             "source": {"run_id": run_id, "run_attempt": attempt, "head_sha": sha,
                        "run_conclusion": conclusion,
                        "url": f"https://github.com/{REPO}/actions/runs/{run_id}"},
+            "verified_version_ci": conclusion == "success",
             "groups": [{"yaml": "8.1.1", "jobs": []}]}
 
 
@@ -463,9 +464,19 @@ class HistorySynchronizationTests(unittest.TestCase):
                 fake.pr, INCIDENT, report, "d" * 40))
             self.assertTrue(delivery._resume_submitted_pr(
                 fake.pr, INCIDENT, report, "d" * 40))
-            self.assertEqual(2, enable.call_count)
+            enable.assert_not_called()
         self.assertEqual(1, len(fake.comments))
         self.assertEqual(0, fake.write_calls)  # existing summary was already current
+
+    def test_success_without_complete_matrix_never_enables_auto_merge(self):
+        history = rounds()
+        fake = FakeGitHub(history, pr_history.render_history(history, []))
+        self._install(fake)
+        with mock.patch("ffbuild.autoheal.delivery._ensure_auto_merge") as enable:
+            value = ci_report(C2, "success")
+            value.pop("verified_version_ci")
+            delivery.sync_status(value)
+            enable.assert_not_called()
 
     def test_human_edit_during_ci_sync_is_preserved(self):
         history = rounds()

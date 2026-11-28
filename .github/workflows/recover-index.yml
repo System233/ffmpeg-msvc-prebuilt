@@ -26,8 +26,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-python
-        with:
-          requirements: requirements.txt
       - uses: actions/create-github-app-token@v3
         id: bot
         with:
