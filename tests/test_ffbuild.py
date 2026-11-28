@@ -201,17 +201,19 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertIn("workflow_call", workflow["on"])
         self.assertEqual(
-            {"select", "plan", "download", "prepare", "build", "publish"},
+            {"select", "plan", "download", "build", "publish"},
             set(workflow["jobs"]),
         )
         self.assertTrue(any("python -m ffbuild.ci plan" in step.get("run", "")
                             for step in workflow["jobs"]["plan"]["steps"]))
+        triplet = yaml.load((ROOT / ".github/workflows/build-triplet.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
         self.assertTrue(any("ffbuild.ci prepare-cache" in step.get("run", "")
-                            for step in workflow["jobs"]["prepare"]["steps"]))
+                            for step in triplet["jobs"]["prepare"]["steps"]))
         self.assertTrue(any("ffbuild.ci download" in step.get("run", "")
                             for step in workflow["jobs"]["download"]["steps"]))
-        self.assertEqual(["plan", "prepare"], workflow["jobs"]["build"]["needs"])
-        build_steps = workflow["jobs"]["build"]["steps"]
+        self.assertEqual(["plan", "download"], workflow["jobs"]["build"]["needs"])
+        self.assertEqual("prepare",triplet["jobs"]["build"]["needs"])
+        build_steps = triplet["jobs"]["build"]["steps"]
         self.assertTrue(any("ffbuild.ci worker-build" in x.get("run", "") for x in build_steps))
         self.assertTrue(any("ffbuild.ci worker-package" in x.get("run", "") for x in build_steps))
 

@@ -181,7 +181,7 @@ class RetryLifecycle(unittest.TestCase):
     def test_partial_retry_preserves_successful_old_worker_and_new_plan_invalidates(self):
         rows=[{"id":"ffmpeg-a"},{"id":"ffmpeg-b"}]
         def job(name,status):
-            return {"name":"build / "+name,"conclusion":status,"started_at":"2026-11-25T00:00:00Z"}
+            return {"name":"build / "+("x64-windows / " if name.endswith("-a") else "arm-windows / " if name.endswith("-b") else "")+name,"conclusion":status,"started_at":"2026-11-25T00:00:00Z"}
         history=[(1,{},[job("plan","success"),job("ffbuild-ffmpeg-a","success"),job("ffbuild-ffmpeg-b","failure")]),
                  (2,{},[job("ffbuild-ffmpeg-b","success")])]
         artifacts=[{"name":n,"created_at":"2026-11-25T01:00:00Z"} for n in ("ffbuild-plan-a1","ffmpeg-a-a1","ffmpeg-b-a2")]

@@ -127,13 +127,14 @@ def plan_release(environ=None) -> dict:
                               recipe_hash=env["CACHE_RECIPE"]) if keys else {})
     # Runner paths are intentionally not part of the immutable release plan.
     write_json(Path("ffbuild-plan.json"), result)
-    write_github_output(result, Path(env["GITHUB_OUTPUT"]))
+    matrix = [{"triplet": t, "abi": keys[t],
+               "seed_key": seed_caches[t]["key"], "prefix": seed_caches[t]["prefix"],
+               "jobs": [job for job in result["jobs"] if job["triplet"] == t]}
+              for t in sorted({job["triplet"] for job in result["jobs"]})]
+    write_github_output(result, Path(env["GITHUB_OUTPUT"]), matrix=matrix)
     _cache_outputs({"plan_attempt": result["request"]["plan_attempt"],
                     "download_key": download.get("key", ""),
-                    "download_prefix": download.get("prefix", ""),
-                    "prepare_matrix": json.dumps([{"triplet": t, "abi": keys[t],
-                        "seed_key": seed_caches[t]["key"], "prefix": seed_caches[t]["prefix"]}
-                        for t in sorted({j["triplet"] for j in result["jobs"]})], separators=(",", ":"))}, Path(env["GITHUB_OUTPUT"]))
+                    "download_prefix": download.get("prefix", "")}, Path(env["GITHUB_OUTPUT"]))
     return result
 
 

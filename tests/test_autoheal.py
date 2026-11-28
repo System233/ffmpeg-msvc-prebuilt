@@ -135,11 +135,22 @@ class TriageTests(unittest.TestCase):
         self.assertFalse(report["groups"][0]["repairable"])
         self.assertEqual("timeout", report["groups"][0]["jobs"][0]["classification"])
 
+    def test_nested_worker_and_other_triplet_failure_are_distinguished(self):
+        row=plan_row()
+        nested=dict(job(row),name="build / "+row["triplet"]+" / ffbuild-"+row["id"])
+        seed=dict(job(row),id=998,name="build / arm-windows / prepare-arm-windows")
+        report=triage.analyze(run_data(),1,[nested,seed],[artifact(row)],{"jobs":[row]},
+                             logs={artifact(row)["name"]:SOURCE_LOG})
+        self.assertEqual(row["id"],report["groups"][0]["jobs"][0]["variant_id"])
+        self.assertTrue(report["groups"][0]["repairable"])
+        self.assertEqual("prepare",report["diagnostics"][0]["phase"])
+        self.assertFalse(report["diagnostics"][0]["repairable"])
+
     def test_infrastructure_and_seed_always_nonrepairable(self):
         row = plan_row()
         self.assertEqual(("build", "environment", False),
                          policy.classify(job(row), INFRA_LOG))
-        seed = {**job(row), "name": "prepare-arm64-windows"}
+        seed = {**job(row), "name": "build / arm64-windows / prepare-arm64-windows"}
         self.assertEqual(("prepare", "seed_dependency", False),
                          policy.classify(seed, SOURCE_LOG))
         abi = job(row, step="Verify worker vcpkg ABI equals planned ABI")
