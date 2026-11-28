@@ -390,19 +390,24 @@ class SharedDependencySeedTests(unittest.TestCase):
 
     def test_workflow_prebuilds_seed_once_per_needed_triplet(self):
         jobs=yaml.safe_load((ROOT/".github/workflows/build-release.yml").read_text(encoding="utf-8"))["jobs"]
-        self.assertIn("prepare_matrix",jobs["plan"]["outputs"])
-        self.assertIn("fromJSON(needs.plan.outputs.prepare_matrix)",jobs["prepare"]["strategy"]["matrix"]["include"])
-        self.assertEqual(["plan","prepare"],jobs["build"]["needs"])
-        self.assertEqual(["plan","download"],jobs["prepare"]["needs"])
+        triplet=yaml.safe_load((ROOT/".github/workflows/build-triplet.yml").read_text(encoding="utf-8"))["jobs"]
+        self.assertIn("matrix",jobs["plan"]["outputs"])
+        self.assertEqual("${{ fromJSON(needs.plan.outputs.matrix) }}",jobs["build"]["strategy"]["matrix"]["include"])
+        self.assertEqual("${{ fromJSON(inputs.workers) }}",triplet["build"]["strategy"]["matrix"]["include"])
+        self.assertEqual("prepare",triplet["build"]["needs"])
+        self.assertNotIn("strategy",triplet["prepare"])
+        self.assertEqual(["plan","download"],jobs["build"]["needs"])
         self.assertEqual("plan",jobs["download"]["needs"])
-        source=next(s for s in jobs["download"]["steps"] if s.get("uses","").startswith("actions/cache/save@"))
+        download=jobs["download"]["steps"]
+        source=next(s for s in download if s.get("uses","").startswith("actions/cache/save@"))
+        self.assertEqual(source["with"]["key"],jobs["build"]["with"]["download_key"])
         for name in ("prepare","build"):
-            restored=next(s for s in jobs[name]["steps"] if s.get("name")=="Restore shared dependency source downloads")
-            self.assertEqual(source["with"]["key"],restored["with"]["key"])
+            restored=next(s for s in triplet[name]["steps"] if s.get("name")=="Restore shared dependency source downloads")
+            self.assertEqual("${{ inputs.download_key }}",restored["with"]["key"])
             self.assertNotIn("fail-on-cache-miss",restored["with"])
-        prepared=next(s for s in jobs["prepare"]["steps"] if s.get("uses","").startswith("actions/cache/save@"))
+        prepared=next(s for s in triplet["prepare"]["steps"] if s.get("uses","").startswith("actions/cache/save@"))
         self.assertIn("steps.prepare-cache.outputs.save_key", prepared["with"]["key"])
-        worker=jobs["build"]["steps"]
+        worker=triplet["build"]["steps"]
         self.assertFalse(any(s.get("uses","").startswith("actions/cache/save@") for s in worker))
         self.assertFalse(any(s.get("uses","").startswith("actions/cache/restore@") and "seed" in s.get("with",{}).get("key","") for s in worker))
 

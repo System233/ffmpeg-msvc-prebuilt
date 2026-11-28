@@ -128,7 +128,7 @@ class DependencyCacheGateTests(unittest.TestCase):
 
     def test_worker_requires_gate_before_native_vcpkg_build(self):
         ci = yaml.safe_load(
-            (ROOT / ".github/workflows/build-release.yml").read_text(encoding="utf-8"))
+            (ROOT / ".github/workflows/build-triplet.yml").read_text(encoding="utf-8"))
         for matrix in ("build",):
             with self.subTest(matrix=matrix):
                 steps = ci["jobs"][matrix]["steps"]

@@ -72,7 +72,7 @@ The report schema (version 1) contains:
 A run attempt is different from a Pi invocation and from a Repair round.
 The JSON record must always match the authenticated GitHub API source.
 
-The matrix job name is explicitly "ffbuild-<native variant ID>" so no build
+The final component of the nested matrix job name is explicitly "ffbuild-<native variant ID>" so no build
 job is assigned merely by finding an architecture string in its display name.
 Only the authorized same-repository Bot, matching version label and branch
 (auto/ffmpeg-<version> or autoheal/<version>/<incident>) may enter native

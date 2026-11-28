@@ -58,11 +58,11 @@ class ReleasePlan(unittest.TestCase):
                 self.assertEqual(2,result["request"]["plan_attempt"])
                 self.assertEqual("f"*64,result["request"]["download_specs"])
                 outputs=dict(line.split("=",1) for line in (root/"output").read_text().splitlines())
-                self.assertEqual(result["jobs"],json.loads(outputs["matrix"]))
-                prepare=json.loads(outputs["prepare_matrix"])
+                prepare=json.loads(outputs["matrix"])
+                self.assertEqual(result["jobs"],[job for group in prepare for job in group["jobs"]])
                 self.assertEqual(1,len(prepare))
                 self.assertEqual("x64-windows",prepare[0]["triplet"])
-                self.assertEqual({"triplet","abi","seed_key","prefix"},set(prepare[0]))
+                self.assertEqual({"triplet","abi","seed_key","prefix","jobs"},set(prepare[0]))
                 self.assertEqual("ffbuild-downloads-2031.02.03-",outputs["download_prefix"])
                 self.assertEqual("ffbuild-seed-2031.02.03-x64-windows-"+"a"*64,prepare[0]["seed_key"])
                 self.assertTrue(all("seed_key" not in j for j in result["jobs"]))
@@ -75,6 +75,41 @@ class ReleasePlan(unittest.TestCase):
                 self.assertNotIn("download_specs",outputs)
                 self.assertNotIn("count",outputs)
                 self.assertNotIn("triplets",outputs)
+
+    def test_architecture_groups_cover_every_requested_worker_once(self):
+        keys = {triplet: char*64 for triplet,char in zip(
+            ("arm-windows","arm64-windows","x86-windows","x64-windows"),"abcd")}
+        for filtered in (False, True):
+            with self.subTest(filtered=filtered), tempfile.TemporaryDirectory() as directory:
+                root=Path(directory)
+                env=self.env(root,TRIPLETS=" ".join(keys),FFBUILD_TARGET_ARCH="",
+                             FFBUILD_TARGET_LICENSE="",FFBUILD_FORCE="false" if filtered else "true")
+                state=Mock()
+                state.find_abi.side_effect=lambda version,triplet,abi,**kw: (
+                    {"published":True} if triplet in ("arm64-windows","x86-windows") or
+                    (triplet=="x64-windows" and abi in {
+                        hashlib.sha256(p.encode()).hexdigest() for p in
+                        ("ffmpeg[all-gpl]","ffmpeg[all-gpl,static]")}) else None)
+                with contextlib.chdir(root),patch.dict(os.environ,env,clear=True), \
+                     patch("ffbuild.master.master_metadata",return_value=PIN), \
+                     patch("ffbuild.versions.generate_all"),patch("ffbuild.versions.generate"), \
+                     patch("ffbuild.native_abi.scan_native_abis",side_effect=self.native), \
+                     patch.object(ci,"patch_arm_sdk"), \
+                     patch("ffbuild.state.PublishedState",return_value=state), \
+                     patch.object(ci,"seed_plans",return_value=(keys,"f"*64)):
+                    result=ci.plan_release()
+                groups=json.loads(dict(line.split("=",1) for line in (root/"output").read_text().splitlines())["matrix"])
+                expected={job["id"]:job for job in result["jobs"]}
+                flattened=[job for group in groups for job in group["jobs"]]
+                self.assertEqual(len(expected),len(flattened))
+                self.assertEqual(expected,{job["id"]:job for job in flattened})
+                self.assertEqual({"arm-windows","x64-windows"} if filtered else set(keys),
+                                 {group["triplet"] for group in groups})
+                for group in groups:
+                    self.assertTrue(group["jobs"])
+                    self.assertEqual({group["triplet"]},{job["triplet"] for job in group["jobs"]})
+                    self.assertEqual(keys[group["triplet"]],group["abi"])
+                self.assertEqual(6 if filtered else 16,len(flattened))
 
     def test_production_catalog_validation_and_empty_plan(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -106,7 +141,7 @@ class ReleasePlan(unittest.TestCase):
                 self.assertFalse(result["publication_required"])
                 self.assertEqual([],result["jobs"])
                 outputs=dict(line.split("=",1) for line in (root/"output").read_text().splitlines())
-                self.assertEqual([],json.loads(outputs["prepare_matrix"]))
+                self.assertEqual([],json.loads(outputs["matrix"]))
                 self.assertEqual("",outputs["download_key"])
                 self.assertEqual("false",outputs["publication_required"])
 
@@ -162,19 +197,19 @@ class CacheExecution(unittest.TestCase):
     def test_worker_uses_verified_run_artifact_even_if_persistent_cache_evicted(self):
         import yaml
         from ffbuild.versions import ROOT
-        jobs=yaml.safe_load((ROOT/".github/workflows/build-release.yml").read_text(encoding="utf8"))["jobs"]
+        jobs=yaml.safe_load((ROOT/".github/workflows/build-triplet.yml").read_text(encoding="utf8"))["jobs"]
         prepare=jobs["prepare"]["steps"]
         worker=jobs["build"]["steps"]
         seed=next(s for s in prepare if s.get("id")=="seed-cache")
-        self.assertIn("matrix.prefix",seed["with"]["restore-keys"])
+        self.assertIn("inputs.seed_prefix",seed["with"]["restore-keys"])
         save=next(s for s in prepare if s.get("name")=="Save completed shared dependency cache")
         self.assertIn("steps.prepare-cache.outputs.save_key",save["if"])
         upload=next(s for s in prepare if s.get("name")=="Upload verified dependency Seed for this plan")
         restore=next(s for s in worker if s.get("name")=="Restore centrally prebuilt dependencies")
         self.assertTrue(restore["uses"].startswith("actions/download-artifact@"))
         self.assertEqual(upload["with"]["name"],restore["with"]["name"])
-        self.assertIn("needs.plan.outputs.plan_attempt",restore["with"]["name"])
-        self.assertIn("matrix.triplet",restore["with"]["name"])
+        self.assertIn("inputs.plan_attempt",restore["with"]["name"])
+        self.assertIn("inputs.triplet",restore["with"]["name"])
         self.assertEqual("error",upload["with"]["if-no-files-found"])
         self.assertTrue(upload["with"]["overwrite"])
         self.assertNotIn("if",upload)
@@ -237,7 +272,7 @@ class CurrentCIContract(unittest.TestCase):
                     if step.get("uses","").startswith("actions/cache/restore@"):
                         self.assertLessEqual(set(step["with"]),{"path","key","restore-keys","fail-on-cache-miss","lookup-only"})
                         if "restore-keys" in step["with"]:
-                            self.assertTrue(any(x in step["with"]["restore-keys"] for x in ("prefix","matrix.seed_key")))
+                            self.assertTrue(any(x in step["with"]["restore-keys"] for x in ("prefix","inputs.seed_key")))
         self.assertFalse((ROOT/".github/actions/restore-cache/action.yml").exists())
         self.assertFalse(hasattr(ci,"move_legacy_cache"))
         for name in ("ci.py","autoheal/cli.py","autoheal/repair.py"):

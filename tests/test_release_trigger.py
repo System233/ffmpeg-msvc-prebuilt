@@ -171,7 +171,7 @@ class TriggerTests(unittest.TestCase):
         self.assertFalse(blocked)
         for i,row in enumerate(rows):
             row["id"] = "variant-"+str(i)
-        jobs = [{"name": "build / ffbuild-"+row["id"], "conclusion":"success"} for row in rows]
+        jobs = [{"name": "build / "+row["triplet"]+" / ffbuild-"+row["id"], "conclusion":"success"} for row in rows]
         self.assertTrue(trigger.complete_pr_build("8.1.3", rows, jobs))
         self.assertFalse(trigger.complete_pr_build("8.1.3", rows[:-1], jobs))
         jobs[0]["conclusion"] = "skipped"

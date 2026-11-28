@@ -99,7 +99,7 @@ class NativeToolPolicy(unittest.TestCase):
                 compare_abi_evidence(root / "before", root / "after")
 
     def test_workflow_seed_exact_key_and_gate(self):
-        jobs = yaml.safe_load((ROOT / ".github/workflows/build-release.yml").read_text())["jobs"]
+        jobs = yaml.safe_load((ROOT / ".github/workflows/build-triplet.yml").read_text())["jobs"]
         prepare = jobs["prepare"]["steps"]
         saved = next(s for s in prepare if s.get("uses","").startswith("actions/cache/save@"))
         restored = next(s for s in jobs["build"]["steps"] if s.get("name")=="Restore centrally prebuilt dependencies")
@@ -109,7 +109,7 @@ class NativeToolPolicy(unittest.TestCase):
         self.assertEqual(upload["with"]["name"],restored["with"]["name"])
         gate = next(i for i,s in enumerate(prepare) if "prepare-cache" in s.get("run",""))
         self.assertLess(gate,prepare.index(saved))
-        self.assertIn("!inputs.dry_run", jobs["publish"]["if"])
+        self.assertIn("!inputs.dry_run", yaml.safe_load((ROOT / ".github/workflows/build-release.yml").read_text())["jobs"]["publish"]["if"])
 
 
 class VcpkgVersionDeclaration(unittest.TestCase):
@@ -158,7 +158,7 @@ class DynamicCIConfiguration(unittest.TestCase):
                 require_complete_targets(rows,version="8.1.3",targets=targets)
                 for i,row in enumerate(rows):
                     row["id"]=str(i)
-                jobs=[{"name":"build / ffbuild-"+row["id"],"conclusion":"success"} for row in rows]
+                jobs=[{"name":"build / "+row["triplet"]+" / ffbuild-"+row["id"],"conclusion":"success"} for row in rows]
                 self.assertTrue(complete_pr_build("8.1.3",rows,jobs))
                 self.assertFalse(complete_pr_build("8.1.3",rows[:-1],jobs))
                 with self.assertRaisesRegex(ValueError,"Incomplete CI target matrix"):
@@ -271,7 +271,7 @@ class DynamicCIConfiguration(unittest.TestCase):
         declared=set(action["outputs"])
         self.assertEqual({"vcpkg_tag","vcpkg_root","cache_dir","downloads_dir","repair_dir"},declared)
         import re
-        for filename in ("build-release.yml","auto-heal.yml","dependency-submission.yml"):
+        for filename in ("build-release.yml","build-triplet.yml","auto-heal.yml","dependency-submission.yml"):
             doc=yaml.safe_load((ROOT/".github/workflows"/filename).read_text(encoding="utf-8"))
             for job in doc["jobs"].values():
                 configured=False

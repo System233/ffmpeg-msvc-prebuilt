@@ -66,8 +66,8 @@ def classify(job: dict, log_text: str) -> tuple[str, str, bool]:
     unless an explicit out-of-scope failure is identified. A candidate is not
     presumed repairable until scope checks and complete native CI pass.
     """
-    name = str(job.get("name", "")).lower()
-    if "prepare-" in name or "/ prepare" in name:
+    name = str(job.get("name", "")).split(" / ")[-1].lower()
+    if name.startswith("prepare-") or name == "prepare":
         return ("prepare", "seed_dependency", False)
     if "download" in name:
         return ("download", "infrastructure", False)

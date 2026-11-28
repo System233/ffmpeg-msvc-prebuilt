@@ -70,8 +70,8 @@ def plan_native(scan: dict, *, state: PublishedState | None = None,
                          for version in descriptions]}
 
 
-def write_github_output(result: dict, path: Path) -> None:
-    """Emit a bounded single-version CI matrix; local JSON plans remain unrestricted."""
+def write_github_output(result: dict, path: Path, *, matrix: list[dict] | None = None) -> None:
+    """Validate flat work units and emit the requested CI matrix projection."""
     tasks = result["jobs"]
     # GitHub Actions' own 256-job limit is a platform constraint, not a
     # declaration of the current FFmpeg matrix size.
@@ -84,5 +84,5 @@ def write_github_output(result: dict, path: Path) -> None:
     if len(job_ids) != len(set(job_ids)):
         raise ValueError("Duplicate CI job identity")
     with path.open("a", encoding="utf-8") as output:
-        output.write(f"matrix={json.dumps(tasks, separators=(',', ':'))}\n")
+        output.write(f"matrix={json.dumps(tasks if matrix is None else matrix, separators=(',', ':'))}\n")
         output.write("publication_required=" + ("true" if result.get("publication_required", bool(tasks)) else "false") + "\n")

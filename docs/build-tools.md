@@ -147,13 +147,14 @@ ABIs. vcpkg must independently reproduce each selected exact ABI and spec
 graph without an FFmpeg overlay.
 No packages outside the declared CI matrix are intentionally prebuilt.
 
-CI's work order is:
+CI's work order is (Plan and Download are shared, then each Triplet runs independently):
 
 1. `plan` generates all versioned Ports including a pinned Master. It scans
    only the **one selected release version** for publication scheduling, but
    derives the shared dependency plan for all versions and all configured Triplets
    when there is work. Actual selected target graphs must be covered by that
-   dependency plan. It outputs only the Triplets with unpublished native ABI work. The ARM SDK
+   dependency plan. It outputs only the Triplets with unpublished native ABI work,
+   grouping their exact Worker rows without duplicating the flat plan artifact. The ARM SDK
    selection workaround is applied **before** the ABI scan, matching Prepare
    and Build runners so the planned compiler ABI does not depend on a different
    SDK selection.
@@ -162,7 +163,8 @@ CI's work order is:
    and saves the consolidated downloads. Previously published download caches are
    used as fallback sources. Download-only execution resolves package specs,
    not binary ABI equality across runners.
-3. `prepare` runs once per **needed Triplet**, restoring a prior binary Seed
+3. The parent matrix calls `build-triplet.yml` once per **needed Triplet**.
+   Its `prepare` job restores a prior binary Seed
    when possible. The native preparation command verifies each batch ABI against Plan before installation.
    A new ABI set restores the previous cache for that Triplet and lets native
    vcpkg reuse matching archives and populate only missing packages. If the
@@ -175,7 +177,9 @@ CI's work order is:
    Prepare uploads the verified archive set once per needed Triplet as an
    attempt-bound artifact (five-day retention, matching generated Ports).
    The persistent binary cache is only an accelerator for future Prepare runs.
-4. Each `build` Worker downloads the exact Plan's verified Seed artifact,
+4. As soon as that Triplet's Prepare succeeds, its Worker matrix starts;
+   other Triplets do not block it. Both matrix levels disable fail-fast.
+   Each `build` Worker downloads the exact Plan's verified Seed artifact,
    independently of eviction of persistent caches. Source downloads are an
    optional accelerator: vcpkg downloads missing sources and pinned tools as needed.
    Missing Seed artifacts or external binary ABIs fail the job rather than
@@ -190,6 +194,10 @@ CI's work order is:
    remaining native plan contains only FFmpeg and Tester. The target install
    does not allow recursive replacement. **After building, the Worker checks
    buildtree logs** as defense in depth. Only FFmpeg and Tester may build.
+5. Publish waits for all required Triplet workflows and validates the full
+   planned variant set, including reused records. An incomplete architecture
+   cannot publish a partial release. Up to four Triplets and four Workers per
+   Triplet may be scheduled concurrently, subject to GitHub runner limits.
 
 The binary cache namespace is scoped by pinned vcpkg version, Triplet and
 SHA256 of the newline-joined, lexically sorted **unique external native ABIs**.

@@ -72,10 +72,18 @@ class MatrixAndPolicyTests(unittest.TestCase):
         self.assertEqual(["select","plan","build"], workflow["jobs"]["publish"]["needs"])
         self.assertIn("needs.build.result == 'success'", workflow["jobs"]["publish"]["if"])
         self.assertEqual("4", workflow["jobs"]["build"]["strategy"]["max-parallel"])
-        self.assertIn("ffbuild.ci worker-package", str(workflow["jobs"]["build"]["steps"]))
+        triplet = yaml.load((ROOT / ".github/workflows/build-triplet.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        caller = workflow["jobs"]["build"]
+        self.assertEqual(["plan","download"], caller["needs"])
+        self.assertEqual("./.github/workflows/build-triplet.yml",caller["uses"])
+        self.assertEqual("false",caller["strategy"]["fail-fast"])
+        self.assertEqual("${{ toJSON(matrix.jobs) }}",caller["with"]["workers"])
+        self.assertEqual("prepare",triplet["jobs"]["build"]["needs"])
+        self.assertEqual("false",triplet["jobs"]["build"]["strategy"]["fail-fast"])
+        self.assertIn("ffbuild.ci worker-package",str(triplet["jobs"]["build"]["steps"]))
 
     def test_failure_evidence_is_ci_only(self):
-        workflow = yaml.load((ROOT / ".github/workflows/build-release.yml").read_text(encoding="utf-8"),
+        workflow = yaml.load((ROOT / ".github/workflows/build-triplet.yml").read_text(encoding="utf-8"),
                              Loader=yaml.BaseLoader)
         for name in ("build",):
             steps = workflow["jobs"][name]["steps"]

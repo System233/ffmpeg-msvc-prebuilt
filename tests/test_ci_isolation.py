@@ -35,7 +35,7 @@ class IsolatedE2ETests(unittest.TestCase):
         self.assertEqual("true", primary["jobs"]["build"]["with"]["skip_publish"])
 
     def test_skip_release_disables_packaging_in_worker(self):
-        ci = workflow("build-release.yml")
+        ci = workflow("build-triplet.yml")
         for name in ("build",):
             steps = ci["jobs"][name]["steps"]
             packages = [s for s in steps if s.get("name") ==
@@ -50,7 +50,7 @@ class IsolatedE2ETests(unittest.TestCase):
             self.assertTrue(any("ffbuild.ci worker-build" in s.get("run", "") for s in steps))
 
     def test_public_sdk_smoke_runs_after_archive_gate_before_upload(self):
-        steps = workflow("build-release.yml")["jobs"]["build"]["steps"]
+        steps = workflow("build-triplet.yml")["jobs"]["build"]["steps"]
         idx = next(i for i, step in enumerate(steps)
                    if step.get("name") == "Validate extracted public SDK and CLI")
         self.assertEqual("Verify and package installed vcpkg result", steps[idx-1]["name"])
@@ -62,7 +62,7 @@ class IsolatedE2ETests(unittest.TestCase):
                             for step in steps[idx+1:]))
 
     def test_installed_sdk_is_validated_even_without_release_packaging(self):
-        steps = workflow("build-release.yml")["jobs"]["build"]["steps"]
+        steps = workflow("build-triplet.yml")["jobs"]["build"]["steps"]
         idx = next(i for i, step in enumerate(steps)
                    if step.get("name") == "Validate independent installed SDK consumers")
         self.assertEqual("Verify no external dependencies were compiled by Worker", steps[idx-1]["name"])
