@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import os
-from concurrent.futures import ThreadPoolExecutor
-import shutil
 import shlex
-import xml.etree.ElementTree as ET
+import shutil
+import sys
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 import yaml
@@ -27,6 +29,29 @@ def _run(args, *, cwd=None, env=None):
         raise RuntimeError(f"SDK validation failed ({result.returncode}): {args[0]}\n"
                            + result.stdout + result.stderr)
     return result.stdout.strip()
+
+
+@contextmanager
+def _runner_temporary_directory(prefix: str):
+    """Create CI scratch space under GitHub's per-run temporary directory."""
+    parent = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
+    parent.mkdir(parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+    try:
+        yield directory
+    finally:
+        _remove_tree(directory)
+
+
+def _remove_tree(path: Path) -> None:
+    """Best-effort cleanup: a locked scratch file must not invalidate SDK evidence."""
+    try:
+        shutil.rmtree(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        print(f"WARNING: unable to remove temporary SDK validation path {path}: {exc}",
+              file=sys.stderr, flush=True)
 
 
 def _runtime_env(bin_dir: Path):
@@ -301,7 +326,7 @@ def _assert_windows_sdk(build: Path, sdk: str, targets: set[str]) -> None:
 
 def _consumer_binaries(build: Path, cfg: str, expected: set[str], *, env):
     output = build / cfg
-    shutil.rmtree(output, ignore_errors=True)
+    _remove_tree(output)
     # Let the native build tool schedule every target. Do not impose a
     # compiler worker count or an execution deadline.
     _run(["cmake", "--build", build, "--config", cfg, "--clean-first",
@@ -310,9 +335,11 @@ def _consumer_binaries(build: Path, cfg: str, expected: set[str], *, env):
     if set(binaries) != {output / name / (name + ".exe") for name in expected}:
         raise ValueError(f"Incomplete {build.name}/{cfg} consumer executables")
     for exe in binaries:
-        yield exe
-        shutil.rmtree(exe.parent)
-    shutil.rmtree(output)
+        try:
+            yield exe
+        finally:
+            _remove_tree(exe.parent)
+    _remove_tree(output)
 
 
 def _consumer_suite(prefix, root, *, triplet, generator, modules, linkage,
@@ -430,7 +457,7 @@ def validate_installed(prefix: Path, *, triplet: str, linkage: str, features=(),
     modules = _sdk_modules(prefix, required=features, installed=True)
     if _sdk_modules(prefix / "debug", required=features, installed=True) != modules:
         raise ValueError("Installed SDK Release/Debug module sets differ")
-    with tempfile.TemporaryDirectory(prefix="ffmpeg-installed-consumer-") as tmp:
+    with _runner_temporary_directory(prefix="ffmpeg-installed-consumer-") as tmp:
         results = _consumer_suite(prefix, Path(tmp), triplet=triplet, generator=generator,
                                   modules=modules, linkage=linkage, pkgconf=pkgconf,
                                   stage="installed", configs=_CONFIGS, native=True,
@@ -450,7 +477,7 @@ def validate_archives(binary: Path, debug: Path | None, *, triplet: str,
     execute = can_execute(triplet)
     if triplet in _NATIVE_RUNTIME and not execute:
         raise RuntimeError("Required native x64/x86 archive execution is unavailable")
-    with tempfile.TemporaryDirectory(prefix="ffmpeg-sdk-validation-") as tmp:
+    with _runner_temporary_directory(prefix="ffmpeg-sdk-validation-") as tmp:
         root = Path(tmp)
         prefix, build = root / "sdk with spaces", root / "consumer"
         prefix.mkdir()
