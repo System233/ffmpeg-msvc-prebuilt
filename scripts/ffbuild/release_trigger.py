@@ -146,7 +146,8 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
         raise ValueError("Unknown validation target architecture")
     if target_license and target_license not in axes["LICENSES"]:
         raise ValueError("Unknown validation target license")
-    manual_validation = (event_name == "workflow_dispatch" and ref == "refs/heads/main"
+    manual_validation = (event_name == "workflow_dispatch"
+                         and ref.startswith("refs/heads/")
                          and validation and skip)
     production = (event_name in ("workflow_dispatch", "schedule")
                   and ref == "refs/heads/main" and not manual_validation)
@@ -171,9 +172,15 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
         actual = commit_sha(git("rev-parse", "HEAD"))
         if actual != commit_sha(environ.get("GITHUB_SHA")):
             raise ValueError("Checkout differs from the dispatch source")
-        subprocess.run(["git", "merge-base", "--is-ancestor", actual, "origin/main"], check=True)
+        if manual_validation and ref != "refs/heads/main":
+            # Non-main dispatches are validation-only. Require the candidate to
+            # descend from the current main branch; never let a detached or
+            # unrelated history enter the native build pipeline.
+            subprocess.run(["git", "merge-base", "--is-ancestor", "origin/main", actual], check=True)
+        else:
+            subprocess.run(["git", "merge-base", "--is-ancestor", actual, "origin/main"], check=True)
     elif not validation or not skip:
-        raise ValueError("Only explicit main dispatch or scheduled Master may publish")
+        raise ValueError("Only explicit main dispatch or scheduled Master may publish; non-main dispatches require dry-run and skip-publish")
     if ref.startswith("refs/tags/"):
         raise ValueError("Tag pushes never build FFmpeg")
     if environ.get("GITHUB_EVENT_NAME") == "pull_request":

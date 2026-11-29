@@ -301,12 +301,39 @@ class ManualValidationScope(unittest.TestCase):
                 patch.object(release_trigger.subprocess, "run"):
             self.assertEqual("false", release_trigger.build_gate(payload, env)["production"])
             for change in ({"VALIDATION_ONLY": "false"}, {"SKIP_PUBLISH": "false"},
-                           {"GITHUB_REF": "refs/heads/topic"}, {"TARGET_ARCH": "x64-windows"},
+                           {"TARGET_ARCH": "x64-windows"},
                            {"TARGET_LICENSE": "nonfree"}):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     release_trigger.build_gate(payload, dict(env, **change))
             with self.assertRaises(ValueError):
                 release_trigger.build_gate({"inputs": dict(payload["inputs"], dry_run="false")}, env)
+
+    def test_non_main_dispatch_is_validation_only_and_must_descend_from_main(self):
+        sha = "b" * 40
+        env = {"GITHUB_REF": "refs/heads/ci/sdk-runner-temp",
+               "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_SHA": sha,
+               "TARGET_VERSION": "8.1.3", "VALIDATION_ONLY": "true",
+               "SKIP_PUBLISH": "true", "TARGET_ARCH": "x64-windows",
+               "TARGET_LICENSE": "lgpl"}
+        payload = {"inputs": {"yaml": "8.1.3", "dry_run": "true",
+                              "target_arch": "x64-windows", "target_license": "lgpl"}}
+        with (
+            patch.object(release_trigger, "git", return_value=sha),
+            patch.object(release_trigger.subprocess, "run") as run,
+        ):
+            result = release_trigger.build_gate(payload, env)
+            self.assertEqual("false", result["production"])
+            run.assert_called_once_with(
+                ["git", "merge-base", "--is-ancestor", "origin/main", sha], check=True)
+            for change in ({"VALIDATION_ONLY": "false"}, {"SKIP_PUBLISH": "false"},
+                           {"GITHUB_REF": "refs/tags/ci-test"},
+                           {"GITHUB_REF": "refs/heads/main", "VALIDATION_ONLY": "false"},
+                           {"TARGET_ARCH": "unknown"}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    release_trigger.build_gate(payload, dict(env, **change))
+            with self.assertRaises(ValueError):
+                release_trigger.build_gate(
+                    {"inputs": dict(payload["inputs"], dry_run="false")}, env)
 
 
 if __name__ == "__main__":
