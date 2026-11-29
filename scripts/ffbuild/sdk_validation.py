@@ -5,6 +5,9 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 import shutil
 import shlex
+import subprocess
+import time
+import xml.etree.ElementTree as ET
 import tempfile
 import zipfile
 from pathlib import Path
@@ -21,8 +24,14 @@ _CONSUMER_MODES = ("CONFIG", "MODULE", "LEGACY", "PKGCONFIG", "COMPONENT")
 
 
 def _run(args, *, cwd=None, env=None):
-    result = run_bounded(args, cwd=cwd, env=env,
-                         timeout=240 if "--build" in args else 60)
+    try:
+        result = run_bounded(args, cwd=cwd, env=env,
+                             timeout=240 if "--build" in args else 60)
+    except subprocess.TimeoutExpired as exc:
+        # Keep the last compiler/linker diagnostics rather than only the timer.
+        raise RuntimeError(f"SDK validation timed out: {exc}\n"
+                           + str(exc.stdout or "")[-12000:]
+                           + str(exc.stderr or "")[-4000:]) from exc
     if result.returncode:
         raise RuntimeError(f"SDK validation failed ({result.returncode}): {args[0]}\n"
                            + result.stdout + result.stderr)
@@ -274,6 +283,62 @@ def _consumer_env():
     return {k: v for k, v in os.environ.items() if k.upper() not in blocked}
 
 
+def _consumer_platform(generator: str, triplet: str) -> tuple[list[str], str | None]:
+    if not generator.startswith("Visual Studio"):
+        return [], None
+    platform = _ARCH[triplet]
+    sdk = None
+    if triplet == "arm-windows":
+        from .targets import ci_setting
+        sdk = ci_setting("ARM_WINDOWS_SDK")
+        # CMake >= 3.27: an explicit generator platform SDK cannot silently
+        # fall back to the newest installed SDK (which no longer supports ARM).
+        platform += ",version=" + sdk
+    return ["-A", platform], sdk
+
+
+def _assert_windows_sdk(build: Path, sdk: str, targets: set[str]) -> None:
+    # Inspect actual generated projects, not merely the configure arguments.
+    # All consumer modes, including the single component probe, use this gate.
+    for target in sorted(targets):
+        project = build / (target + ".vcxproj")
+        versions = {node.text for node in ET.parse(project).iter()
+                    if node.tag.rsplit("}", 1)[-1] == "WindowsTargetPlatformVersion"}
+        if versions != {sdk}:
+            raise ValueError(f"Unexpected Windows SDK in {target}: {versions}, expected {sdk}")
+
+
+def _consumer_binaries(build: Path, cfg: str, expected: set[str], *, linkage: str, env):
+    output = build / cfg
+    shutil.rmtree(output, ignore_errors=True)
+    if linkage == "static":
+        # Every static probe can link a large dependency closure. Bound each
+        # actual link separately and release its EXE/PDB before the next one.
+        # The static installed suite uses a fresh configure tree per mode.
+        for target in sorted(expected):
+            started = time.monotonic()
+            print(f"SDK static {build.name} {cfg}: building {target}", flush=True)
+            _run(["cmake", "--build", build, "--config", cfg, "--target", target,
+                  "--parallel", "2"], env=env)
+            binaries = sorted(output.rglob("check-*.exe"))
+            if binaries != [output / target / (target + ".exe")]:
+                raise ValueError(f"Incomplete static consumer executable: {cfg}/{target}")
+            yield binaries[0]
+            shutil.rmtree(binaries[0].parent)
+            print(f"SDK static {build.name} {cfg}: {target} passed in "
+                  f"{time.monotonic() - started:.1f}s", flush=True)
+    else:
+        # Shared public stages reuse a configure tree, so explicitly clean
+        # the build to prevent any prior stage from satisfying a link test.
+        _run(["cmake", "--build", build, "--config", cfg, "--clean-first",
+              "--parallel", "2"], env=env)
+        binaries = sorted(output.rglob("check-*.exe"))
+        if len(binaries) != len(expected) or {p.stem for p in binaries} != expected:
+            raise ValueError(f"Incomplete {build.name}/{cfg} consumer executables")
+        yield from binaries
+    shutil.rmtree(output)
+
+
 def _consumer_suite(prefix, root, *, triplet, generator, modules, linkage,
                     pkgconf, stage, configs, selected, native=False, modes=None,
                     full_only=False, crt=False, execute=True):
@@ -309,11 +374,8 @@ def _consumer_suite(prefix, root, *, triplet, generator, modules, linkage,
                     "-DFFBUILD_TESTER_FULL_ONLY=" + ("ON" if full_only else "OFF"),
                     "-DFFBUILD_TESTER_CRT_MATRIX=" + ("ON" if crt and mode == "CONFIG" else "OFF"),
                     "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>"]
-            if generator.startswith("Visual Studio"):
-                args += ["-A", _ARCH[triplet]]
-                if triplet == "arm-windows":
-                    from .targets import ci_setting
-                    args += ["-DCMAKE_SYSTEM_VERSION=" + ci_setting("ARM_WINDOWS_SDK")]
+            platform, sdk_version = _consumer_platform(generator, triplet)
+            args += platform
             if mode in ("CONFIG", "COMPONENT"):
                 args += ["-DCMAKE_PREFIX_PATH=" + prefix.as_posix()]
             if mode == "PKGCONFIG":
@@ -331,6 +393,8 @@ def _consumer_suite(prefix, root, *, triplet, generator, modules, linkage,
                           *("lib" + m for m in sorted(modules))], env=env)
             expected = tester_targets(modules, mode, full_only=full_only, crt=crt and mode=="CONFIG")
             _run(args, env=env)
+            if sdk_version is not None:
+                _assert_windows_sdk(build, sdk_version, expected)
             for cfg in batch:
                 sdk = selected[cfg]
                 if mode != "PKGCONFIG":
@@ -339,16 +403,9 @@ def _consumer_suite(prefix, root, *, triplet, generator, modules, linkage,
                         _assert_legacy_selection(build, cfg, sdk, modules, prefix=prefix)
                 else:
                     _assert_pkgconfig_selection(build, cfg, sdk, modules, full_only)
-                # Keep CMake's cache, but no binaries/deployed DLLs from a
-                # previous stage may make the new link or load appear valid.
-                shutil.rmtree(build / cfg, ignore_errors=True)
-                _run(["cmake", "--build", build, "--config", cfg, "--clean-first", "--parallel", "2"], env=env)
-                binaries = sorted((build / cfg).rglob("check-*.exe"))
-                if len(binaries) != len(expected) or {p.stem for p in binaries} != expected:
-                    raise ValueError(f"Incomplete {stage}/{mode}/{cfg} consumer executables")
-                # A real native compiler/linker is mandatory even for targets
-                # that cannot execute on this runner. Verify the PE machine.
-                for exe in binaries:
+                # Each result must come from a real native compiler/linker,
+                # including when this host cannot execute the target.
+                for exe in _consumer_binaries(build, cfg, expected, linkage=linkage, env=env):
                     if pe_machine(exe) != PE_MACHINE[triplet]:
                         raise ValueError(f"Wrong consumer architecture: {mode}/{cfg}/{exe.name}")
                     out = exe.parent
@@ -376,16 +433,16 @@ def _consumer_suite(prefix, root, *, triplet, generator, modules, linkage,
                                     "runtime": "passed" if execute else "skipped",
                                     **({} if execute else {"reason": "host_architecture_incompatible"})})
                 action = "compiled, linked and ran" if execute else "compiled and linked (runtime incompatible)"
-                print(f"SDK {stage} {mode} {cfg}: {len(binaries)} {action}", flush=True)
-                # Keep only configuration evidence. Static EXEs/PDBs and
-                # repeated DLL deployment copies need not remain on disk.
-                shutil.rmtree(build / cfg)
+                print(f"SDK {stage} {mode} {cfg}: {len(expected)} {action}", flush=True)
         return results
 
-    # Parallel independent configure/build trees, bounded to four MSBuild
-    # workers in total rather than multiplying by the matrix dimensions.
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = [row for group in pool.map(exercise, modes) for row in group]
+    # Do not run competing multi-GB static links on the same hosted runner.
+    # Shared SDK probes retain the existing independent-mode parallelism.
+    if linkage == "static":
+        results = [row for mode in modes for row in exercise(mode)]
+    else:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = [row for group in pool.map(exercise, modes) for row in group]
     return sorted(results, key=lambda row: row["id"])
 
 

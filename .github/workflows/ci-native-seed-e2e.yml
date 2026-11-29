@@ -155,6 +155,6 @@ jobs:
       seed_key: ${{ matrix.seed_key }}
       seed_prefix: ${{ matrix.prefix }}
       plan_attempt: ${{ needs.plan.outputs.plan_attempt }}
-      download_key: ${{ matrix.triplet == 'x64-windows' && format('{0}-e2e-miss-{1}', needs.plan.outputs.download_key, github.run_id) || needs.plan.outputs.download_key }}
+      download_key: ${{ needs.plan.outputs.download_key }}
       workers: ${{ toJSON(matrix.jobs) }}
       skip_release: false

@@ -519,6 +519,11 @@ linker error, and checks that a missing Debug dependency cannot silently
 resolve from Release. The full FFmpeg Native Tester and ZIP consumer checks
 remain separate end-to-end gates. No public Static SDK is introduced.
 The local static install retains its full third-party dependency graph.
+Independent ARM32 Visual Studio consumers require CMake 3.27 or later and
+select the exact ARM_WINDOWS_SDK through the generator platform version field.
+The generated MSBuild projects must confirm that SDK before native linking.
+Static acceptance links and checks each executable separately, with a bounded
+per-target timeout and immediate output cleanup; the case inventory is unchanged.
 Shared SDK private link/package/compile flags are removed without changing
 public requirements. The paired Port checks actual feature and license
 evidence; the explicit version3 switch requires GPLv3/LGPLv3 (or nonfree
