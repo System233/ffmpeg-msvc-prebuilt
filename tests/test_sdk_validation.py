@@ -1,14 +1,17 @@
 """Independent consumer toolchain and native build scheduling regressions."""
 from __future__ import annotations
 
+import io
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
 from ffbuild.sdk_validation import (
     _assert_windows_sdk, _consumer_platform, _consumer_binaries, _run,
+    _runner_temporary_directory, _remove_tree,
 )
 
 
@@ -47,6 +50,49 @@ class ConsumerPlatformTests(unittest.TestCase):
                 _assert_windows_sdk(root, expected, targets)
 
 
+class RunnerTemporaryDirectoryTests(unittest.TestCase):
+    def test_scratch_directory_uses_runner_temp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runner_temp = Path(tmp) / "runner temp"
+            runner_temp.mkdir()
+            with patch.dict(os.environ, {"RUNNER_TEMP": str(runner_temp)}):
+                with _runner_temporary_directory("sdk-test-") as scratch:
+                    self.assertEqual(runner_temp.resolve(), scratch.parent.resolve())
+                    self.assertTrue(scratch.is_dir())
+                self.assertFalse(scratch.exists())
+
+    def test_cleanup_failure_warns_and_does_not_raise(self):
+        target = Path("locked-sdk-scratch")
+        output = io.StringIO()
+        with patch("ffbuild.sdk_validation.shutil.rmtree",
+                   side_effect=PermissionError("sharing violation")):
+            with redirect_stderr(output):
+                _remove_tree(target)
+        self.assertIn("WARNING:", output.getvalue())
+        self.assertIn(str(target), output.getvalue())
+        self.assertIn("sharing violation", output.getvalue())
+
+    def test_missing_directory_is_not_a_cleanup_warning(self):
+        output = io.StringIO()
+        with patch("ffbuild.sdk_validation.shutil.rmtree",
+                   side_effect=FileNotFoundError()):
+            with redirect_stderr(output):
+                _remove_tree(Path("already-gone"))
+        self.assertEqual("", output.getvalue())
+
+    def test_runner_temp_cleanup_failure_warns_and_does_not_raise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = io.StringIO()
+            with patch.dict(os.environ, {"RUNNER_TEMP": tmp}):
+                with patch("ffbuild.sdk_validation.shutil.rmtree",
+                           side_effect=PermissionError("sharing violation")):
+                    with redirect_stderr(output):
+                        with _runner_temporary_directory("sdk-locked-") as scratch:
+                            self.assertTrue(scratch.is_dir())
+            self.assertIn("WARNING:", output.getvalue())
+            self.assertIn("sdk-locked-", output.getvalue())
+
+
 class ConsumerBuildTests(unittest.TestCase):
     def test_native_batch_has_no_worker_cap_and_validates_every_executable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -76,6 +122,26 @@ class ConsumerBuildTests(unittest.TestCase):
                     run.assert_called_once()
                 self.assertEqual(targets, seen)
                 self.assertFalse(output.exists())
+
+    def test_locked_consumer_output_warns_but_does_not_fail_sdk_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            targets = {"check-full"}
+
+            def build(args, **kwargs):
+                output = root / "Release" / "check-full"
+                output.mkdir(parents=True)
+                (output / "check-full.exe").write_bytes(b"probe")
+
+            output = io.StringIO()
+            with patch("ffbuild.sdk_validation._run", side_effect=build):
+                with patch("ffbuild.sdk_validation.shutil.rmtree",
+                           side_effect=PermissionError("sharing violation")):
+                    with redirect_stderr(output):
+                        binaries = list(_consumer_binaries(root, "Release", targets, env={}))
+            self.assertEqual(["check-full.exe"], [path.name for path in binaries])
+            self.assertIn("WARNING:", output.getvalue())
+            self.assertIn("sharing violation", output.getvalue())
 
     def test_missing_executable_is_fatal(self):
         with tempfile.TemporaryDirectory() as tmp:
