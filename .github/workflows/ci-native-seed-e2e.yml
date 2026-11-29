@@ -24,6 +24,10 @@ jobs:
       commit: ${{ steps.target.outputs.commit }}
       sha512: ${{ steps.target.outputs.sha512 }}
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python
       - name: Select isolated non-publishing test target
         id: target
         shell: bash
@@ -31,11 +35,9 @@ jobs:
           test "$GITHUB_REF" = refs/heads/ci/native-seed-e2e-20261128
           test "$GITHUB_EVENT_NAME" = push
           echo 'production=false' >> "$GITHUB_OUTPUT"
-          echo 'version=9.1' >> "$GITHUB_OUTPUT"
+          echo 'version=master' >> "$GITHUB_OUTPUT"
           echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
-          echo 'ref=' >> "$GITHUB_OUTPUT"
-          echo 'commit=' >> "$GITHUB_OUTPUT"
-          echo 'sha512=' >> "$GITHUB_OUTPUT"
+          python -m ffbuild.master
 
   plan:
     needs: select
@@ -70,7 +72,7 @@ jobs:
           FFBUILD_REF: ${{ needs.select.outputs.ref }}
           FFBUILD_COMMIT: ${{ needs.select.outputs.commit }}
           FFBUILD_SHA512: ${{ needs.select.outputs.sha512 }}
-          FFBUILD_TARGET_ARCH: ''
+          FFBUILD_TARGET_ARCH: 'x64-windows'
           FFBUILD_TARGET_LICENSE: ''
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
