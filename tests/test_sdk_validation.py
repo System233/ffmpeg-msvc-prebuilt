@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -49,66 +48,56 @@ class ConsumerPlatformTests(unittest.TestCase):
 
 
 class ConsumerBuildTests(unittest.TestCase):
-    def test_static_each_target_built_and_released_before_next(self):
+    def test_native_batch_has_no_worker_cap_and_validates_every_executable(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            calls = []
-            seen = []
             targets = {"check-full", "check-avcodec"}
             for cfg in ("Release", "Debug"):
                 output = root / cfg
                 output.mkdir()
                 (output / "check-stale.exe").touch()
+
                 def build(args, **kwargs):
-                    self.assertEqual(["cmake", "--build", root, "--config", cfg], args[:5])
-                    self.assertNotIn("--clean-first", args)
-                    self.assertFalse(list(output.rglob("check-*.exe")))
-                    target = args[args.index("--target") + 1]
-                    path = output / target
-                    path.mkdir(parents=True)
-                    (path / (target + ".exe")).write_bytes(b"probe")
-                    (path / (target + ".pdb")).write_bytes(b"symbols")
-                    calls.append((cfg, target))
-                with patch("ffbuild.sdk_validation._run", side_effect=build):
-                    for exe in _consumer_binaries(root, cfg, targets, linkage="static", env={}):
+                    self.assertEqual(["cmake", "--build", root, "--config", cfg,
+                                      "--clean-first", "--parallel"], args)
+                    self.assertFalse(output.exists())
+                    for target in targets:
+                        path = output / target
+                        path.mkdir(parents=True)
+                        (path / (target + ".exe")).write_bytes(b"probe")
+                        (path / (target + ".pdb")).write_bytes(b"symbols")
+
+                seen = set()
+                with patch("ffbuild.sdk_validation._run", side_effect=build) as run:
+                    for exe in _consumer_binaries(root, cfg, targets, env={}):
                         self.assertEqual(b"probe", exe.read_bytes())
                         self.assertTrue(exe.with_suffix(".pdb").is_file())
-                        seen.append((cfg, exe.stem))
+                        seen.add(exe.stem)
+                    run.assert_called_once()
+                self.assertEqual(targets, seen)
                 self.assertFalse(output.exists())
-            self.assertEqual([(cfg, target) for cfg in ("Release", "Debug") for target in sorted(targets)], calls)
-            self.assertEqual(calls, seen)
 
-    def test_static_missing_or_wrong_executable_is_fatal(self):
+    def test_missing_executable_is_fatal(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
             with patch("ffbuild.sdk_validation._run"):
-                with self.assertRaisesRegex(ValueError, "Incomplete static consumer"):
-                    list(_consumer_binaries(root, "Release", {"check-full"}, linkage="static", env={}))
+                with self.assertRaisesRegex(ValueError, "Incomplete"):
+                    list(_consumer_binaries(Path(tmp), "Release", {"check-full"}, env={}))
 
-    def test_shared_retains_clean_batch_build_and_exact_inventory(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            targets = {"check-full", "check-avcodec"}
-            def build(args, **kwargs):
-                self.assertIn("--clean-first", args)
-                self.assertNotIn("--target", args)
-                for target in targets:
-                    path = root / "Release" / target
-                    path.mkdir(parents=True)
-                    (path / (target + ".exe")).touch()
-            with patch("ffbuild.sdk_validation._run", side_effect=build) as run:
-                self.assertEqual(targets, {p.stem for p in _consumer_binaries(
-                    root, "Release", targets, linkage="shared", env={})})
-            run.assert_called_once()
-            self.assertFalse((root / "Release").exists())
+    def test_native_command_does_not_set_execution_deadline(self):
+        from subprocess import CompletedProcess
+        args = ["cmake", "--build", "build", "--parallel"]
+        with patch("ffbuild.sdk_validation.run_bounded",
+                   return_value=CompletedProcess(args, 0, "done", "")) as run:
+            self.assertEqual("done", _run(args))
+        run.assert_called_once_with(args, cwd=None, env=None)
 
-    def test_timeout_keeps_diagnostics_and_remains_fatal(self):
+    def test_actual_command_failure_remains_fatal(self):
+        from subprocess import CompletedProcess
         args = ["cmake", "--build", "build"]
-        with patch("ffbuild.sdk_validation.run_bounded", side_effect=subprocess.TimeoutExpired(
-                args, 240, output="link progress", stderr="link failure")) as run:
+        with patch("ffbuild.sdk_validation.run_bounded",
+                   return_value=CompletedProcess(args, 1, "link progress", "link failure")):
             with self.assertRaisesRegex(RuntimeError, "link failure"):
                 _run(args)
-        self.assertEqual(240, run.call_args.kwargs["timeout"])
 
 
 if __name__ == "__main__":

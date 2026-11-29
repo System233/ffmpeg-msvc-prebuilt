@@ -12,7 +12,6 @@ import json
 import os
 import shutil
 import sys
-import subprocess
 import tempfile
 import time
 import fnmatch
@@ -145,15 +144,15 @@ def is_native(group):
     return any(name.split(".", 1)[0] in NATIVE + REAL + REAL_STATIC for name in group)
 
 
-def run_group_isolated(names, timeout):
-    """Run one fixture group in a bounded, independently killable process."""
+def run_group_isolated(names):
+    """Run one fixture group in an independent process."""
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="ffmpeg-contract-worker-") as directory:
         result_file = Path(directory) / "result.json"
         command = [sys.executable, str(Path(__file__).resolve()), "--_worker",
                    str(result_file), *names]
         try:
-            process = run_bounded(command, timeout=timeout)
+            process = run_bounded(command)
             if process.returncode or not result_file.is_file():
                 raise RuntimeError(f"worker exit {process.returncode}: "
                                    + process.stdout + process.stderr)
@@ -161,9 +160,6 @@ def run_group_isolated(names, timeout):
             if result["tests"] != names:
                 raise RuntimeError("worker returned a different test group")
             return result
-        except subprocess.TimeoutExpired as exc:
-            error = f"Worker group timed out after {timeout:g}s: {', '.join(names)}"
-            log = (exc.output or "") + (exc.stderr or "")
         except Exception as exc:
             error = f"Worker failed: {exc!r}"
             log = ""
@@ -172,33 +168,12 @@ def run_group_isolated(names, timeout):
                 "log": error + "\n" + log}
 
 
-def execute_groups(groups, jobs, native_jobs, group_timeout=300):
-    """Separate capacity for lightweight probes and compiler/Port workloads."""
-    if jobs == 1:
-        for group in groups:
-            yield run_group_isolated(group, group_timeout)
+def execute_groups(groups):
+    """Start all independent fixture groups without a separate worker cap."""
+    if not groups:
         return
-
-    native = [g for g in groups if is_native(g)]
-    # Start expensive real SDK and native compiler cases before short Port
-    # probes. Otherwise the longest tests become a serial tail.
-    priority = {module: i for i, module in enumerate(REAL + REAL_STATIC + ("test_cmake_blackbox_msvc", "test_cmake_msvc", "test_cmake_port_contract"))}
-    native.sort(key=lambda g: min(priority[name.split(".", 1)[0]] for name in g))
-    quick = [g for g in groups if not is_native(g)]
-    n = min(native_jobs, jobs - bool(quick), len(native))
-    q = min(jobs - n, len(quick))
-    n = min(native_jobs, jobs - q, len(native))
-    # Threads only supervise subprocesses. Every test group gets a fresh
-    # interpreter and its own deadline; no ProcessPool shutdown can wait
-    # indefinitely on a stuck Python fixture.
-    with contextlib.ExitStack() as stack:
-        futures = {}
-        for shards, workers in ((quick, q), (native, n)):
-            if not shards:
-                continue
-            pool = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
-            for group in shards:
-                futures[pool.submit(run_group_isolated, group, group_timeout)] = group
+    with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+        futures = {pool.submit(run_group_isolated, group): group for group in groups}
         for future in as_completed(futures):
             group = futures[future]
             try:
@@ -254,16 +229,8 @@ def main():
     parser.add_argument("--module", action="append", choices=QUICK + NATIVE + REAL + REAL_STATIC,
                         help="Run only selected modules within the tier; repeatable")
     parser.add_argument("--match", help="Select test IDs by shell wildcard within selected modules")
-    parser.add_argument("--jobs", "-j", type=int, default=min(8, os.cpu_count() or 1),
-                        help="Total concurrent test processes (default: up to 8)")
-    parser.add_argument("--native-jobs", type=int, default=2,
-                        help="Maximum concurrent native/Port test processes (default: 2)")
-    parser.add_argument("--group-timeout", type=float, default=300,
-                        help="Hard deadline for each isolated test group in seconds (default: 300)")
     parser.add_argument("--report", type=Path, help="Optional JSON result report")
     args = parser.parse_args()
-    if args.jobs < 1 or args.native_jobs < 1 or not 0 < args.group_timeout < float("inf"):
-        parser.error("Concurrency and finite group timeout must be positive")
 
     if os.name != "nt":
         parser.error("MSVC SDK contracts require a native Windows host")
@@ -311,20 +278,16 @@ def main():
     os.environ["MSBUILDDISABLENODEREUSE"] = "1"
     planned = [test.id() for test in iter_tests(suite)]
     groups = group_tests(suite)
-    print(f"Running {len(planned)} tests in {len(groups)} independent groups "
-          f"(jobs={args.jobs}, native-jobs={args.native_jobs})", flush=True)
+    print(f"Running {len(planned)} tests in {len(groups)} independent groups", flush=True)
     started = time.monotonic()
     results = []
-    for result in execute_groups(groups, args.jobs, args.native_jobs, args.group_timeout):
+    for result in execute_groups(groups):
         results.append(result)
         print(result.pop("log"), end="", flush=True)
     report = {
         "tier": args.tier,
         "modules": modules,
         "match": args.match,
-        "jobs": args.jobs,
-        "native_jobs": args.native_jobs,
-        "group_timeout": args.group_timeout,
         "duration_seconds": round(time.monotonic() - started, 3),
         **aggregate(results, planned),
     }

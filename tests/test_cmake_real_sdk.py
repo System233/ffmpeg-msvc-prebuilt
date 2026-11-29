@@ -105,7 +105,7 @@ class RealFFmpegSDKContract(unittest.TestCase):
                       "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>"])
         for config, folder in (("Release", ""), ("Debug", "debug")):
             with self.subTest(config=config):
-                self.checked(["cmake", "--build", build, "--config", config, "--parallel", "4"])
+                self.checked(["cmake", "--build", build, "--config", config, "--parallel"])
                 executables = sorted((build / config).rglob("check-*.exe"))
                 self.assertEqual(expected, {p.name for p in executables})
                 for exe in executables:

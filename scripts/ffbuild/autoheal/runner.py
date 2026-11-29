@@ -8,7 +8,6 @@ import re
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 from . import build as native
@@ -54,7 +53,7 @@ def configure_pi(directory: Path) -> tuple[list[str], dict]:
     return command, env
 
 
-def run_pi(command: list[str], env: dict, prompt: str, *, resume: bool, timeout: float) -> int:
+def run_pi(command: list[str], env: dict, prompt: str, *, resume: bool) -> int:
     args = [*command, "--print", "--mode", "json", "--provider", "autoheal",
             "--model", env["OPENAI_MODEL"], "--no-extensions",
             "--extension", str(Path(__file__).with_name("extensions") / "responses.ts"),
@@ -63,7 +62,7 @@ def run_pi(command: list[str], env: dict, prompt: str, *, resume: bool, timeout:
             "--tools", "read,write,edit,powershell" if os.name == "nt" else "read,write,edit,bash", *(["--continue"] if resume else [])]
     # The prompt is stdin rather than an argument (Windows length/escaping limits).
     result = subprocess.run(args, env=env, input=prompt, encoding="utf-8", errors="replace",
-                            timeout=timeout, check=False, capture_output=True)
+                            check=False, capture_output=True)
     # Keep the session in the private runtime directory. Do not emit raw tool arguments
     # or provider responses to the public CI log.
     log = Path(env["PI_CODING_AGENT_DIR"]) / "last-events.jsonl"
@@ -97,7 +96,7 @@ def _declined(base: str) -> bool:
     return git("rev-parse", "HEAD") == base and not git("status", "--porcelain", "--untracked-files=no")
 
 
-def supervise(*, budget: float) -> int:
+def supervise() -> int:
     data = native.context()
     base, target = data["base_sha"], data["target_yaml"]
     root = Path.cwd()
@@ -108,15 +107,10 @@ def supervise(*, budget: float) -> int:
     (directory / "verification.json").unlink(missing_ok=True)
     command, env = configure_pi(directory / "pi")
     prompt = Path("scripts/ffbuild/autoheal/prompts/repair.md").read_text(encoding="utf-8")
-    deadline = time.monotonic() + budget
     resume = False
     agent_failures = 0
-    while time.monotonic() < deadline:
-        try:
-            rc = run_pi(command, env, prompt, resume=resume, timeout=deadline - time.monotonic())
-        except subprocess.TimeoutExpired:
-            print("Repair budget exhausted", flush=True)
-            return 4
+    while True:
+        rc = run_pi(command, env, prompt, resume=resume)
         resume = True
         if rc:
             agent_failures += 1
@@ -149,12 +143,8 @@ def supervise(*, budget: float) -> int:
                 raise ValueError("Candidate has unstaged tracked modifications")
             results = []
             for item in plan:
-                if time.monotonic() >= deadline:
-                    return 4
                 result = native.build(item["spec"], clean=True)
                 results.append(dict(result, jobs=item["jobs"], reason=item["reason"]))
-            if time.monotonic() >= deadline:
-                return 4
             if (git("write-tree") != tree or git("diff", "--name-only")
                     or set(check_worktree(target, base, root)) != set(paths)):
                 raise ValueError("Candidate changed during independent verification")
@@ -175,16 +165,12 @@ def supervise(*, budget: float) -> int:
             prompt = ("The independent verification failed. Continue modifying the same candidate; "
                       "do not disable features or change tests.\n" + str(exc)[-4000:])
             print(prompt, flush=True)
-    return 4
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--budget-seconds", type=int, default=10800)
-    args = parser.parse_args()
-    if args.budget_seconds <= 0:
-        parser.error("Budget must be positive")
-    raise SystemExit(supervise(budget=args.budget_seconds))
+    parser.parse_args()
+    raise SystemExit(supervise())
 
 
 if __name__ == "__main__":

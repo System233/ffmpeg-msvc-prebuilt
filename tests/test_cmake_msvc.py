@@ -28,7 +28,7 @@ class NativeLinkageTests(unittest.TestCase):
             consumer.mkdir()
 
             def run(args, *, success=True, reason=None):
-                result = run_command([str(a) for a in args], timeout=120)
+                result = run_command([str(a) for a in args])
                 output = result.stdout + result.stderr
                 self.assertEqual(success, result.returncode == 0, output)
                 if reason:
@@ -69,7 +69,7 @@ extern "C" int avutil_version(void) {
             generator = ["-G", "Visual Studio 17 2022", "-A", "x64"]
             run(["cmake", "-S", producer, "-B", root / "pb", *generator, f"-DSDK={sdk.as_posix()}"])
             for cfg in ("Release", "Debug"):
-                run(["cmake", "--build", root / "pb", "--config", cfg, "--parallel", "2"])
+                run(["cmake", "--build", root / "pb", "--config", cfg, "--parallel"])
 
             header = sdk / "include/libavutil/avutil.h"
             header.parent.mkdir(parents=True)
@@ -112,7 +112,7 @@ int main() {
             args = ["cmake", "-S", consumer, "-B", build, *generator, f"-DCMAKE_PREFIX_PATH={sdk.as_posix()}"]
             run(args)
             for cfg in ("Release", "Debug"):
-                run(["cmake", "--build", build, "--config", cfg, "--parallel", "2"])
+                run(["cmake", "--build", build, "--config", cfg, "--parallel"])
                 for mode in ("demand", "full", "legacy"):
                     run([build / cfg / f"check-{mode}.exe"])
 

@@ -8,7 +8,6 @@ import re
 import subprocess
 import tarfile
 import tempfile
-import time
 from pathlib import Path
 from urllib.request import Request, build_opener, HTTPRedirectHandler, urlopen
 
@@ -25,9 +24,6 @@ from ..markdown import render_template
 MAX_PATCH = 512 * 1024
 MAX_FILE = 4 * 1024 * 1024
 MAX_RESPONSE = 8 * 1024 * 1024
-MAX_CALLS = 24
-MAX_TURNS = 12
-AUDIT_SECONDS = 900
 
 STRING = {"type": "string"}
 FINDING = {"type": "object", "additionalProperties": False,
@@ -169,12 +165,12 @@ class NoRedirect(HTTPRedirectHandler):
         raise ValueError("Responses endpoint redirected; refusing to forward credentials")
 
 
-def responses(config: APIConfig, body: dict, timeout: float) -> dict:
+def responses(config: APIConfig, body: dict) -> dict:
     req = Request(config.base_url + "/responses", data=json.dumps(body).encode("utf-8"),
                   headers={"Authorization": "Bearer " + config.key, "Content-Type": "application/json"},
                   method="POST")
     # Do not log provider payloads, response bodies or authorization headers.
-    with build_opener(NoRedirect()).open(req, timeout=timeout) as stream:
+    with build_opener(NoRedirect()).open(req) as stream:
         raw = stream.read(MAX_RESPONSE + 1)
     if len(raw) > MAX_RESPONSE:
         raise ValueError("Oversized Responses reply")
@@ -270,19 +266,13 @@ class Context:
 def review(config: APIConfig, prompt: str, context: Context) -> tuple[dict, str]:
     instruction = (ROOT / ".agents/skills/ffmpeg-autoheal-audit/SKILL.md").read_text(encoding="utf-8")
     history = [{"role": "user", "content": prompt}]
-    deadline = time.monotonic() + AUDIT_SECONDS
-    calls = 0
     seen = set()
-    for _ in range(MAX_TURNS):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("Audit budget exhausted")
+    while True:
         body = {"model": config.model, "instructions": instruction, "input": history,
                 "tools": [{"type": "web_search"}, READ_CONTEXT], "tool_choice": "auto",
                 "store": False, "include": ["reasoning.encrypted_content"],
-                "text": {"format": {"type": "json_schema", "name": "patch_audit", "strict": True, "schema": VERDICT}},
-                "max_output_tokens": 16000}
-        result = responses(config, body, timeout=min(remaining, 180))
+                "text": {"format": {"type": "json_schema", "name": "patch_audit", "strict": True, "schema": VERDICT}}}
+        result = responses(config, body)
         output = result["output"]
         if any(not isinstance(item, dict) or (item.get("type") == "message" and
                 (not isinstance(item.get("content"), list) or any(not isinstance(part, dict) for part in item["content"])))
@@ -299,10 +289,9 @@ def review(config: APIConfig, prompt: str, context: Context) -> tuple[dict, str]
             for item in functions:
                 call_id = item.get("call_id")
                 if (item.get("name") != "read_context" or not isinstance(call_id, str) or not call_id
-                        or call_id in seen or calls >= MAX_CALLS):
-                    raise ValueError("Unexpected or excessive audit function call")
+                        or call_id in seen):
+                    raise ValueError("Unexpected or repeated audit function call")
                 seen.add(call_id)
-                calls += 1
                 try:
                     content = context.read(json.loads(item["arguments"]))
                 except (ValueError, OSError, KeyError, UnicodeError, subprocess.CalledProcessError, tarfile.TarError):
@@ -320,7 +309,6 @@ def review(config: APIConfig, prompt: str, context: Context) -> tuple[dict, str]
         if context.read_failed and verdict["decision"] == "approve":
             raise ValueError("Approval after unavailable evidence is not allowed")
         return verdict, result["id"]
-    raise ValueError("Audit turn budget exceeded")
 
 
 def write_record(output: Path, record: dict) -> None:

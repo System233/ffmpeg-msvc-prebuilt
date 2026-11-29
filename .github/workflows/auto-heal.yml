@@ -59,16 +59,9 @@ jobs:
     needs: [triage, sync-pr]
     if: ${{ always() && needs.triage.outputs.repair_target != '' && (needs.sync-pr.result == 'success' || needs.sync-pr.result == 'skipped') }}
     runs-on: windows-2022
-    timeout-minutes: 300
-    concurrency:
-      group: autoheal-repair-${{ needs.triage.outputs.repair_target }}
-      cancel-in-progress: false
-      queue: max
     permissions:
       contents: read
       actions: read
-    env:
-      FFBUILD_REPAIR_BUDGET_SECONDS: '10800'
     steps:
       - uses: actions/checkout@v6
         with:
@@ -125,7 +118,6 @@ jobs:
     needs: [triage, repair]
     if: ${{ !cancelled() && needs.repair.result == 'success' && needs.triage.outputs.repair_target != '' }}
     runs-on: windows-2022
-    timeout-minutes: 300
     permissions:
       contents: read
       actions: read
@@ -197,7 +189,6 @@ jobs:
     needs: [triage, verify]
     if: ${{ !cancelled() && needs.verify.result == 'success' && needs.triage.outputs.repair_target != '' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
     permissions:
       contents: read
       actions: read

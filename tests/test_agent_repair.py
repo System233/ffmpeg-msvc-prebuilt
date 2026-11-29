@@ -100,7 +100,7 @@ class Supervisor(unittest.TestCase):
             self.assertTrue(kwargs["clean"])
             return RESULT
         with mock.patch.object(runner, "run_pi", side_effect=self.candidate), mock.patch.object(native, "build", side_effect=build) as worker:
-            self.assertEqual(0, runner.supervise(budget=30))
+            self.assertEqual(0, runner.supervise())
         worker.assert_called_once_with(SPEC, clean=True)
         evidence = json.loads((self.directory / "verification.json").read_text())
         self.assertEqual(runner.git("rev-parse", "HEAD^{tree}"), evidence["tree"])
@@ -117,14 +117,14 @@ class Supervisor(unittest.TestCase):
             def first(*args, **kwargs):
                 return incomplete() if pi.call_count == 1 else 1
             pi.side_effect = first
-            self.assertEqual(6, runner.supervise(budget=30))
+            self.assertEqual(6, runner.supervise())
         worker.assert_not_called()
         self.assertEqual(self.base, runner.git("rev-parse", "HEAD"))
         self.assertFalse((self.directory / "verification.json").exists())
 
     def test_failed_build_resumes_same_session(self):
         with mock.patch.object(runner, "run_pi", side_effect=self.candidate) as pi, mock.patch.object(native, "build", side_effect=[native.BuildFailure("compile"), RESULT]):
-            self.assertEqual(0, runner.supervise(budget=30))
+            self.assertEqual(0, runner.supervise())
         self.assertEqual(2, pi.call_count)
         self.assertFalse(pi.call_args_list[0].kwargs["resume"])
         self.assertTrue(pi.call_args_list[1].kwargs["resume"])
@@ -132,20 +132,20 @@ class Supervisor(unittest.TestCase):
 
     def test_environment_failure_does_not_commit(self):
         with mock.patch.object(runner, "run_pi", side_effect=self.candidate), mock.patch.object(native, "build", side_effect=native.EnvironmentFailure("cache")):
-            self.assertEqual(5, runner.supervise(budget=30))
+            self.assertEqual(5, runner.supervise())
         self.assertEqual(self.base, runner.git("rev-parse", "HEAD"))
         self.assertFalse((self.directory / "verification.json").exists())
 
     def test_decline_no_build_or_commit(self):
         Path("fix_report.md").write_text("Decision: no_safe_fix\nRoot cause: unknown\n")
         with mock.patch.object(runner, "run_pi", return_value=0), mock.patch.object(native, "build") as worker:
-            self.assertEqual(3, runner.supervise(budget=30))
+            self.assertEqual(3, runner.supervise())
         worker.assert_not_called()
         self.assertEqual(self.base, runner.git("rev-parse", "HEAD"))
 
     def test_agent_failure_is_bounded(self):
         with mock.patch.object(runner, "run_pi", return_value=1) as pi, mock.patch.object(native, "build") as worker:
-            self.assertEqual(6, runner.supervise(budget=30))
+            self.assertEqual(6, runner.supervise())
         self.assertEqual(3, pi.call_count)
         worker.assert_not_called()
 
@@ -154,6 +154,6 @@ class Supervisor(unittest.TestCase):
             def first(*args, **kwargs):
                 return self.candidate() if pi.call_count == 1 else 1
             pi.side_effect = first
-            self.assertEqual(6, runner.supervise(budget=30))
+            self.assertEqual(6, runner.supervise())
         self.assertEqual(self.base, runner.git("rev-parse", "HEAD"))
         self.assertFalse((self.directory / "verification.json").exists())

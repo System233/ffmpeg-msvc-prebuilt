@@ -186,8 +186,7 @@ def repair(report: dict, yaml: str, output: Path) -> None:
     env.pop("GH_TOKEN", None)
     env.pop("GITHUB_TOKEN", None)
     result = subprocess.run(
-        [sys.executable, "-m", "ffbuild.autoheal.runner", "--budget-seconds",
-         os.environ.get("FFBUILD_REPAIR_BUDGET_SECONDS", "10800")], env=env, check=False,
+        [sys.executable, "-m", "ffbuild.autoheal.runner"], env=env, check=False,
     )
     if result.returncode == 3:
         if (_git("rev-parse", "HEAD").lower() != base_sha.lower() or
@@ -209,7 +208,7 @@ def repair(report: dict, yaml: str, output: Path) -> None:
         print("Diagnosis completed without an authorized repair candidate.")
         return
     if result.returncode:
-        reason = {4: "budget_exceeded", 5: "environment_failed"}.get(result.returncode, "agent_failed")
+        reason = {5: "environment_failed"}.get(result.returncode, "agent_failed")
         raise RuntimeError(f"Pi repair ended without verified candidate: {reason}")
     paths = check_worktree(incident.yaml, base_sha, Path.cwd())
     changes = _changed()
