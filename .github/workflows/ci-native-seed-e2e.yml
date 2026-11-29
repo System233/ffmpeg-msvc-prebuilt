@@ -31,7 +31,7 @@ jobs:
           test "$GITHUB_REF" = refs/heads/ci/native-seed-e2e-20261128
           test "$GITHUB_EVENT_NAME" = push
           echo 'production=false' >> "$GITHUB_OUTPUT"
-          echo 'version=4.4.8' >> "$GITHUB_OUTPUT"
+          echo 'version=7.1.5' >> "$GITHUB_OUTPUT"
           echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
           echo 'ref=' >> "$GITHUB_OUTPUT"
           echo 'commit=' >> "$GITHUB_OUTPUT"
