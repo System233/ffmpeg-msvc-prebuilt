@@ -106,12 +106,11 @@ build. New-version PRs may add a previously nonexistent family template
 only if it is empty and leaves all old versions unchanged. A source-less
 family template can acquire a pinned source only if existing versions remain unchanged.
 
-## Repair limits and recursion
+## Repair integrity and recursion
 
-- One persistent Pi session per incident, with a 180-minute repair budget and a
-  300-minute Runner job timeout. Three consecutive Agent invocation failures abort.
+- One persistent Pi session per incident, with no project-defined time budget
+  or Job timeout. Three consecutive Agent invocation failures abort.
 - Maximum CI-verified Repair rounds per bot PR: 2.
-- Maximum concurrent Repair jobs: 2.
 - At most one active bot repair PR per version and original error signature.
 - Original run attempts and newer PR HEADs are verified before repair.
 - Bot PR CI failures continue the same incident, using the original PR
@@ -255,7 +254,7 @@ and PE/COFF architecture verification are mandatory; executable smoke tests
 run only on compatible Windows hosts. A cross-target runtime skip is explicit.
 
 Supervisor feedback returns to the same session until clean verification
-passes or the budget/environment fails. The supervisor commits the exact
+passes, the Agent declines, or the environment/Agent fails. The supervisor commits the exact
 proposal tree; a fresh Verify Runner replays the exact patch and replaces the
 original manifest validation with its own clean-build evidence. Only its attempt-scoped
 artifact is eligible for audit and delivery. Manifest schema 2 binds the patch,

@@ -1,4 +1,4 @@
-"""Bounded subprocess execution for SDK and native contract validation."""
+"""Non-interactive subprocess execution for SDK and native contract validation."""
 from __future__ import annotations
 
 import os
@@ -15,12 +15,10 @@ PRIVATE_RUNNER_ENV = frozenset({"OPENAI_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", "G
 
 
 def run_bounded(args, *, env=None, cwd=None, check=False, timeout=None):
-    """Run a non-interactive command with bounded process-tree lifetime."""
+    """Run a non-interactive command to completion; optional explicit cancellation."""
     args = [str(a) for a in args]
     env = dict(os.environ if env is None else env)
     env["MSBUILDDISABLENODEREUSE"] = "1"
-    if timeout is None:
-        timeout = 120 if "--build" in args else 60
     # Files, not pipes: an exited MSBuild child cannot keep communicate()
     # blocked by retaining a pipe handle. Disable node reuse as well.
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:

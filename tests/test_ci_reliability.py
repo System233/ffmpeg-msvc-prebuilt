@@ -66,12 +66,12 @@ class MatrixAndPolicyTests(unittest.TestCase):
         self.assertIn("force", workflow["on"]["workflow_call"]["inputs"])
         self.assertIn("!inputs.force", workflow["jobs"]["publish"]["if"])
 
-    def test_only_one_bounded_worker_matrix_required_for_publication(self):
+    def test_all_worker_matrices_required_for_publication(self):
         workflow = yaml.load((ROOT / ".github/workflows/build-release.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
         self.assertNotIn("build-extra", workflow["jobs"])
         self.assertEqual(["select","plan","build"], workflow["jobs"]["publish"]["needs"])
         self.assertIn("needs.build.result == 'success'", workflow["jobs"]["publish"]["if"])
-        self.assertEqual("4", workflow["jobs"]["build"]["strategy"]["max-parallel"])
+        self.assertNotIn("max-parallel", workflow["jobs"]["build"]["strategy"])
         triplet = yaml.load((ROOT / ".github/workflows/build-triplet.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
         caller = workflow["jobs"]["build"]
         self.assertEqual(["plan","download"], caller["needs"])
@@ -80,7 +80,26 @@ class MatrixAndPolicyTests(unittest.TestCase):
         self.assertEqual("${{ toJSON(matrix.jobs) }}",caller["with"]["workers"])
         self.assertEqual("prepare",triplet["jobs"]["build"]["needs"])
         self.assertEqual("false",triplet["jobs"]["build"]["strategy"]["fail-fast"])
+        self.assertNotIn("max-parallel", triplet["jobs"]["build"]["strategy"])
         self.assertIn("ffbuild.ci worker-package",str(triplet["jobs"]["build"]["steps"]))
+
+    def test_version_pipeline_is_only_build_resource_gate(self):
+        for filename in ("build-release.yml", "build-triplet.yml", "build-all.yml", "auto-heal.yml"):
+            workflow = yaml.load((ROOT / ".github/workflows" / filename).read_text(encoding="utf-8"),
+                                 Loader=yaml.BaseLoader)
+            for name, job in workflow["jobs"].items():
+                with self.subTest(workflow=filename, job=name):
+                    self.assertNotIn("timeout-minutes", job)
+                    self.assertNotIn("max-parallel", job.get("strategy", {}))
+            if filename == "build-release.yml":
+                self.assertEqual("ffbuild-native-production", workflow["concurrency"]["group"])
+                self.assertEqual("false", workflow["concurrency"]["cancel-in-progress"])
+                self.assertEqual("max", workflow["concurrency"]["queue"])
+            elif filename in ("build-all.yml", "build-triplet.yml"):
+                self.assertNotIn("concurrency", workflow)
+        self.assertNotIn("concurrency", yaml.load(
+            (ROOT / ".github/workflows/auto-heal.yml").read_text(encoding="utf-8"),
+            Loader=yaml.BaseLoader)["jobs"]["repair"])
 
     def test_failure_evidence_is_ci_only(self):
         workflow = yaml.load((ROOT / ".github/workflows/build-triplet.yml").read_text(encoding="utf-8"),

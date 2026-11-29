@@ -5,8 +5,6 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 import shutil
 import shlex
-import subprocess
-import time
 import xml.etree.ElementTree as ET
 import tempfile
 import zipfile
@@ -24,14 +22,7 @@ _CONSUMER_MODES = ("CONFIG", "MODULE", "LEGACY", "PKGCONFIG", "COMPONENT")
 
 
 def _run(args, *, cwd=None, env=None):
-    try:
-        result = run_bounded(args, cwd=cwd, env=env,
-                             timeout=240 if "--build" in args else 60)
-    except subprocess.TimeoutExpired as exc:
-        # Keep the last compiler/linker diagnostics rather than only the timer.
-        raise RuntimeError(f"SDK validation timed out: {exc}\n"
-                           + str(exc.stdout or "")[-12000:]
-                           + str(exc.stderr or "")[-4000:]) from exc
+    result = run_bounded(args, cwd=cwd, env=env)
     if result.returncode:
         raise RuntimeError(f"SDK validation failed ({result.returncode}): {args[0]}\n"
                            + result.stdout + result.stderr)
@@ -308,34 +299,19 @@ def _assert_windows_sdk(build: Path, sdk: str, targets: set[str]) -> None:
             raise ValueError(f"Unexpected Windows SDK in {target}: {versions}, expected {sdk}")
 
 
-def _consumer_binaries(build: Path, cfg: str, expected: set[str], *, linkage: str, env):
+def _consumer_binaries(build: Path, cfg: str, expected: set[str], *, env):
     output = build / cfg
     shutil.rmtree(output, ignore_errors=True)
-    if linkage == "static":
-        # Every static probe can link a large dependency closure. Bound each
-        # actual link separately and release its EXE/PDB before the next one.
-        # The static installed suite uses a fresh configure tree per mode.
-        for target in sorted(expected):
-            started = time.monotonic()
-            print(f"SDK static {build.name} {cfg}: building {target}", flush=True)
-            _run(["cmake", "--build", build, "--config", cfg, "--target", target,
-                  "--parallel", "2"], env=env)
-            binaries = sorted(output.rglob("check-*.exe"))
-            if binaries != [output / target / (target + ".exe")]:
-                raise ValueError(f"Incomplete static consumer executable: {cfg}/{target}")
-            yield binaries[0]
-            shutil.rmtree(binaries[0].parent)
-            print(f"SDK static {build.name} {cfg}: {target} passed in "
-                  f"{time.monotonic() - started:.1f}s", flush=True)
-    else:
-        # Shared public stages reuse a configure tree, so explicitly clean
-        # the build to prevent any prior stage from satisfying a link test.
-        _run(["cmake", "--build", build, "--config", cfg, "--clean-first",
-              "--parallel", "2"], env=env)
-        binaries = sorted(output.rglob("check-*.exe"))
-        if len(binaries) != len(expected) or {p.stem for p in binaries} != expected:
-            raise ValueError(f"Incomplete {build.name}/{cfg} consumer executables")
-        yield from binaries
+    # Let the native build tool schedule every target. Do not impose a
+    # compiler worker count or an execution deadline.
+    _run(["cmake", "--build", build, "--config", cfg, "--clean-first",
+          "--parallel"], env=env)
+    binaries = sorted(output.rglob("check-*.exe"))
+    if set(binaries) != {output / name / (name + ".exe") for name in expected}:
+        raise ValueError(f"Incomplete {build.name}/{cfg} consumer executables")
+    for exe in binaries:
+        yield exe
+        shutil.rmtree(exe.parent)
     shutil.rmtree(output)
 
 
@@ -405,7 +381,7 @@ def _consumer_suite(prefix, root, *, triplet, generator, modules, linkage,
                     _assert_pkgconfig_selection(build, cfg, sdk, modules, full_only)
                 # Each result must come from a real native compiler/linker,
                 # including when this host cannot execute the target.
-                for exe in _consumer_binaries(build, cfg, expected, linkage=linkage, env=env):
+                for exe in _consumer_binaries(build, cfg, expected, env=env):
                     if pe_machine(exe) != PE_MACHINE[triplet]:
                         raise ValueError(f"Wrong consumer architecture: {mode}/{cfg}/{exe.name}")
                     out = exe.parent
@@ -436,13 +412,9 @@ def _consumer_suite(prefix, root, *, triplet, generator, modules, linkage,
                 print(f"SDK {stage} {mode} {cfg}: {len(expected)} {action}", flush=True)
         return results
 
-    # Do not run competing multi-GB static links on the same hosted runner.
-    # Shared SDK probes retain the existing independent-mode parallelism.
-    if linkage == "static":
-        results = [row for mode in modes for row in exercise(mode)]
-    else:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            results = [row for group in pool.map(exercise, modes) for row in group]
+    # All independent discovery modes are eligible to run together.
+    with ThreadPoolExecutor(max_workers=len(modes)) as pool:
+        results = [row for group in pool.map(exercise, modes) for row in group]
     return sorted(results, key=lambda row: row["id"])
 
 

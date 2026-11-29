@@ -355,6 +355,23 @@ class AuditProtocol(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_review_can_continue_past_previous_turn_and_call_budgets(self):
+        cfg = APIConfig("https://example.invalid/v1", "test", "model")
+        ctx = mock.Mock()
+        ctx.read_failed = False
+        ctx.read.return_value = "{}"
+        turns = [{"id": str(i), "output": [{"type": "function_call", "call_id": str(i),
+                  "name": "read_context", "arguments": "{}"}]} for i in range(30)]
+        verdict = {"decision": "approve", "summary": "Verified", "findings": [], "limitations": []}
+        turns.append({"id": "done", "output": [{"type": "message", "role": "assistant",
+                       "content": [{"type": "output_text", "text": json.dumps(verdict)}]}]})
+        with mock.patch.object(audit, "responses", side_effect=turns) as response:
+            self.assertEqual((verdict, "done"), audit.review(cfg, "test", ctx))
+        self.assertEqual(31, response.call_count)
+        self.assertEqual(30, ctx.read.call_count)
+        self.assertNotIn("max_output_tokens", response.call_args.args[1])
+        self.assertEqual({}, response.call_args.kwargs)
+
     def test_refusal_or_incomplete_never_approve(self):
         cfg=APIConfig("https://example.invalid/v1","test","model")
         ctx=mock.Mock()

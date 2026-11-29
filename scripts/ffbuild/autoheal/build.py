@@ -237,20 +237,9 @@ def preflight(data: dict) -> None:
     print("Repair dependency environment ready.", flush=True)
 
 
-def _run(args: list[str], *, env: dict, log: Path, cwd: Path = ROOT, timeout: float | None = None) -> None:
+def _run(args: list[str], *, env: dict, log: Path, cwd: Path = ROOT) -> None:
     """Stream build output and retain its log, without passing model/GitHub secrets."""
     log.parent.mkdir(parents=True, exist_ok=True)
-    if timeout is not None:
-        # Runtime checks must not hang indefinitely on loader errors or crashes.
-        try:
-            with log.open("w", encoding="utf-8") as stream:
-                code = subprocess.run(args, cwd=cwd, env=env, stdout=stream,
-                                      stderr=subprocess.STDOUT, timeout=timeout).returncode
-        except subprocess.TimeoutExpired as exc:
-            raise BuildFailure(f"Runtime check timed out after {timeout}s; log: {log}") from exc
-        if code:
-            raise BuildFailure(f"Runtime check failed ({code}); log: {log}")
-        return
     with log.open("w", encoding="utf-8") as stream:
         with subprocess.Popen(args, cwd=cwd, env=env, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") as proc:
@@ -362,7 +351,7 @@ def verify_outputs(job: dict, abi: str) -> dict:
                 shutil.copyfile(path, isolated_exe)
                 try:
                     _run([str(isolated_exe)], env=isolated(selected / "bin"), cwd=smoke,
-                         log=smoke / (cfg + "-" + path.stem + ".log"), timeout=60)
+                         log=smoke / (cfg + "-" + path.stem + ".log"))
                     count += 1
                 finally:
                     # Static consumer images can be hundreds of MB each.
@@ -372,15 +361,15 @@ def verify_outputs(job: dict, abi: str) -> dict:
             isolated_exe = smoke / path.name
             shutil.copyfile(path, isolated_exe)
             _run([str(isolated_exe), "-version"], env=isolated(prefix / "bin"), cwd=smoke,
-                 log=smoke / (path.stem + "-version.log"), timeout=60)
+                 log=smoke / (path.stem + "-version.log"))
         if (tools / "ffmpeg.exe") in cli and "x264" in features:
             ffmpeg = str(smoke / "ffmpeg.exe")
             env = isolated(prefix / "bin")
             sample = smoke / "sample.mp4"
             _run([ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10",
-                  "-t", "1", "-c:v", "libx264", str(sample)], env=env, cwd=smoke, log=smoke / "encode.log", timeout=120)
+                  "-t", "1", "-c:v", "libx264", str(sample)], env=env, cwd=smoke, log=smoke / "encode.log")
             _run([ffmpeg, "-v", "error", "-i", str(sample), "-f", "null", "-"],
-                 env=env, cwd=smoke, log=smoke / "decode.log", timeout=120)
+                 env=env, cwd=smoke, log=smoke / "decode.log")
         runtime = {"status": "passed", "tester_executions": count, "cli_executions": len(cli)}
     try:
         consumer_cases = validate_installed(

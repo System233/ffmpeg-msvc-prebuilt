@@ -65,31 +65,17 @@ a filtered report as a complete tier result.
     python tests/run_cmake_contracts.py --tier native --module test_cmake_port_contract
     python tests/run_cmake_contracts.py --tier native --module test_cmake_blackbox_msvc --match "*shared_binary_overlay*"
 
-The runner executes independent test methods concurrently in isolated Python
-worker processes by default (up to eight workers). Tests with shared class
-or module fixtures stay together. The real SDK methods now each use a small
-isolated scratch copy (excluding PDBs), so their independent compile/run and
-archive acceptance checks also execute concurrently. Longer native/real
-work is submitted ahead of short Port probes.
-Native/Port work has a separate concurrency cap of two workers by default;
-this avoids oversubscribing MSBuild and compiler subprocesses. Both limits
-are configurable, and serial execution remains available for diagnosis:
-
-    python tests/run_cmake_contracts.py --tier native --jobs 8 --native-jobs 2
-    python tests/run_cmake_contracts.py --tier quick --jobs 1
+The runner executes all independent test groups concurrently in isolated
+Python processes. Tests with shared class or module fixtures stay together.
+The real SDK methods use isolated scratch copies (excluding PDBs).
+There is no separate native-worker quota or execution deadline.
 
 The report records the selected modules/filter, per-test timings, measured
 peak concurrency, worker failures and any methods not executed. Worker
-failure, missing tests and unexpected skips fail the gate. Test
-commands close stdin, disable MSBuild node reuse and use bounded waits
-(60 seconds for ordinary commands, 120 seconds for builds). On timeout,
-the bounded subprocess helper terminates the command tree and records an
-error; file-backed output avoids waiting for inherited pipe handles. Every
-fixture group runs in a fresh interpreter supervised by a hard deadline
-(default 300 seconds, --group-timeout). A hung worker is reported as
-unsuccessful evidence, independently of the remaining groups. The external
-task timeout is separate: run heavy modules or individual cases separately
-if a complete tier exceeds it.
+failure, missing tests and unexpected skips fail the gate. Test commands
+close stdin, disable MSBuild node reuse and use file-backed output to avoid
+waiting for inherited pipe handles. Each fixture group runs in a fresh
+interpreter. Select a narrower test scope for small local diagnostic runs.
 
 The historical RED runs returned nonzero for the failures below. The strict
 runner still rejects missing tests, failed assertions and unexpected skips.
@@ -345,9 +331,9 @@ The subprocess helper is shared by the contract fixtures and production
 archive acceptance. Archive extraction now deliberately uses a directory
 containing spaces and verifies actual --cflags/--libs tokenization, as well
 as the existing module, version, runtime and configuration checks.
-Each contract group is supervised by an independent process deadline;
-a deliberate hung-worker probe confirms that another worker can succeed
-and that the aggregate is still a failure, with no invented result.
+Each contract group runs in an independent process; a deliberate worker
+crash confirms that another worker can succeed and that the aggregate
+is still a failure, with no invented result.
 The quick suite and autoheal-native regression are separately verified.
 Direct PkgConfig use of third-party static dependencies still depends on
 those packages' own metadata; no global pkgconf wrapper or dependency

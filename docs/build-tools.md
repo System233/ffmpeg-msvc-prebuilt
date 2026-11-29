@@ -196,8 +196,10 @@ CI's work order is (Plan and Download are shared, then each Triplet runs indepen
    buildtree logs** as defense in depth. Only FFmpeg and Tester may build.
 5. Publish waits for all required Triplet workflows and validates the full
    planned variant set, including reused records. An incomplete architecture
-   cannot publish a partial release. Up to four Triplets and four Workers per
-   Triplet may be scheduled concurrently, subject to GitHub runner limits.
+   cannot publish a partial release. The version pipeline is serialized;
+   all required Triplets and Workers are eligible to run concurrently,
+   subject to GitHub runner capacity. No custom Job execution deadlines or
+   native compiler worker quotas are imposed.
 
 The binary cache namespace is scoped by pinned vcpkg version, Triplet and
 SHA256 of the newline-joined, lexically sorted **unique external native ABIs**.
@@ -500,7 +502,7 @@ Use the strict parallel runner rather than serial unittest discovery:
 
 ```powershell
 $env:PYTHONPATH = "scripts"
-python tests/run_cmake_contracts.py --tier quick --jobs 8
+python tests/run_cmake_contracts.py --tier quick
 ```
 
 CMake and Ninja are required for consumer configuration tests; pkgconf is
@@ -510,7 +512,7 @@ On a Windows host with Visual Studio 2022, opt into a small real MSVC test:
 
 ```powershell
 # Set the native prerequisites described in cmake-contract-baseline.md.
-python tests/run_cmake_contracts.py --tier native --jobs 8 --native-jobs 4
+python tests/run_cmake_contracts.py --tier native
 ```
 
 It builds real /MT and /MTd archives, links and executes all three consumer
@@ -522,8 +524,10 @@ The local static install retains its full third-party dependency graph.
 Independent ARM32 Visual Studio consumers require CMake 3.27 or later and
 select the exact ARM_WINDOWS_SDK through the generator platform version field.
 The generated MSBuild projects must confirm that SDK before native linking.
-Static acceptance links and checks each executable separately, with a bounded
-per-target timeout and immediate output cleanup; the case inventory is unchanged.
+All independent SDK discovery modes are eligible to run concurrently.
+CMake delegates parallelism to the native build tool without a numeric
+worker quota. Every executable is verified and its output directory released;
+there is no project-defined execution deadline.
 Shared SDK private link/package/compile flags are removed without changing
 public requirements. The paired Port checks actual feature and license
 evidence; the explicit version3 switch requires GPLv3/LGPLv3 (or nonfree
@@ -531,10 +535,10 @@ when selected). Windows pkgconf variable-path quoting is normalized for
 FFmpeg's own .pc files and producer-side library resolution also handles
 the quoting in existing dependency .pc files.
 
-The parallel runner has an independent hard deadline for every test group
-(default 300 seconds; use --group-timeout for large real builds), and
-reports timeout/worker failure as unsuccessful evidence. SDK archive
-validation uses a space-containing extraction path and bounded subprocesses.
+The parallel runner isolates each independent fixture group without a worker
+quota or a project-defined deadline. Worker failures and missing cases are
+unsuccessful evidence. SDK archive validation uses a space-containing
+extraction path and non-interactive subprocesses.
 Third-party packages' own pkg-config files are not rewritten: a direct
 PkgConfig consumer of a static install still depends on their metadata
 being valid. The generated CMake Config interface does not invoke pkgconf.

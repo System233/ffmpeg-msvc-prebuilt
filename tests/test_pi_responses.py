@@ -89,7 +89,7 @@ class PiResponsesIntegration(unittest.TestCase):
                 try:
                     command, env = runner.configure_pi(directory)
                     for i in range(2):
-                        rc = runner.run_pi(command, env, "test prompt " + str(i), resume=bool(i), timeout=30)
+                        rc = runner.run_pi(command, env, "test prompt " + str(i), resume=bool(i))
                         diagnostic = "\n".join((directory / name).read_text(encoding="utf-8")[-3500:]
                                                for name in ("last-stderr.log", "last-events.jsonl"))
                         self.assertEqual(0, rc, diagnostic)

@@ -156,7 +156,7 @@ endif()
                       "-DRAW_PRIVATE_METADATA=" + ("ON" if raw_private_metadata else "OFF"),
                       "-DUSE_DLL_CRT=" + ("ON" if runtime.endswith("DLL") else "OFF")])
         for cfg in ("Release", "Debug"):
-            self.checked(["cmake", "--build", pb, "--config", cfg, "--parallel", "2"])
+            self.checked(["cmake", "--build", pb, "--config", cfg, "--parallel"])
         extra = ("-DVCPKG_CRT_LINKAGE=" + ("dynamic" if runtime.endswith("DLL") else "static"),)
         if raw_private_metadata:
             self.prepare_raw_private_metadata(f)
@@ -315,7 +315,7 @@ endif()
         return args
 
     def check_runtime(self, f, cfg, sdk_config, consumer_crt="MultiThreaded"):
-        self.checked(["cmake", "--build", f.build, "--config", cfg, "--parallel", "2", "--clean-first"])
+        self.checked(["cmake", "--build", f.build, "--config", cfg, "--parallel", "--clean-first"])
         prefix = f.sdk / ("debug" if sdk_config == "Debug" else "")
         expected = "200" if sdk_config == "Debug" else "100"
         expected_runtime = "MultiThreaded" + ("Debug" if cfg == "Debug" else "")
@@ -435,7 +435,7 @@ target_link_libraries(pc-consumer PRIVATE PkgConfig::FFMPEG)
         build = self.root / ("pc-native-build-" + config)
         self.checked(["cmake", "-S", src, "-B", build, *self.generator,
                       "-DPKG_CONFIG_EXECUTABLE=" + Path(PKGCONF).as_posix(), "-DPKG_CONFIG_ARGN="], env=env)
-        self.checked(["cmake", "--build", build, "--config", config, "--parallel", "2"], env=env)
+        self.checked(["cmake", "--build", build, "--config", config, "--parallel"], env=env)
         windows = Path(os.environ["SystemRoot"])
         runtime_env = dict(os.environ, PATH=os.pathsep.join(map(str, (prefix / "bin", windows / "System32", windows))))
         self.checked([build / config / "pc-consumer.exe"], env=runtime_env, cwd=build / config)

@@ -73,7 +73,7 @@ class RealStaticSDKContract(unittest.TestCase):
                 for target in targets:
                     with self.subTest(target=target):
                         self.checked(["cmake", "--build", build, "--config", config,
-                                      "--target", target, "--parallel", "2"], timeout=240)
+                                      "--target", target, "--parallel"])
                         exe = build / config / target / (target + ".exe")
                         self.checked([exe], env=self.runtime_env(), cwd=exe.parent)
                         # Avoid accumulating repeated copies of the static

@@ -11,10 +11,6 @@ permissions:
   pull-requests: read
   actions: read
 
-concurrency:
-  group: ci-quick-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
-
 jobs:
   validate:
     runs-on: ubuntu-latest
