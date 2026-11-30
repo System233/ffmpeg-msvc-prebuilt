@@ -25,3 +25,4 @@ patches:
   - 4.x/0050-lensfun-0.3.4-compat-4.4.7.patch
   - 4.x/0052-svtav1-3.x-compat-4.4.7.patch
   - 4.x/0001-fix-iconv-link.patch
+  - 4.x/0054-fix-vulkan-msvc.patch

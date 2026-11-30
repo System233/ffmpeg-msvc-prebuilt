@@ -1,0 +1,50 @@
+--- a/libavutil/hwcontext_vulkan.c
++++ b/libavutil/hwcontext_vulkan.c
+@@ -101,6 +101,8 @@
+     CUmipmappedArray cu_mma[AV_NUM_DATA_POINTERS];
+     CUarray cu_array[AV_NUM_DATA_POINTERS];
+     CUexternalSemaphore cu_sem[AV_NUM_DATA_POINTERS];
++#else
++    uint8_t unused;
+ #endif
+ } AVVkFrameInternal;
+ 
+@@ -249,18 +251,12 @@
+     EXT_EXTERNAL_HOST_MEMORY   = 1ULL <<  4, /* VK_EXT_external_memory_host */
+     EXT_PUSH_DESCRIPTORS       = 1ULL <<  5, /* VK_KHR_push_descriptor */
+     EXT_HOST_QUERY_RESET       = 1ULL <<  6, /* VK_EXT_host_query_reset */
+-
+-    EXT_NO_FLAG                = 1ULL << 63,
+ };
+ 
+ typedef struct VulkanOptExtension {
+     const char *name;
+     uint64_t flag;
+ } VulkanOptExtension;
+-
+-static const VulkanOptExtension optional_instance_exts[] = {
+-    /* For future use */
+-};
+ 
+ static const VulkanOptExtension optional_device_exts[] = {
+     { VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,               EXT_EXTERNAL_FD_MEMORY,     },
+@@ -313,7 +309,7 @@
+ #undef CASE
+ }
+ 
+-static VkBool32 vk_dbg_callback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
++static VKAPI_ATTR VkBool32 VKAPI_CALL vk_dbg_callback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+                                 VkDebugUtilsMessageTypeFlagsEXT messageType,
+                                 const VkDebugUtilsMessengerCallbackDataEXT *data,
+                                 void *priv)
+@@ -355,8 +351,8 @@
+ 
+     if (!dev) {
+         mod = "instance";
+-        optional_exts = optional_instance_exts;
+-        optional_exts_num = FF_ARRAY_ELEMS(optional_instance_exts);
++        optional_exts = NULL;
++        optional_exts_num = 0;
+         user_exts = av_dict_get(opts, "instance_extensions", NULL, 0);
+         if (user_exts) {
+             user_exts_str = av_strdup(user_exts->value);
