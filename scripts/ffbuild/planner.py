@@ -6,16 +6,11 @@ Planning consumes only verified native vcpkg ABI scans.
 from __future__ import annotations
 
 import json
-import subprocess
 from typing import Any
 
 from .identity import utc_release_date, date_suffix, public_version
-from .dependencies import overlay_port_names
 from .state import PublishedState
-from .versions import (
-    LICENSES, ROOT, config, dependency_names,
-    spec_files,
-)
+
 
 
 def plan_native(scan: dict, *, state: PublishedState | None = None,
@@ -47,7 +42,7 @@ def plan_native(scan: dict, *, state: PublishedState | None = None,
         group = public_version(record)
         requested.setdefault(group, []).append(record)
         channel = "master" if record.get("yaml") == "master" else "release"
-        existing = state.find_abi(record["version"], record["triplet"], record["abi_hash"],
+        existing = None if force else state.find_abi(record["version"], record["triplet"], record["abi_hash"],
                                   channel=channel, source_commit=record.get("source_ref") or None)
         if force or not existing:
             jobs.append(record)
@@ -67,7 +62,7 @@ def plan_native(scan: dict, *, state: PublishedState | None = None,
                 changed_groups.add(group)
     selected_reuse = [row for row in reused if public_version(row["job"]) in changed_groups]
     descriptions = sorted({record["version"] for record in scan["jobs"]})
-    return {"schema": 3, "jobs": jobs, "matrix": jobs,
+    return {"schema": 3, "jobs": jobs,
             "release_date": release_date, "publication_required": bool(changed_groups),
             "reuse": selected_reuse,
             "blocked": scan.get("blocked", []),
@@ -75,59 +70,19 @@ def plan_native(scan: dict, *, state: PublishedState | None = None,
                          for version in descriptions]}
 
 
-def changed_paths(base: str, head: str) -> set[str]:
-    result = subprocess.run(
-        ["git", "diff", "--name-only", base, head, "--"],
-        cwd=ROOT, capture_output=True, text=True,
-    )
-    if result.returncode:
-        raise RuntimeError(f"git diff failed: {result.stderr.strip()}")
-    return set(result.stdout.splitlines())
-
-
-def impacted_versions(paths: set[str], candidates: list[str]) -> list[str]:
-    """Conservative dependency-aware impact detection, including inherited specs."""
-    if not paths:
-        return []
-    shared = any(
-        p.startswith(("ffbuild/", "ffvcpkg/", "scripts/ffbuild/", "scripts/ffvcpkg/", "scripts/cmake/", "licenses/", ".github/actions/"))
-        or p in {"vcpkg-configuration.json", "requirements.txt", "pyproject.toml",
-                 ".github/workflows/build-all.yml", ".github/workflows/build-release.yml"}
-        for p in paths
-    )
-    impacted = []
-    changed_ports = {
-        p.split("/")[1] for p in paths if p.startswith("ports/") and len(p.split("/")) >= 3
-    }
-    changed_triplets = any(p.startswith("triplets/") for p in paths)
-    for version in candidates:
-        spec = config(version)
-        if shared or spec_files(version).intersection(paths):
-            impacted.append(version)
-            continue
-        if any(p == f"patches/{name}" for name in spec.get("patches", []) for p in paths):
-            impacted.append(version)
-            continue
-        if changed_triplets:
-            impacted.append(version)
-            continue
-        if changed_ports:
-            linked = set()
-            for license_ in LICENSES:
-                linked.update(overlay_port_names(dependency_names(version, license_)))
-            if linked.intersection(changed_ports):
-                impacted.append(version)
-    return impacted
-
-
-def write_github_output(result: dict, path: Path) -> None:
-    """Emit a bounded single-version CI matrix; local JSON plans remain unrestricted."""
+def write_github_output(result: dict, path: Path, *, matrix: list[dict] | None = None) -> None:
+    """Validate flat work units and emit the requested CI matrix projection."""
     tasks = result["jobs"]
-    if len(tasks) > 16 or len({job.get("yaml") for job in tasks}) > 1:
-        raise ValueError("CI matrix must contain at most 16 jobs for one FFmpeg version")
-    triplets = sorted({job["triplet"] for job in tasks})
+    # GitHub Actions' own 256-job limit is a platform constraint, not a
+    # declaration of the current FFmpeg matrix size.
+    if len(tasks) > 256 or len({job.get("yaml") for job in tasks}) > 1:
+        raise ValueError("CI matrix must contain one FFmpeg version and at most 256 jobs")
+    identities = [(job.get("triplet"), job.get("package")) for job in tasks]
+    if any(not all(identity) for identity in identities) or len(identities) != len(set(identities)):
+        raise ValueError("Missing or duplicate CI target identity")
+    job_ids = [job.get("id") for job in tasks if job.get("id") is not None]
+    if len(job_ids) != len(set(job_ids)):
+        raise ValueError("Duplicate CI job identity")
     with path.open("a", encoding="utf-8") as output:
-        output.write(f"matrix={json.dumps(tasks, separators=(',', ':'))}\n")
-        output.write(f"triplets={json.dumps(triplets, separators=(',', ':'))}\n")
-        output.write(f"count={len(tasks)}\n")
+        output.write(f"matrix={json.dumps(tasks if matrix is None else matrix, separators=(',', ':'))}\n")
         output.write("publication_required=" + ("true" if result.get("publication_required", bool(tasks)) else "false") + "\n")

@@ -77,15 +77,3 @@ def pr_for_run(run: dict) -> dict | None:
     if len(numbers) != 1 or type(numbers[0]) is not int:
         return None
     return api(f"repos/{repository()}/pulls/{numbers[0]}")
-
-
-def has_trusted_pr(pr: dict | None) -> bool:
-    if not pr:
-        return True
-    repo = repository().lower()
-    if (pr.get("head", {}).get("repo") or {}).get("full_name", "").lower() != repo:
-        return False
-    # Only the repository's dedicated bot branches enter automated repair.
-    return (pr.get("user", {}).get("login") == "ffmpeg-dev[bot]"
-            and str(pr.get("head", {}).get("ref", "")).startswith("autoheal/")
-            and pr.get("base", {}).get("ref") == "main")

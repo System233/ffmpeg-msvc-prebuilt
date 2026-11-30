@@ -22,6 +22,7 @@ DIAGNOSTIC_PLAN_FIELDS = (
     "yaml", "id", "version", "source_version", "ref", "source_ref", "sha512",
     "release_date", "port", "tester_port", "triplet", "package", "features",
     "requested_features", "license", "linkage", "abi_hash", "expected_variants",
+    "native_graph_sha256",
 )
 
 
@@ -196,14 +197,15 @@ def production_request(run: dict, plan: dict | None) -> dict | None:
     if (run.get("head_branch") != "main" or
             (run.get("name"), event) not in {
                 ("Build FFmpeg Release", "workflow_dispatch"),
-                ("Build FFmpeg Master", "schedule")} or not plan):
+                ("Build FFmpeg Master", "schedule"),
+                ("Build All FFmpeg Versions", "push")} or not plan):
         return None
     request = plan.get("request")
     if not isinstance(request, dict) or request.get("production") is not True:
         return None
     try:
         version = version_name(request["yaml"])
-        if event == "schedule" and version != "master":
+        if event in ("schedule", "push") and version != "master":
             return None
         if commit_sha(request["repository_commit"]) != commit_sha(run["head_sha"]):
             return None
@@ -243,12 +245,13 @@ def triage_run(run_id: int, attempt: int | None = None) -> dict:
     if not isinstance(started, str) or not started:
         raise ValueError("Cannot establish run attempt artifact provenance")
     plan = _plan_from_artifact(run_id, attempt, artifacts, started)
-    if plan is None and attempt > 1 and run.get("event") in ("workflow_dispatch", "schedule", "pull_request"):
+    attempt_history = None
+    if plan is None and attempt > 1 and run.get("event") in ("workflow_dispatch", "schedule", "push", "pull_request"):
         from ..run_artifacts import plan_artifact
         selected = plan_artifact(run_id, attempt, artifacts)
         if selected and selected[0] < attempt:
-            generation, artifact, history = selected
-            start = next(info["run_started_at"] for n, info, _ in history if n == generation)
+            generation, _, attempt_history = selected
+            start = next(info["run_started_at"] for n, info, _ in attempt_history if n == generation)
             prior = _plan_from_artifact(run_id, generation, artifacts, start)
             request = (prior or {}).get("request") or {}
             if retry_plan_bound_to_run(request, run, generation):
@@ -337,6 +340,7 @@ def triage_run(run_id: int, attempt: int | None = None) -> dict:
                 else:
                     group["observed_signature"] = group["signature"]
                     group["signature"] = incident
+                    group["branch"] = branch
     if not pr and run.get("event") == "pull_request":
         trusted = False
     if not pr and not request:
@@ -348,8 +352,9 @@ def triage_run(run_id: int, attempt: int | None = None) -> dict:
         generation = (plan.get("request") or {}).get("plan_attempt")
         if type(generation) is int and 1 <= generation < attempt:
             from ..run_artifacts import attempts, effective_workers
-            history = list(attempts(run_id, attempt, generation))
-            verification_jobs = [job for _, job in effective_workers(history, generation, plan["jobs"]).values()]
+            if attempt_history is None:
+                attempt_history = list(attempts(run_id, attempt, generation))
+            verification_jobs = [job for _, job in effective_workers(attempt_history, generation, plan["jobs"]).values()]
     result["verified_version_ci"] = bool(pr and selected and trusted and
         plan is not None and complete_pr_build(selected[0], plan["jobs"], verification_jobs) and
         run.get("conclusion") == "success" and attempt == int(run["run_attempt"]))
@@ -394,11 +399,10 @@ def triage_run(run_id: int, attempt: int | None = None) -> dict:
                         group["repairable"] = False
                         group["decision"] = "this source run already has a repair PR"
             group["branch"] = branch
-    result["repair_matrix"] = [
-        {"yaml": group["yaml"], "signature": group["signature"],
-         "branch": group.get("branch") or branch_name(group["yaml"], group["signature"])}
-        for group in result["groups"] if group["repairable"]
-    ]
+    eligible = [group for group in result["groups"] if group["repairable"]]
+    if len(eligible) > 1:
+        raise ValueError("Expected one repair target per authorized source run")
+    result["repair_target"] = eligible[0]["yaml"] if eligible else ""
     return result
 
 

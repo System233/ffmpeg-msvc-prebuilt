@@ -1,0 +1,211 @@
+name: Build FFmpeg Triplet
+
+on:
+  workflow_call:
+    inputs:
+      triplet:
+        type: string
+        required: true
+      seed_abi:
+        type: string
+        required: true
+      seed_key:
+        type: string
+        required: true
+      seed_prefix:
+        type: string
+        required: true
+      plan_attempt:
+        type: string
+        required: true
+      download_key:
+        type: string
+        required: true
+      workers:
+        type: string
+        required: true
+      skip_release:
+        type: boolean
+        default: false
+
+jobs:
+  prepare:
+    name: prepare-${{ inputs.triplet }}
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-vcpkg
+        id: config
+      - uses: actions/download-artifact@v8
+        with:
+          name: ffbuild-generated-ports-a${{ inputs.plan_attempt }}
+          path: _work/ffbuild/generated-ports
+      - name: Restore shared dependency source downloads
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.config.outputs.downloads_dir }}
+          key: ${{ inputs.download_key }}
+      - name: Restore previously prebuilt dependency binaries
+        id: seed-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.config.outputs.cache_dir }}
+          key: ${{ inputs.seed_key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ inputs.seed_prefix }}
+      - name: Check whether an older exact Seed can supply missing archives
+        id: seed-fallback
+        env:
+          SEED_MATCHED_KEY: ${{ steps.seed-cache.outputs.cache-matched-key }}
+        run: python -m ffbuild.ci seed-fallback --triplet "${{ inputs.triplet }}" --expected "${{ inputs.seed_abi }}" "--matched-key=$env:SEED_MATCHED_KEY"
+      - name: Restore older exact Seed only when needed
+        id: seed-exact
+        if: steps.seed-fallback.outputs.required == 'true'
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.config.outputs.cache_dir }}
+          key: ${{ inputs.seed_key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ inputs.seed_key }}-
+            ${{ inputs.seed_key }}
+      - name: Prepare and verify exact dependency cache
+        id: prepare-cache
+        env:
+          SEED_MATCHED_KEY: ${{ steps.seed-cache.outputs.cache-matched-key }}
+          SEED_MERGED_KEY: ${{ steps.seed-exact.outputs.cache-matched-key }}
+        run: python -m ffbuild.ci prepare-cache --triplet "${{ inputs.triplet }}" --expected "${{ inputs.seed_abi }}" "--matched-key=$env:SEED_MATCHED_KEY" "--merged-key=$env:SEED_MERGED_KEY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: native-abi-seed-a${{ github.run_attempt }}-${{ inputs.triplet }}
+          path: abi-evidence/
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Export exact dependency Seed for Workers
+        run: python -m ffbuild.ci export-seed --triplet "${{ inputs.triplet }}" --expected "${{ inputs.seed_abi }}"
+      - name: Upload verified dependency Seed for this plan
+        uses: actions/upload-artifact@v6
+        with:
+          name: ffbuild-seed-a${{ inputs.plan_attempt }}-${{ inputs.triplet }}
+          path: ${{ runner.temp }}/ffbuild/seed-export/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 5
+          overwrite: true
+      - name: Save completed shared dependency cache
+        if: steps.prepare-cache.outputs.save_key != ''
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ steps.config.outputs.cache_dir }}
+          key: ${{ steps.prepare-cache.outputs.save_key }}
+      - uses: actions/upload-artifact@v6
+        if: failure()
+        with:
+          name: build-logs-seed-a${{ github.run_attempt }}-${{ inputs.triplet }}
+          path: |
+            ${{ steps.config.outputs.vcpkg_root }}/buildtrees/**/*.log
+            ${{ steps.config.outputs.vcpkg_root }}/buildtrees/**/*.err
+          retention-days: 7
+          if-no-files-found: ignore
+
+  build:
+    name: ffbuild-${{ matrix.id }}
+    needs: prepare
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.workers) }}
+    env:
+      FFBUILD_JOB: ${{ toJSON(matrix) }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-vcpkg
+        id: config
+      - uses: actions/download-artifact@v8
+        with:
+          name: ffbuild-generated-ports-a${{ inputs.plan_attempt }}
+          path: _work/ffbuild/generated-ports
+      - name: Restore shared dependency source downloads
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.config.outputs.downloads_dir }}
+          key: ${{ inputs.download_key }}
+      - name: Restore centrally prebuilt dependencies
+        uses: actions/download-artifact@v8
+        with:
+          name: ffbuild-seed-a${{ inputs.plan_attempt }}-${{ inputs.triplet }}
+          path: ${{ steps.config.outputs.cache_dir }}
+      - name: Prepare architecture-specific MSVC host
+        run: python -m ffbuild.ci prepare-host --triplet "${{ matrix.triplet }}"
+      - name: Require exact third-party binary cache coverage
+        run: python -m ffbuild.ci restore-dependencies --abi-evidence abi-evidence/target
+      - name: Build and test via native vcpkg
+        id: native-build
+        run: python -m ffbuild.ci worker-build
+      - name: Verify no external dependencies were compiled by Worker
+        if: ${{ !cancelled() && (steps.native-build.outcome == 'success' || steps.native-build.outcome == 'failure') }}
+        run: python -m ffbuild.ci audit-worker
+      - name: Validate independent installed SDK consumers
+        if: ${{ matrix.linkage == 'static' || inputs.skip_release }}
+        run: python -m ffbuild.ci verify-installed-sdk --report installed-sdk-tests.json
+      - name: Verify and package installed vcpkg result
+        if: ${{ !inputs.skip_release }}
+        run: python -m ffbuild.ci worker-package
+      - name: Validate extracted public SDK and CLI
+        if: ${{ !inputs.skip_release }}
+        run: python -m ffbuild.ci verify-sdk --artifacts-dir Release --report public-sdk-tests.json
+      - name: Upload independent SDK acceptance evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: sdk-consumer-a${{ github.run_attempt }}-${{ matrix.id }}
+          path: |
+            installed-sdk-tests.json
+            public-sdk-tests.json
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Upload installed license evidence on packaging failure
+        if: ${{ failure() && !inputs.skip_release }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: license-evidence-a${{ github.run_attempt }}-${{ matrix.id }}
+          path: |
+            ${{ steps.config.outputs.vcpkg_root }}/installed/vcpkg/status
+            ${{ steps.config.outputs.vcpkg_root }}/installed/vcpkg/info/*.list
+            ${{ steps.config.outputs.vcpkg_root }}/installed/*/share/*/copyright
+            ${{ steps.config.outputs.vcpkg_root }}/installed/*/share/*/vcpkg.spdx.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload distribution and internal audit evidence
+        uses: actions/upload-artifact@v6
+        if: ${{ !inputs.skip_release }}
+        with:
+          name: ${{ matrix.id }}-a${{ github.run_attempt }}
+          # Includes the internal *.audit.zip; only record.assets is published.
+          path: |
+            Release/*.zip
+            Release/*.var.yaml
+          if-no-files-found: error
+          retention-days: 5
+          compression-level: 0
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: native-abi-worker-a${{ github.run_attempt }}-${{ matrix.id }}
+          path: abi-evidence/
+          retention-days: 7
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v6
+        if: success() || failure()
+        with:
+          name: build-logs-a${{ github.run_attempt }}-${{ matrix.yaml }}-${{ matrix.id }}
+          path: |
+            ${{ steps.config.outputs.vcpkg_root }}/buildtrees/**/*.log
+            ${{ steps.config.outputs.vcpkg_root }}/buildtrees/**/*.err
+          retention-days: 7
+          if-no-files-found: ignore

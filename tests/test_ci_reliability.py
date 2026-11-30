@@ -14,49 +14,37 @@ import yaml
 
 from ffbuild import publication
 from ffbuild.cli import main
-from ffbuild.events import event_options
 from ffbuild.planner import write_github_output
 from ffbuild.versions import ROOT
 
 
 class MatrixAndPolicyTests(unittest.TestCase):
     def test_single_version_matrix_is_complete(self):
-        jobs = [{"id": f"job-{i}", "yaml": "8.1.3", "triplet": "x64-windows"} for i in range(16)]
+        from ffbuild.targets import load_targets
+        jobs = [{"id": f"job-{i}", "yaml": "8.1.3", "triplet": target.triplet,
+                 "package": target.package} for i, target in enumerate(load_targets())]
         with tempfile.TemporaryDirectory() as tmp:
             destination = Path(tmp) / "output"
             write_github_output({"jobs": jobs}, destination)
             lines = dict(line.split("=", 1) for line in destination.read_text(encoding="utf-8").splitlines())
         self.assertEqual(jobs, json.loads(lines["matrix"]))
-        self.assertEqual("16", lines["count"])
+        self.assertEqual({"matrix","publication_required"},set(lines))
         self.assertNotIn("matrix_extra", lines)
 
-    def test_oversized_or_multi_version_matrix_fails_closed(self):
+    def test_matrix_limit_is_platform_not_current_configuration(self):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "output"
-            for rows in ([{"yaml":"8.1.3","triplet":"x64-windows"}]*17,
-                         [{"yaml":v,"triplet":"x64-windows"} for v in ("8.1.3","9.1")]):
-                with self.assertRaisesRegex(ValueError, "16 jobs for one FFmpeg version"):
-                    write_github_output({"jobs": rows}, dest)
+            rows = [{"yaml":"8.1.3","triplet":"x64-windows","package":f"ffmpeg[feature-{i}]"}
+                    for i in range(17)]
+            write_github_output({"jobs": rows}, dest)
+            self.assertEqual(rows, json.loads(dest.read_text().splitlines()[0].split("=",1)[1]))
+            dest.unlink()
+            for invalid in ([dict(rows[0])]*2,
+                            [dict(rows[0], yaml="9.1"), rows[1]],
+                            [dict(rows[0], package=f"ffmpeg[feature-{i}]") for i in range(257)]):
+                with self.assertRaises(ValueError):
+                    write_github_output({"jobs": invalid}, dest)
                 self.assertFalse(dest.exists())
-
-    def test_modified_old_version_is_scanned_on_main_push(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            event = Path(tmp) / "push.json"
-            event.write_text(json.dumps({
-                "before": "a" * 40, "after": "b" * 40,
-            }), encoding="utf-8")
-            with mock.patch.dict(os.environ, {
-                "GITHUB_EVENT_NAME": "push", "GITHUB_EVENT_PATH": str(event)
-            }), mock.patch("ffbuild.planner.changed_paths",
-                          return_value={"ffmpeg/8.1.1.yaml"}), \
-                 mock.patch("ffbuild.native_abi.build_requests",
-                            return_value=([], [])) as request, \
-                 mock.patch("ffbuild.native_abi.scan_native_abis",
-                            return_value=[]):
-                main(["scan", "--event", "--output", str(Path(tmp) / "scan.json")])
-        versions = request.call_args.kwargs["selected_versions"]
-        self.assertIn("8.1.1", versions)
-        self.assertNotIn("8.1.3", versions)
 
     def test_blocked_targets_fail_planning(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -71,32 +59,51 @@ class MatrixAndPolicyTests(unittest.TestCase):
                     main(["plan", "--abi-file", str(scan),
                           "--output", str(root / "plan.json")])
 
-    def test_manual_force_input_is_available_and_does_not_publish(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            event = Path(tmp) / "dispatch.json"
-            event.write_text('{"inputs":{"version":"8.1.3","force":true}}',
-                             encoding="utf-8")
-            options = event_options({
-                "GITHUB_EVENT_NAME": "workflow_dispatch",
-                "GITHUB_EVENT_PATH": str(event),
-            })
-        self.assertTrue(options["force"])
+    def test_force_input_can_publish_but_dry_run_cannot(self):
         path = ROOT / ".github/workflows/build-release.yml"
         workflow = yaml.load(path.read_text(encoding="utf-8"),
                              Loader=yaml.BaseLoader)
         self.assertIn("force", workflow["on"]["workflow_call"]["inputs"])
-        self.assertIn("!inputs.force", workflow["jobs"]["publish"]["if"])
+        self.assertNotIn("!inputs.force", workflow["jobs"]["publish"]["if"])
+        self.assertIn("!inputs.dry_run", workflow["jobs"]["publish"]["if"])
 
-    def test_only_one_bounded_worker_matrix_required_for_publication(self):
+    def test_all_worker_matrices_required_for_publication(self):
         workflow = yaml.load((ROOT / ".github/workflows/build-release.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
         self.assertNotIn("build-extra", workflow["jobs"])
         self.assertEqual(["select","plan","build"], workflow["jobs"]["publish"]["needs"])
         self.assertIn("needs.build.result == 'success'", workflow["jobs"]["publish"]["if"])
-        self.assertEqual("4", workflow["jobs"]["build"]["strategy"]["max-parallel"])
-        self.assertIn("ffbuild package", str(workflow["jobs"]["build"]["steps"]))
+        self.assertNotIn("max-parallel", workflow["jobs"]["build"]["strategy"])
+        triplet = yaml.load((ROOT / ".github/workflows/build-triplet.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        caller = workflow["jobs"]["build"]
+        self.assertEqual(["plan","download"], caller["needs"])
+        self.assertEqual("./.github/workflows/build-triplet.yml",caller["uses"])
+        self.assertEqual("false",caller["strategy"]["fail-fast"])
+        self.assertEqual("${{ toJSON(matrix.jobs) }}",caller["with"]["workers"])
+        self.assertEqual("prepare",triplet["jobs"]["build"]["needs"])
+        self.assertEqual("false",triplet["jobs"]["build"]["strategy"]["fail-fast"])
+        self.assertNotIn("max-parallel", triplet["jobs"]["build"]["strategy"])
+        self.assertIn("ffbuild.ci worker-package",str(triplet["jobs"]["build"]["steps"]))
+
+    def test_version_pipeline_is_only_build_resource_gate(self):
+        for filename in ("build-release.yml", "build-triplet.yml", "build-all.yml", "auto-heal.yml"):
+            workflow = yaml.load((ROOT / ".github/workflows" / filename).read_text(encoding="utf-8"),
+                                 Loader=yaml.BaseLoader)
+            for name, job in workflow["jobs"].items():
+                with self.subTest(workflow=filename, job=name):
+                    self.assertNotIn("timeout-minutes", job)
+                    self.assertNotIn("max-parallel", job.get("strategy", {}))
+            if filename == "build-release.yml":
+                self.assertEqual("ffbuild-native-production", workflow["concurrency"]["group"])
+                self.assertEqual("false", workflow["concurrency"]["cancel-in-progress"])
+                self.assertEqual("max", workflow["concurrency"]["queue"])
+            elif filename in ("build-all.yml", "build-triplet.yml"):
+                self.assertNotIn("concurrency", workflow)
+        self.assertNotIn("concurrency", yaml.load(
+            (ROOT / ".github/workflows/auto-heal.yml").read_text(encoding="utf-8"),
+            Loader=yaml.BaseLoader)["jobs"]["repair"])
 
     def test_failure_evidence_is_ci_only(self):
-        workflow = yaml.load((ROOT / ".github/workflows/build-release.yml").read_text(encoding="utf-8"),
+        workflow = yaml.load((ROOT / ".github/workflows/build-triplet.yml").read_text(encoding="utf-8"),
                              Loader=yaml.BaseLoader)
         for name in ("build",):
             steps = workflow["jobs"][name]["steps"]
@@ -191,6 +198,51 @@ class ReleaseRecoveryTests(unittest.TestCase):
                     publication._release_assets("ffmpeg-8.1.3", [file],
                                                 upstream_version="8.1.3")
                 run.assert_not_called()
+
+
+
+class CurrentAssetContract(unittest.TestCase):
+    def test_remote_reconciliation_reuses_verified_local_digest(self):
+        from ffbuild import publication
+        from unittest import mock
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            file=Path(tmp)/"fixture.zip"
+            file.write_bytes(b"fixture")
+            digest="sha256:"+hashlib.sha256(b"fixture").hexdigest()
+            item={file.name:{"size":7,"digest":digest,"browser_download_url":"https://example.com/fixture.zip"}}
+            record={"assets":{"binary":{"file":file.name,"size":7,"digest":digest}}}
+            draft={"id":1,"draft":True}
+            public={"id":1,"draft":False,"tag_name":"test"}
+            with mock.patch.object(publication,"_release_api",side_effect=[draft,public]), \
+                 mock.patch.object(publication,"_release_asset_list",side_effect=[item,item,item]), \
+                 mock.patch.object(publication,"_run"), \
+                 mock.patch.object(publication,"_digest",side_effect=AssertionError("repeated local hash")):
+                self.assertEqual({file.name:item[file.name]["browser_download_url"]},
+                    publication._release_assets("test",[file],upstream_version="8.1.3",strict_batch=True,records=[record]))
+            changed={file.name:dict(item[file.name],digest="sha256:"+"b"*64)}
+            with mock.patch.object(publication,"_release_api",side_effect=[draft,public]), \
+                 mock.patch.object(publication,"_release_asset_list",side_effect=[item,item,changed]), \
+                 mock.patch.object(publication,"_run"), \
+                 mock.patch.object(publication,"_digest",side_effect=AssertionError("repeated local hash")):
+                with self.assertRaisesRegex(ValueError,"content differs"):
+                    publication._release_assets("test",[file],upstream_version="8.1.3",strict_batch=True,records=[record])
+
+    def test_missing_or_malformed_remote_digest_never_downloads(self):
+        from ffbuild import publication
+        import hashlib
+        from unittest.mock import patch
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            file=Path(tmp)/"fixture.zip"
+            file.write_bytes(b"fixture")
+            with patch.object(publication,"_run") as run:
+                for digest in (None,"sha256:bad","sha1:"+"a"*40):
+                    with self.assertRaisesRegex(ValueError,"asset digest"):
+                        publication._confirm_asset("fixture",file,{"size":7,"digest":digest})
+                run.assert_not_called()
+                publication._confirm_asset("fixture",file,{"size":7,"digest":"sha256:"+hashlib.sha256(b"fixture").hexdigest()})
 
 
 if __name__ == "__main__":

@@ -1,42 +1,17 @@
-name: 'Setup Python'
-description: 'Set up Python with pip cache and install dependencies'
-inputs:
-  python-version:
-    description: 'Python version to install'
-    default: '3.12'
-  cache:
-    description: 'Whether to enable pip caching'
-    default: 'true'
-  install:
-    description: 'Space-separated list of packages to pip install'
-    required: false
-  requirements:
-    description: 'Path to requirements file'
-    required: false
-
+name: Setup Python
+description: Install repository build tools with pip caching
 runs:
-  using: 'composite'
+  using: composite
   steps:
+    - name: Preserve Python UTF-8 output on all runners
+      shell: bash
+      run: echo 'PYTHONIOENCODING=utf-8' >> "$GITHUB_ENV"
     - uses: actions/setup-python@v6
       with:
-        python-version: ${{ inputs.python-version }}
-        cache: ${{ inputs.cache == 'true' && 'pip' || '' }}
-
-    - name: Install from requirements file
-      shell: bash
-      if: inputs.requirements != ''
-      run: pip install -r "$REQUIREMENTS"
-      env:
-        REQUIREMENTS: ${{ inputs.requirements }}
-
-    - name: Install specific packages
-      shell: bash
-      if: inputs.install != ''
-      run: pip install $PACKAGES
-      env:
-        PACKAGES: ${{ inputs.install }}
-
+        python-version: '3.12'
+        cache: pip
     - name: Install repository build tools
       shell: bash
-      if: inputs.requirements != ''
-      run: python -m pip install --no-deps -e .
+      run: |
+        python -m pip install -r requirements.txt
+        python -m pip install --no-deps -e .

@@ -1,0 +1,363 @@
+"""Test the CI execution contract, independent of YAML command plumbing."""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch, Mock
+
+from ffbuild import ci
+from ffbuild.native_abi import graph_digest
+
+
+PIN = {"ref": "n9.2-dev-1-gabcdef0", "commit": "a"*40, "sha512": "b"*128}
+
+
+class ReleasePlan(unittest.TestCase):
+    def env(self, root, **updates):
+        return dict({
+            "TRIPLETS": "x64-windows arm64-windows", "LICENSES": "lgpl gpl",
+            "LINKAGES": "shared static", "FFBUILD_VERSION": "8.1.3",
+            "FFBUILD_DATE": "2026-11-28", "FFBUILD_PRODUCTION": "false",
+            "FFBUILD_FORCE": "true", "FFBUILD_REF": "", "FFBUILD_COMMIT": "",
+            "FFBUILD_SHA512": "", "FFBUILD_TARGET_ARCH": "x64-windows",
+            "FFBUILD_TARGET_LICENSE": "lgpl", "GITHUB_SHA": "d"*40,
+            "GITHUB_RUN_ATTEMPT": "2", "GITHUB_OUTPUT": str(root/"output"),
+            "VCPKG_TAG": "2031.02.03", "CACHE_RECIPE": "c"*64,
+            "FFBUILD_CACHE_DIR": "cache",
+        }, **updates)
+
+    @staticmethod
+    def native(requests, **kwargs):
+        return [dict(row, abi_hash=hashlib.sha256(row["package"].encode()).hexdigest(),
+                     native_graph_sha256="e"*64,id=f"job-{index}") for index,row in enumerate(requests)]
+
+    def test_one_complete_plan_binds_scope_pin_and_cache_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            env=self.env(root)
+            with contextlib.chdir(root),patch.dict(os.environ,env,clear=True), \
+                 patch("ffbuild.master.master_metadata",return_value=PIN) as master, \
+                 patch("ffbuild.versions.generate_all") as generate, \
+                 patch("ffbuild.versions.generate") as target_generate, \
+                 patch("ffbuild.native_abi.scan_native_abis",side_effect=self.native), \
+                 patch("ffbuild.catalog.validate_catalog") as catalog, \
+                 patch("ffbuild.state.PublishedState.find_abi",side_effect=AssertionError("forced builds cannot read data")), \
+                 patch.object(ci,"seed_plans",return_value=({"x64-windows":"a"*64,"arm64-windows":"b"*64},"f"*64)) as seed:
+                result=ci.plan_release()
+                master.assert_not_called()
+                target_generate.assert_called_once_with("8.1.3")
+                generate.assert_called_once_with(master=None)
+                catalog.assert_not_called()
+                self.assertEqual(("x64-windows","arm64-windows"),seed.call_args.args[0])
+                self.assertEqual(2,len(result["jobs"]))
+                self.assertEqual(result,json.loads(Path("ffbuild-plan.json").read_text()))
+                self.assertNotIn("seed_master",result["request"])
+                self.assertEqual(2,result["request"]["plan_attempt"])
+                self.assertEqual("f"*64,result["request"]["download_specs"])
+                outputs=dict(line.split("=",1) for line in (root/"output").read_text().splitlines())
+                prepare=json.loads(outputs["matrix"])
+                self.assertEqual(result["jobs"],[job for group in prepare for job in group["jobs"]])
+                self.assertEqual(1,len(prepare))
+                self.assertEqual("x64-windows",prepare[0]["triplet"])
+                self.assertEqual({"triplet","abi","seed_key","prefix","jobs"},set(prepare[0]))
+                self.assertEqual("ffbuild-downloads-2031.02.03-",outputs["download_prefix"])
+                self.assertEqual("ffbuild-seed-2031.02.03-x64-windows-"+"a"*64,prepare[0]["seed_key"])
+                self.assertTrue(all("seed_key" not in j for j in result["jobs"]))
+                self.assertEqual("ffbuild-downloads-2031.02.03-"+"f"*64+"-"+"c"*64,outputs["download_key"])
+                self.assertNotIn("matrix",result)
+                self.assertNotIn("seed_keys",result)
+                self.assertNotIn("download_cache",result)
+                self.assertEqual("2",outputs["plan_attempt"])
+                self.assertNotIn("seed_keys",outputs)
+                self.assertNotIn("download_specs",outputs)
+                self.assertNotIn("count",outputs)
+                self.assertNotIn("triplets",outputs)
+
+    def test_architecture_groups_cover_every_requested_worker_once(self):
+        keys = {triplet: char*64 for triplet,char in zip(
+            ("arm-windows","arm64-windows","x86-windows","x64-windows"),"abcd")}
+        for filtered in (False, True):
+            with self.subTest(filtered=filtered), tempfile.TemporaryDirectory() as directory:
+                root=Path(directory)
+                env=self.env(root,TRIPLETS=" ".join(keys),FFBUILD_TARGET_ARCH="",
+                             FFBUILD_TARGET_LICENSE="",FFBUILD_FORCE="false" if filtered else "true")
+                state=Mock()
+                state.find_abi.side_effect=lambda version,triplet,abi,**kw: (
+                    {"published":True} if triplet in ("arm64-windows","x86-windows") or
+                    (triplet=="x64-windows" and abi in {
+                        hashlib.sha256(p.encode()).hexdigest() for p in
+                        ("ffmpeg[all-gpl]","ffmpeg[all-gpl,static]")}) else None)
+                with contextlib.chdir(root),patch.dict(os.environ,env,clear=True), \
+                     patch("ffbuild.master.master_metadata",return_value=PIN), \
+                     patch("ffbuild.versions.generate_all"),patch("ffbuild.versions.generate"), \
+                     patch("ffbuild.native_abi.scan_native_abis",side_effect=self.native), \
+                     patch.object(ci,"patch_arm_sdk"), \
+                     patch("ffbuild.state.PublishedState",return_value=state), \
+                     patch.object(ci,"seed_plans",return_value=(keys,"f"*64)):
+                    result=ci.plan_release()
+                groups=json.loads(dict(line.split("=",1) for line in (root/"output").read_text().splitlines())["matrix"])
+                expected={job["id"]:job for job in result["jobs"]}
+                flattened=[job for group in groups for job in group["jobs"]]
+                self.assertEqual(len(expected),len(flattened))
+                self.assertEqual(expected,{job["id"]:job for job in flattened})
+                self.assertEqual({"arm-windows","x64-windows"} if filtered else set(keys),
+                                 {group["triplet"] for group in groups})
+                for group in groups:
+                    self.assertTrue(group["jobs"])
+                    self.assertEqual({group["triplet"]},{job["triplet"] for job in group["jobs"]})
+                    self.assertEqual(keys[group["triplet"]],group["abi"])
+                self.assertEqual(6 if filtered else 16,len(flattened))
+
+    def test_production_catalog_validation_and_empty_plan(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            env=self.env(root,FFBUILD_PRODUCTION="true",FFBUILD_FORCE="false",
+                         FFBUILD_TARGET_ARCH="",FFBUILD_TARGET_LICENSE="")
+            def scan(requests,**kwargs):
+                rows=self.native(requests,**kwargs)
+                state.latest_release.return_value={"variants":rows}
+                return rows
+            state=Mock()
+            state.find_abi.return_value={"published":True}
+            with contextlib.chdir(root),patch.dict(os.environ,env,clear=True), \
+                 patch("ffbuild.master.master_metadata",return_value=PIN) as master, \
+                 patch("ffbuild.versions.generate_all") as generate_all, \
+                 patch("ffbuild.versions.generate") as generate, \
+                 patch("ffbuild.native_abi.scan_native_abis",side_effect=scan), \
+                 patch("ffbuild.catalog.validate_catalog") as catalog, \
+                 patch("ffbuild.state.PublishedState",return_value=state), \
+                 patch.object(ci,"seed_plans") as seed:
+                result=ci.plan_release()
+                catalog.assert_called_once_with(Path("data"))
+                self.assertTrue(state.find_abi.called)
+                seed.assert_not_called()
+                master.assert_not_called()
+                generate_all.assert_not_called()
+                generate.assert_called_once_with("8.1.3")
+                self.assertNotIn("seed_master",result["request"])
+                self.assertFalse(result["publication_required"])
+                self.assertEqual([],result["jobs"])
+                outputs=dict(line.split("=",1) for line in (root/"output").read_text().splitlines())
+                self.assertEqual([],json.loads(outputs["matrix"]))
+                self.assertEqual("",outputs["download_key"])
+                self.assertEqual("false",outputs["publication_required"])
+
+    def test_incomplete_native_matrix_never_emits_plan_or_cache_keys(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            with contextlib.chdir(root),patch.dict(os.environ,self.env(root),clear=True), \
+                 patch("ffbuild.master.master_metadata",return_value=PIN), \
+                 patch("ffbuild.versions.generate_all"), \
+                 patch("ffbuild.native_abi.scan_native_abis",return_value=[]), \
+                 patch.object(ci,"seed_plans") as seed:
+                with self.assertRaisesRegex(ValueError,"Incomplete CI target matrix"):
+                    ci.plan_release()
+                seed.assert_not_called()
+                self.assertFalse(Path("ffbuild-plan.json").exists())
+                self.assertFalse((root/"output").exists())
+
+    def test_production_cannot_select_subset_even_when_forced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            with patch.dict(os.environ,self.env(root,FFBUILD_PRODUCTION="true"),clear=True), \
+                 patch("ffbuild.versions.generate_all") as generate:
+                with self.assertRaisesRegex(ValueError,"Production requires"):
+                    ci.plan_release()
+                generate.assert_not_called()
+
+    def test_forced_production_and_master_seed_pin(self):
+        for version in ("8.1.3", "master"):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                env = self.env(root, FFBUILD_VERSION=version, FFBUILD_PRODUCTION="true",
+                               FFBUILD_TARGET_ARCH="", FFBUILD_TARGET_LICENSE="")
+                if version == "master":
+                    env.update({f"FFBUILD_{k.upper()}": v for k,v in PIN.items()})
+                with (contextlib.chdir(root), patch.dict(os.environ, env, clear=True),
+                     patch("ffbuild.master.master_metadata") as upstream,
+                     patch("ffbuild.versions.generate"),
+                     patch("ffbuild.versions.generate_all") as generate,
+                     patch("ffbuild.native_abi.scan_native_abis", side_effect=self.native),
+                     patch("ffbuild.catalog.validate_catalog") as catalog,
+                     patch("ffbuild.state.PublishedState.find_abi", side_effect=AssertionError("forced lookup")),
+                     patch.object(ci, "seed_plans", return_value=({"x64-windows":"a"*64,"arm64-windows":"b"*64},"f"*64))):
+                    result = ci.plan_release()
+                    catalog.assert_called_once_with(Path("data"))
+                    upstream.assert_not_called()
+                    generate.assert_called_once_with(master=PIN if version == "master" else None)
+                    self.assertTrue(result["publication_required"])
+                    self.assertEqual(8, len(result["jobs"]))
+                    self.assertEqual(PIN if version == "master" else None, result["request"].get("seed_master"))
+
+
+class CacheExecution(unittest.TestCase):
+    def test_prepare_incremental_and_repaired_cache_keys(self):
+        base="ffbuild-seed-2031.02.03-x64-windows-"+"a"*64
+        env={"FFBUILD_CACHE_DIR":"cache","VCPKG_TAG":"2031.02.03",
+             "GITHUB_RUN_ID":"12","GITHUB_RUN_ATTEMPT":"3"}
+        for matched,refreshed,expected in (
+            (base,False,""),(base+"-11-1",False,""),
+            ("",True,base+"-12-3"),("ffbuild-seed-2031.02.03-x64-windows-"+"b"*64,True,base+"-12-3"),
+            ("ffbuild-seed-2031.02.03-x64-windows-"+"b"*64,False,""),
+            (base,True,base+"-12-3"),(base+"-11-1",True,base+"-12-3")):
+            with self.subTest(matched=matched,refreshed=refreshed),patch.dict(os.environ,env), \
+                 patch("ffbuild.seed.load_seed_plan",return_value={"key":"a"*64}), \
+                 patch("ffbuild.seed.populate_cache",return_value=refreshed) as populate, \
+                 patch("ffbuild.seed.prune_seed_cache") as prune:
+                self.assertEqual(expected,ci.prepare_cache("x64-windows","a"*64,matched_key=matched))
+                self.assertNotIn("prefer_cache",populate.call_args.kwargs)
+                prune.assert_not_called()
+        with patch.dict(os.environ,env), \
+             patch("ffbuild.seed.load_seed_plan",return_value={"key":"a"*64}), \
+             patch("ffbuild.seed.populate_cache",side_effect=RuntimeError("ABI drift")), \
+             patch("ffbuild.seed.prune_seed_cache") as prune:
+            with self.assertRaisesRegex(RuntimeError,"ABI drift"):
+                ci.prepare_cache("x64-windows","a"*64,matched_key=base)
+            prune.assert_not_called()
+
+    def test_older_exact_seed_is_used_only_when_rolling_cache_lacks_abi(self):
+        from ffbuild.seed import CacheUnavailable
+        key="ffbuild-seed-2031.02.03-x64-windows-"+"a"*64
+        other="ffbuild-seed-2031.02.03-x64-windows-"+"b"*64
+        env={"FFBUILD_CACHE_DIR":"cache","VCPKG_TAG":"2031.02.03",
+             "GITHUB_RUN_ID":"12","GITHUB_RUN_ATTEMPT":"3"}
+        with (patch.dict(os.environ,env), patch("ffbuild.seed.load_seed_plan",return_value={}),
+              patch("ffbuild.seed.require_seed_archives") as require,
+              patch("ffbuild.seed.populate_cache",return_value=False)):
+            self.assertFalse(ci.seed_fallback_needed("x64-windows","a"*64,""))
+            self.assertFalse(ci.seed_fallback_needed("x64-windows","a"*64,key+"-11-1"))
+            self.assertFalse(ci.seed_fallback_needed("x64-windows","a"*64,other))
+            require.side_effect=CacheUnavailable("missing")
+            self.assertTrue(ci.seed_fallback_needed("x64-windows","a"*64,other))
+            self.assertEqual(key+"-12-3",ci.prepare_cache("x64-windows","a"*64,matched_key=other,merged_key=key))
+
+    def test_worker_uses_verified_run_artifact_even_if_persistent_cache_evicted(self):
+        import yaml
+        from ffbuild.versions import ROOT
+        jobs=yaml.safe_load((ROOT/".github/workflows/build-triplet.yml").read_text(encoding="utf8"))["jobs"]
+        prepare=jobs["prepare"]["steps"]
+        worker=jobs["build"]["steps"]
+        seed=next(s for s in prepare if s.get("id")=="seed-cache")
+        self.assertIn("inputs.seed_prefix",seed["with"]["restore-keys"])
+        save=next(s for s in prepare if s.get("name")=="Save completed shared dependency cache")
+        self.assertIn("steps.prepare-cache.outputs.save_key",save["if"])
+        upload=next(s for s in prepare if s.get("name")=="Upload verified dependency Seed for this plan")
+        restore=next(s for s in worker if s.get("name")=="Restore centrally prebuilt dependencies")
+        self.assertTrue(restore["uses"].startswith("actions/download-artifact@"))
+        self.assertEqual(upload["with"]["name"],restore["with"]["name"])
+        self.assertIn("inputs.plan_attempt",restore["with"]["name"])
+        self.assertIn("inputs.triplet",restore["with"]["name"])
+        self.assertEqual("error",upload["with"]["if-no-files-found"])
+        self.assertTrue(upload["with"]["overwrite"])
+        self.assertNotIn("if",upload)
+        self.assertLess(prepare.index(next(s for s in prepare if s.get("id")=="prepare-cache")),prepare.index(upload))
+        self.assertLess(worker.index(restore),worker.index(next(s for s in worker if s.get("name")=="Require exact third-party binary cache coverage")))
+
+    def test_download_lookup_skips_transfer_and_bootstrap_on_exact_hit(self):
+        import yaml
+        from ffbuild.versions import ROOT
+        steps=yaml.safe_load((ROOT/".github/workflows/build-release.yml").read_text(encoding="utf8"))["jobs"]["download"]["steps"]
+        lookup=next(s for s in steps if s.get("id")=="download-lookup")
+        restore=next(s for s in steps if s.get("id")=="download-cache")
+        self.assertTrue(lookup["with"]["lookup-only"])
+        self.assertNotIn("restore-keys",lookup["with"])
+        self.assertEqual(lookup["with"]["path"],restore["with"]["path"])
+        self.assertEqual(lookup["with"]["key"],restore["with"]["key"])
+        for step in steps[steps.index(lookup)+1:]:
+            self.assertIn("steps.download-lookup.outputs.cache-hit != 'true'",step["if"])
+
+    def test_download_uses_all_configured_architectures_without_build(self):
+        with patch.dict(os.environ,{"TRIPLETS":"x64-windows arm64-windows"}), \
+             patch("ffbuild.seed.load_seed_plan",side_effect=lambda p,t:{"triplet":t}), \
+             patch("ffbuild.seed.prepare_seed") as run:
+            ci.download_sources()
+        self.assertEqual(["x64-windows","arm64-windows"],[c.kwargs["triplet"] for c in run.call_args_list])
+        self.assertTrue(all(c.kwargs["only_downloads"] for c in run.call_args_list))
+
+    def test_worker_package_gates_dry_run_before_sdk_upload(self):
+        job={"port":"ffmpeg","triplet":"x64-windows"}
+        with patch.dict(os.environ,{"VCPKG_ROOT":"root","FFBUILD_JOB":json.dumps(job)}), \
+             patch("ffbuild.compliance.find_ffmpeg_source",return_value=Path("source")), \
+             patch("ffbuild.package.package_job") as package, \
+             patch("ffbuild.publication.publish") as publish:
+            ci.worker_package()
+            package.assert_called_once_with(Path("root/packages/ffmpeg_x64-windows"),job,Path("Release"),
+                                         installed_root=Path("root/installed"),source_tree=Path("source"))
+            publish.assert_called_once_with(artifacts_dir=Path("Release"),data_dir=Path("data"),dry_run=True)
+            package.side_effect=RuntimeError("license violation")
+            publish.reset_mock()
+            with self.assertRaisesRegex(RuntimeError,"license violation"):
+                ci.worker_package()
+            publish.assert_not_called()
+
+class CurrentCIContract(unittest.TestCase):
+    def test_no_historical_cache_paths_keys_or_wrapper(self):
+        import yaml
+        from ffbuild.versions import ROOT
+        workflow_files=list((ROOT/".github/workflows").glob("*.yml"))
+        action_files=list((ROOT/".github/actions").glob("*/action.yml"))
+        for path in workflow_files+action_files:
+            body=path.read_text(encoding="utf-8")
+            for marker in ("legacy-cache", "legacy_cache", "legacy-download", "legacy_download",
+                           "legacy-path:", "legacy-prefix:", "download_legacy",
+                           "move-legacy-cache", "vcpkg-restore-caches", "./.github/actions/restore-cache",
+                           "vcpkg-seed-", "vcpkg-dl-all-"):
+                self.assertNotIn(marker,body,str(path))
+            doc=yaml.safe_load(body)
+            for job in ([doc["runs"]] if path.name=="action.yml" else doc["jobs"].values()):
+                for step in job.get("steps",[]):
+                    if step.get("uses","").startswith("actions/cache/restore@"):
+                        self.assertLessEqual(set(step["with"]),{"path","key","restore-keys","fail-on-cache-miss","lookup-only"})
+                        if "restore-keys" in step["with"]:
+                            self.assertTrue(any(x in step["with"]["restore-keys"] for x in ("prefix","inputs.seed_key")))
+        self.assertFalse((ROOT/".github/actions/restore-cache/action.yml").exists())
+        self.assertFalse(hasattr(ci,"move_legacy_cache"))
+        for name in ("ci.py","autoheal/cli.py","autoheal/repair.py"):
+            body=(ROOT/"scripts/ffbuild"/name).read_text(encoding="utf-8")
+            for marker in ("FFBUILD_LEGACY_","vcpkg-seed-","vcpkg-dl-all-","ffbuild-native-{","legacy_prefix"):
+                self.assertNotIn(marker,body)
+
+
+    def test_worker_missing_native_graph_is_rejected_before_vcpkg(self):
+        job={"yaml":"8.1.3","package":"ffmpeg[all-lgpl]","port":"ffmpeg",
+             "tester_port":"ffmpeg-tester","triplet":"x64-windows","abi_hash":"a"*64}
+        with patch.dict(os.environ,{"FFBUILD_JOB":json.dumps(job),"VCPKG_ROOT":"root","FFBUILD_CACHE_DIR":"cache"}), \
+             patch("ffbuild.cache_guard.native_abi_query") as query:
+            with self.assertRaisesRegex(ValueError,"native_graph_sha256"):
+                ci.main(["restore-dependencies"])
+            query.assert_not_called()
+
+    def test_repair_requires_current_source_and_download_identity(self):
+        from ffbuild.autoheal import repair
+        from ffbuild.autoheal import build
+        valid={"seed_master":PIN,"download_specs":"c"*64,"vcpkg_tag":"2031.02.03"}
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            for key in valid:
+                source={k:v for k,v in valid.items() if k!=key}
+                with self.subTest(key=key),patch.dict(os.environ,{"VCPKG_TAG":"2031.02.03"}), \
+                     patch.object(repair,"prepare_context",return_value={"source_snapshot":source}), \
+                     patch.object(build,"runtime_dir",return_value=root), \
+                     patch("ffbuild.versions.generate_all") as generate:
+                    with self.assertRaises(ValueError):
+                        repair.prepare({},"master")
+                    generate.assert_not_called()
+
+    def test_stable_repair_without_master_pin(self):
+        from ffbuild.autoheal import repair, build
+        source = {"download_specs": "c"*64, "vcpkg_tag": "2031.02.03"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (contextlib.chdir(root), patch.dict(os.environ, {"VCPKG_TAG":"2031.02.03"}),
+                 patch.object(repair, "prepare_context", return_value={"source_snapshot":source,"base_sha":"a"*40,"triplets":["x64-windows"]}),
+                 patch.object(build, "runtime_dir", return_value=root),
+                 patch.object(build, "contract", return_value={}),
+                 patch("ffbuild.versions.generate_all") as generate):
+                (root/"agent_context.json").write_text("{}")
+                repair.prepare({}, "8.1.3")
+                generate.assert_called_once_with(master=None)

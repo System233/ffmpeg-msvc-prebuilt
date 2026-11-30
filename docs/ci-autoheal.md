@@ -1,11 +1,10 @@
-# Multi-version FFmpeg CI Auto-Heal
+# FFmpeg CI Auto-Heal
 
 ## Scope and ownership
 
 FFmpeg's normal build remains owned by the existing ffbuild planner, native vcpkg
 ABI scanner, central dependency Seed, and native MSVC build workers. The new
-ffbuild.autoheal Python package **consumes CI evidence**; it never computes a
-second dependency ABI or builds a local FFmpeg matrix.
+ffbuild.autoheal Python package **consumes CI evidence**; it reuses native vcpkg ABI and verifies representative FFmpeg builds in the repair Runner for feedback and in a fresh Windows Verify Runner for delivery, not the full production matrix.
 
 GitHub workflows are maintained as repository code. The autonomous repair
 worker may change only the exact failed version YAML and newly added,
@@ -14,32 +13,53 @@ build script, third-party Port, data branch content, or another version YAML.
 
 ## Trigger and lifecycle
 
-1. The independently triggered OpenCode Auto-Heal workflow observes completed
+1. The independently triggered FFmpeg Auto-Heal workflow observes completed
    Build All FFmpeg Versions automatic version PRs, explicit main Build FFmpeg
-   Release dispatches, and scheduled Build FFmpeg Master runs, or accepts an explicitly supplied completed run ID/attempt. Main Push
-   and human/fork PRs cannot become source-repair inputs.
+   Release dispatches, scheduled Build FFmpeg Master runs and validated main pushes
+   that build a changed Master recipe, or accepts an explicitly supplied completed
+   run ID/attempt. Other main pushes and human/fork PRs cannot become source-repair inputs.
 2. A read-only Triage job combines the GitHub run/attempt, job/step conclusions,
    native ffbuild-plan, exact matrix identity, vcpkg ABI, and build log artifacts.
    Artifacts include their exact run attempt in the names (e.g. `ffbuild-plan-a2`
    and `build-logs-a2-8.1.1-<variant-id>`) to prevent cross-attempt confusion.
-   It produces autoheal-triage.json and a matrix of eligible version incidents.
+   It produces autoheal-triage.json and at most one eligible repair target.
 3. Triage does not guess missing plan or artifact identities. Shared Plan,
    Download, Prepare/Seed, ABI, Runner, Package, and Publish failures are
    diagnosed, not sent to the source repair agent.
-4. Eligible versions run as separate Repair matrix jobs (parallelism at most 2).
+4. The eligible single-version target runs in one Repair job.
+   A Windows 2022 worker restores the exact dependency Seed and pinned source,
+   then runs Pi with native FFmpeg/Tester build access. The supervisor rebuilds
+   each chosen representative from a clean install root before committing.
    The worker produces repair.patch, manifest.json, and repair-report.md;
    it receives no GitHub write permission or GitHub App token.
-5. An independent privileged Delivery job verifies the source run identity,
+5. A fresh read-only Static Audit job loads code and policy from the trusted
+   workflow commit, checks the actual candidate tree, scope, strict recipe
+   declaration, new source-patch paths and dependency/feature/license contract
+   without executing candidate code, and exports the exact input identity.
+6. Verify starts on a fresh Windows Runner, leaves the trusted checkout unchanged,
+   and restores the failed recipe into a separate worktree. It rechecks the static
+   audit identity and candidate contract, restores dependencies independently, and
+   clean-builds the selected representatives using normal vcpkg execution.
+   The verifier has no model API key or GitHub App write credentials.
+   The Runner is separate from Repair, Audit and Delivery; native candidate
+   execution is not an OS sandbox. Subsequent jobs must independently replay
+   and check the original candidate and must not trust verifier approval alone.
+   A declined proposal is a no-op.
+7. An independent read-only Audit job checks the original proposal against
+   the static job's identity and the freshly verified artifact, then reviews
+   only that exact patch using trusted instructions and read-only tools.
+   Only a matching approval receipt permits delivery.
+8. An independent privileged Delivery job repeats the static gate before
+   requesting write credentials and verifies the source run identity,
    exact source SHA, target YAML, patch checksum, path additions/changes,
    patch ownership, staged modes, and branch ancestry **again**. Fail closed
    if any material is missing, ambiguous, or out of scope.
-6. The bot pushes without force, creates or updates only its own repair PR,
+9. The bot pushes without force, creates or updates only its own repair PR,
    synchronizes the PR description and comments. Only verified complete
    single-version CI success permits GitHub native squash Auto-merge.
-   The repair lifecycle ends at merge. Neither successful CI nor merging
-   an automatic PR creates a production tag or publishes a release.
-   Master is checked on the next Friday or by manual dispatch; stable
-   versions are built for publication only by explicit workflow dispatch.
+   The main push after merge dispatches maintained stable releases for normal
+   incremental production builds; any change to the effective Master recipe
+   (including a merged Master repair) builds Master directly at the validated push commit. Only verified production builds publish tags and assets.
 
 Read-only CLI commands:
 
@@ -62,17 +82,18 @@ The report schema (version 1) contains:
 - source: run_id, run_attempt, head_sha, event, branch, conclusion, URL;
 - groups: YAML, phase, classification, repairable decision, signature, jobs;
 - per job: GitHub job ID, native variant ID, triplet, native ABI, exact artifact;
-- additional nonrepairable diagnostic jobs and an eligible Repair matrix.
+- additional nonrepairable diagnostic jobs and the eligible single Repair target (or an empty target).
 
-A run attempt is different from an OpenCode attempt and from a Repair round.
+A run attempt is different from a Pi invocation and from a Repair round.
 The JSON record must always match the authenticated GitHub API source.
 
-The matrix job name is explicitly "ffbuild-<native variant ID>" so no build
+The final component of the nested matrix job name is explicitly "ffbuild-<native variant ID>" so no build
 job is assigned merely by finding an architecture string in its display name.
 Only the authorized same-repository Bot, matching version label and branch
 (auto/ffmpeg-<version> or autoheal/<version>/<incident>) may enter native
 validation. The full 16-variant matrix for that single version is forced.
-Ordinary PRs and Main Push never compile or scan native ABIs. Master repair
+Ordinary PRs never compile or scan native ABIs; Main Push dispatches separate
+production runs after validation. Master repair
 PRs retain the exact upstream snapshot of the original failed Master run/attempt. The exact source pin comes from the verified Build Plan, not a tag.
 
 ## File and patch policy
@@ -101,11 +122,11 @@ build. New-version PRs may add a previously nonexistent family template
 only if it is empty and leaves all old versions unchanged. A source-less
 family template can acquire a pinned source only if existing versions remain unchanged.
 
-## Repair limits and recursion
+## Repair integrity and recursion
 
-- Maximum local OpenCode attempts per incident: 3.
+- One persistent Pi session per incident, with no project-defined time budget
+  or Job timeout. Three consecutive Agent invocation failures abort.
 - Maximum CI-verified Repair rounds per bot PR: 2.
-- Maximum concurrent Repair jobs: 2.
 - At most one active bot repair PR per version and original error signature.
 - Original run attempts and newer PR HEADs are verified before repair.
 - Bot PR CI failures continue the same incident, using the original PR
@@ -197,9 +218,8 @@ ffbuild validate, and actionlint. No remote end-to-end test or local full
 MSVC FFmpeg build matrix is required for mechanism acceptance.
 
 Simulations validate policy and state transitions, not actual Windows compiler
-results. A real FFmpeg patch may only be marked as successfully compiled when
-its normal required GitHub CI passes; that production build is separate from
-mechanism testing. Remaining operational limitations must be recorded rather
+results. A candidate is marked locally verified only after an actual native build and
+Tester pass; full production matrix CI is a separate merge gate. Remaining operational limitations must be recorded rather
 than mislabeled as tests passed.
 
 Eligibility for bounded diagnosis is not proof that a repair exists.
@@ -214,36 +234,89 @@ Missing evidence and mixed out-of-scope failures remain fail closed.
 The Agent may explicitly decline with `Decision: no_safe_fix` and leave the
 source unchanged; the supervisor emits a source-bound no-op manifest, and
 Delivery performs no GitHub writes. A candidate still requires the same strict
-scope validation and complete 16-variant CI. Existing retry and round limits
-are unchanged.
+scope validation and complete 16-variant CI. The two-round production repair limit remains unchanged.
 
-The legacy standalone repair scripts have been removed. The bounded Agent
-runner is now ffbuild.autoheal.runner, using the same independent scope checks.
-The portable skill at .agents/skills/ffmpeg-autoheal/SKILL.md is tracked with
-the build tools; the repair prompt names it explicitly. No opencode branch is
-fetched. OpenCode remains only an execution adapter; client-specific skill
-auto-discovery is not required.
-The skill is a procedural repair guide rather than a historical patch catalog.
-The Agent receives a per-failed-job projection of the matched native Build
-Plan (including feature closure, package, triplet, ABI and source pin), plus
-exact log paths. These fields are diagnostic evidence only; the existing
-trusted-source, scope, round and delivery checks remain authoritative.
-For stable versions resolve the pin from the target YAML; Master uses the
-recorded full upstream commit and SHA512. No native build or install is
-required in the repair job: reconstruct the source and patch sequence,
-compare configuration semantics and submit a candidate for remote MSVC CI.
- A pre-relocation failed checkout without this
-tool layout must be rebuilt from the new main before automated repair.
+## In-Runner repair
+
+The worker uses pinned Pi with OPENAI_BASE_URL (default https://api.openai.com/v1),
+OPENAI_API_KEY (secret) and OPENAI_MODEL. OPENAI_AUDIT_MODEL optionally selects
+a separate review model. The endpoint must implement OpenAI Responses, native
+web_search, streaming for Pi, and strict JSON Schema structured outputs for audit.
+No Chat Completions fallback is allowed. GitHub write
+credentials remain exclusive to Delivery. Agent tooling runs as the Runner
+user; scope checks and independent verification are acceptance gates, not
+an OS sandbox.
+
+Preparation binds the exact failed commit, pinned source and dependency
+contract, generates the Seed key, restores the required architecture caches
+and verifies every external native ABI before Pi starts. Cache restoration uses only the current cache paths and namespace. Missing or unusable cache entries
+are refreshed with native vcpkg in preflight; historical failed ABI differences
+are diagnostic rather than a cache reuse constraint; cache-only external dependency installation and the remaining native target plan are checked before execution; no external dependency may be built during
+repair. Incompatible historical tool layouts must be rebuilt first.
+
+The repository-owned skill guides diagnosis, source changes and variant selection.
+The Agent runs:
+
+- python -m ffbuild autoheal build "ffmpeg[all-gpl]:x64-windows"
+- python -m ffbuild autoheal test "ffmpeg[all-gpl]:x64-windows"
+- python -m ffbuild autoheal smoke "ffmpeg[all-gpl]:x64-windows"
+- python -m ffbuild autoheal status
+
+Use GPL/nonfree shared by default, static for static-only failure groups,
+and LGPL fallback for LGPL-specific failures. Select affected architectures
+and explain which failed jobs each representative covers in validation-plan.json.
+Do not execute the full matrix in the repair job. Tester compilation/linking
+and PE/COFF architecture verification are mandatory; executable smoke tests
+run only on compatible Windows hosts. A cross-target runtime skip is explicit.
+
+Supervisor feedback returns to the same session until clean verification
+passes, the Agent declines, or the environment/Agent fails. The supervisor commits the exact
+proposal tree; a fresh Verify Runner replays the exact patch and replaces the
+original manifest validation with its own clean-build evidence. Only its attempt-scoped
+artifact is eligible for audit and delivery. Manifest schema 2 binds the patch,
+candidate commit/tree, verifier run/attempt and representative ABI/test evidence.
+Delivery independently checks those bindings
+and scope before any write. Normal full-matrix CI is still mandatory for merge.
+
+A separate Ubuntu audit job replays the candidate Git tree without executing
+its code, compares the full dependency/feature/license contract, and reviews
+the diff and effective configurations with an independent Responses session.
+It has only bounded read-only context tools (referenced patch files and SHA512-
+verified pristine upstream source) and native Web Search. The strict structured
+verdict is bound by the controller to the manifest SHA256, patch SHA256, source
+incident and candidate tree. Missing, rejected, inconclusive, invalid or mismatched
+audit results block GitHub App credentials and delivery. Artifacts are scoped to the workflow attempt; rerun all jobs rather than only failed jobs to regenerate the entire chain. An approved audit is
+not a proof of security; production CI remains mandatory. Audit rejection ends
+the incident without automatic delivery; no candidate code is executed in audit.
+The audit reviews the fresh Verify Runner build/test evidence, never repeats native builds. Runner separation protects against reuse of Agent-writable local state; candidate code itself is still executed during verification, so this is not a sandbox for malicious native code.
+`audit.json` and the human-readable `audit-report.md` are uploaded together
+for approved, rejected and inconclusive verdicts (7-day artifact retention).
 
 ## Public GitHub messages
 
 New version PRs use an English proposal template with the upstream source,
 configuration inheritance, changed files and a managed CI verification section.
-Repair PRs use the validated Agent commit subject and a compact history table.
+The six Markdown templates in `scripts/ffbuild/templates/` correspond to
+complete outputs: version proposal PR, repair PR, repair report, audit report,
+repair event comment and Release. Python renders variable-length lists, tables,
+round records and managed status sections directly, then performs strict,
+single-pass substitution. There are no nested templates; machine-owned markers
+and gates remain in code. Repair PRs include the Agent rationale and actual
+representative native validation from the authenticated manifest, persisted in
+the `Autoheal-Details` trailer. Old rounds without these fields are explicitly
+marked unavailable. Repair PRs use the validated commit subject and a compact history table.
+Each newly delivered repair commit carries a bounded, encoded approval summary
+and audit provenance in its `Autoheal-Audit` trailer, tied to the exact tree.
+The managed PR section reconstructs a per-round security audit report from
+these immutable bot commits, with the audit run/attempt and full artifact name.
+The summary persists after artifact expiry and through CI synchronization or
+partial delivery recovery. Historical rounds without a stored report are shown
+as unavailable, not as approved. Rejected or inconclusive candidates are not
+delivered; their reports stay in the audit artifact.
 Incident signatures and event keys remain in hidden HTML comments; old visible
 incident fields remain readable for compatibility. Full ABI hashes and compiler
 logs stay in CI evidence. Maintainer notes outside managed sections are preserved.
-Only authenticated complete matrix verification may be displayed as 16/16 passed.
+Only authenticated verification of the complete configured target set may be displayed as passed.
 
 
 ### Active repair deduplication

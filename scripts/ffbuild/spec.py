@@ -127,6 +127,81 @@ def _items(value: Any) -> list:
     return value if isinstance(value, list) else ([] if value is None else [value])
 
 
+class _UniqueLoader(yaml.SafeLoader):
+    """Reject ambiguous mappings instead of silently accepting the last value."""
+
+    def construct_mapping(self, node, deep=False):
+        self.flatten_mapping(node)
+        result = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if not isinstance(key, str) or key in result:
+                raise ValueError("Duplicate or non-string YAML key")
+            result[key] = self.construct_object(value_node, deep=deep)
+        return result
+
+
+def load_recipe(path: Path) -> dict:
+    result = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueLoader)
+    if result is None:
+        return {}
+    if not isinstance(result, dict):
+        raise ValueError("Expected YAML recipe mapping")
+    return result
+
+
+def validate_repair_declaration(document: dict) -> None:
+    """Constrain the executable portion of an automatically repaired recipe."""
+    def mapping(value, allowed, label):
+        if not isinstance(value, dict) or set(value) - set(allowed):
+            raise ValueError("Invalid repair recipe fields: " + label)
+
+    def options(value):
+        # Current recipes use declarative configure arguments, not shell code,
+        # CMake expansion, paths to executables, or response files.
+        if not isinstance(value, str) or (value and not re.fullmatch(
+                r"--[A-Za-z0-9_-]+(?:=[A-Za-z0-9_.+\-/=]+)?(?: +--[A-Za-z0-9_-]+(?:=[A-Za-z0-9_.+\-/=]+)?)*", value)):
+            raise ValueError("Unsafe configure arguments in repair recipe")
+
+    mapping(document, ("extends", "source", "build", "features", "patches",
+                       "define", "dep_overrides"), "root")
+    if "extends" in document and (not isinstance(document["extends"], str)
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+", document["extends"])
+            or ".." in document["extends"]):
+        raise ValueError("Invalid recipe inheritance")
+    if "source" in document:
+        mapping(document["source"], ("method", "repo", "ref", "head_ref", "sha512"), "source")
+    build = document.get("build", {})
+    mapping(build, ("base_options", "cmake_defines", "debug", "release", "host_deps"), "build")
+    if "base_options" in build:
+        options(build["base_options"])
+    for cfg in ("debug", "release"):
+        if cfg in build:
+            mapping(build[cfg], ("options",), cfg)
+            if "options" in build[cfg]:
+                options(build[cfg]["options"])
+    defines = build.get("cmake_defines", {})
+    mapping(defines, ("FFMPEG_NEED_BIN2C",), "cmake_defines")
+    if "FFMPEG_NEED_BIN2C" in defines and (type(defines["FFMPEG_NEED_BIN2C"]) is not bool
+            and defines["FFMPEG_NEED_BIN2C"] not in ("ON", "OFF")):
+        raise ValueError("Invalid FFMPEG_NEED_BIN2C value")
+    features = document.get("features", {})
+    if not isinstance(features, dict):
+        raise ValueError("Invalid repair features")
+    for name, info in features.items():
+        if not re.fullmatch(r"[A-Za-z0-9_.+-]+", name):
+            raise ValueError("Invalid feature name")
+        if info is None:
+            continue  # inheritance deletion is checked by the full contract.
+        mapping(info, ("depends", "description", "flag", "license", "pkgconfig", "platform", "version"), "feature")
+        if "flag" in info:
+            options(info["flag"])
+        if "pkgconfig" in info and (not isinstance(info["pkgconfig"], str)
+                or not re.fullmatch(r"[A-Za-z0-9_.+-]*", info["pkgconfig"])):
+            raise ValueError("Unsafe pkg-config identifier")
+    # Semantic dependency, license and feature closure equality is checked
+    # separately, using the full inherited recipe.
+
 def read_spec(name: str, *, directory: Path = SPEC_ROOT) -> tuple[dict, tuple[Path, ...]]:
     """Resolve YAML inheritance exactly once; return normalized configuration and provenance.
 
@@ -144,11 +219,13 @@ def read_spec(name: str, *, directory: Path = SPEC_ROOT) -> tuple[dict, tuple[Pa
         file = directory / f"{stem}.yaml"
         if not file.is_file():
             raise FileNotFoundError(f"Missing version configuration: {file}")
-        doc = yaml.safe_load(file.read_text(encoding="utf-8")) or {}
+        doc = load_recipe(file)
         if not isinstance(doc, dict):
             raise ValueError(f"Expected YAML mapping: {file}")
         if stem != "base":
             parent = doc.get("extends", "base")
+            if not isinstance(parent, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", parent) or ".." in parent:
+                raise ValueError("Invalid recipe inheritance")
             if parent == stem:
                 raise ValueError(f"Cyclic YAML inheritance at {stem}")
             if parent not in names:
@@ -159,7 +236,7 @@ def read_spec(name: str, *, directory: Path = SPEC_ROOT) -> tuple[dict, tuple[Pa
         family = ".".join(name.split(".")[:2])
         visit(family)
         if (directory / f"{name}.yaml").is_file():
-            visit_patch = yaml.safe_load((directory / f"{name}.yaml").read_text(encoding="utf-8")) or {}
+            visit_patch = load_recipe(directory / f"{name}.yaml")
             if not isinstance(visit_patch, dict):
                 raise ValueError(f"Expected YAML mapping: {name}")
             # Snapshot-derived full patch documents can still declare `base`;
@@ -172,12 +249,30 @@ def read_spec(name: str, *, directory: Path = SPEC_ROOT) -> tuple[dict, tuple[Pa
     files: list[Path] = []
     for stem in names:
         file = directory / f"{stem}.yaml"
-        document = yaml.safe_load(file.read_text(encoding="utf-8")) or {}
+        document = load_recipe(file)
         if "revision" in document:
             raise ValueError(f"Manual FFmpeg revision is no longer supported: {file.name}")
         merged = _merge(merged, document)
         files.append(file)
+    if name == "master":
+        validate_master_recipe(merged, (directory / "master.yaml").read_text(encoding="utf-8"))
     return merged, tuple(files)
+
+
+def validate_master_recipe(config: dict, document: str) -> None:
+    """Master source identity belongs to the CI snapshot, never the repository recipe."""
+    expected = {"method": "git", "repo": "ffmpeg/ffmpeg",
+                "ref": "${FFMPEG_REF}", "head_ref": "master"}
+    if config.get("source") != expected:
+        raise ValueError("Master source must follow upstream master; hardcoded source identity is forbidden")
+    defines = config.get("build", {}).get("cmake_defines", {})
+    if {"FFMPEG_REF", "FFMPEG_VERSION", "FFMPEG_SHA512"} & defines.keys():
+        raise ValueError("Master recipe must not override the CI source pin through CMake defines")
+    # Reject literal full Git SHA-1s and commit-qualified describe refs anywhere
+    # in the Master declaration. Short arbitrary hexadecimal strings outside
+    # source-selection fields cannot be identified reliably as Git commits.
+    if re.search(r"(?i)(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])|\b\d+\.\d+(?:\.\d+)?-\d+-g[0-9a-f]{7,40}\b", document):
+        raise ValueError("Master recipe must not contain a hardcoded upstream commit hash")
 
 
 @dataclass(frozen=True)
