@@ -39,7 +39,9 @@ class WorkflowReleasePolicyTests(unittest.TestCase):
         self.assertEqual(["scan", "seed-setup"], build["needs"])
         self.assertEqual("./.github/workflows/seed-setup.yml", ci["jobs"]["seed-setup"]["uses"])
         self.assertEqual("./.github/workflows/build-release.yml", build["uses"])
-        self.assertEqual({"yaml": "${{ matrix.version }}", "shared_seed_attempt": "${{ needs.seed-setup.outputs.attempt }}"}, build["with"])
+        self.assertEqual({"yaml": "${{ matrix.version }}", "shared_seed_attempt": "${{ needs.seed-setup.outputs.attempt }}",
+                          "dry_run": "${{ github.ref != 'refs/heads/main' }}",
+                          "skip_publish": "${{ github.ref != 'refs/heads/main' }}"}, build["with"])
         self.assertEqual("inherit", build["secrets"])
         self.assertEqual("false", build["strategy"]["fail-fast"])
         self.assertEqual("${{ fromJSON(needs.scan.outputs.parallel) }}", build["strategy"]["max-parallel"])

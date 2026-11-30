@@ -83,7 +83,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_VERSION: ${{ inputs.yaml }}
-          AUTOMATIC: ${{ github.workflow == 'Build All' && github.sha || '' }}
+          AUTOMATIC: ${{ github.workflow == 'Build All' && github.ref == 'refs/heads/main' && github.sha || '' }}
           REQUESTED_FORCE: ${{ inputs.force }}
           SKIP_RELEASE: ${{ inputs.skip_release }}
           VALIDATION_ONLY: ${{ inputs.dry_run }}
@@ -140,7 +140,7 @@ jobs:
           FFBUILD_DATE: ${{ needs.select.outputs.date }}
           FFBUILD_PRODUCTION: ${{ needs.select.outputs.production }}
           FFBUILD_FORCE: ${{ inputs.force || inputs.dry_run || false }}
-          FFBUILD_AUTOMATIC: ${{ github.workflow == 'Build All' && github.sha || '' }}
+          FFBUILD_AUTOMATIC: ${{ github.workflow == 'Build All' && github.ref == 'refs/heads/main' && github.sha || '' }}
           FFBUILD_REF: ${{ needs.select.outputs.ref }}
           FFBUILD_COMMIT: ${{ needs.select.outputs.commit }}
           FFBUILD_SHA512: ${{ needs.select.outputs.sha512 }}
@@ -216,7 +216,7 @@ jobs:
 
   publish:
     needs: [select, plan, build]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.publication_required == 'true' && ((needs.plan.outputs.matrix == '[]' && needs.build.result == 'skipped') || (needs.plan.outputs.matrix != '[]' && needs.build.result == 'success')) && needs.select.outputs.production == 'true' && !inputs.dry_run && !inputs.skip_release && !inputs.skip_publish }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.publication_required == 'true' && ((needs.plan.outputs.matrix == '[]' && needs.build.result == 'skipped') || (needs.plan.outputs.matrix != '[]' && needs.build.result == 'success')) && github.ref == 'refs/heads/main' && needs.select.outputs.production == 'true' && !inputs.dry_run && !inputs.skip_release && !inputs.skip_publish }}
     concurrency:
       group: data-branch
       cancel-in-progress: false
@@ -253,7 +253,7 @@ jobs:
         run: python -m ffbuild.run_artifacts --yaml "$TARGET_VERSION" --plan-attempt "$PLAN_ATTEMPT"
       - name: Publish verified single-version Release
         env:
-          FFBUILD_AUTOMATIC: ${{ github.workflow == 'Build All' && github.sha || '' }}
+          FFBUILD_AUTOMATIC: ${{ github.workflow == 'Build All' && github.ref == 'refs/heads/main' && github.sha || '' }}
           GH_TOKEN: ${{ steps.bot.outputs.token }}
           FFBUILD_PUBLISH: "true"
           FFBUILD_PUBLISH_VERSION: ${{ needs.select.outputs.version }}
@@ -267,7 +267,7 @@ jobs:
 
   auto-heal:
     needs: [select, plan, build]
-    if: ${{ !cancelled() && needs.build.result == 'failure' && needs.select.outputs.production == 'true' }}
+    if: ${{ !cancelled() && needs.build.result == 'failure' && github.ref == 'refs/heads/main' && needs.select.outputs.production == 'true' && !inputs.dry_run && !inputs.skip_publish }}
     uses: ./.github/workflows/auto-heal.yml
     permissions:
       contents: read

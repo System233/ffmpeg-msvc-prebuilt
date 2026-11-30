@@ -33,7 +33,7 @@ class IsolatedE2ETests(unittest.TestCase):
         self.assertNotIn("!inputs.force", nested["jobs"]["publish"]["if"])
         self.assertIn("!inputs.dry_run", nested["jobs"]["publish"]["if"])
         self.assertEqual({"parallel"}, set(primary["on"]["workflow_dispatch"]["inputs"]))
-        self.assertNotIn("skip_publish", primary["jobs"]["build"]["with"])
+        self.assertEqual("${{ github.ref != 'refs/heads/main' }}", primary["jobs"]["build"]["with"]["skip_publish"])
         self.assertEqual("true", workflow("validate.yml")["jobs"]["build"]["with"]["skip_publish"])
 
     def test_skip_release_disables_packaging_in_worker(self):
@@ -107,6 +107,24 @@ class IsolatedE2ETests(unittest.TestCase):
         # GitHub rejects reusable workflow permission escalation at startup,
         # even when the privileged job is guarded with if: false.
         self.assertEqual("read", ci["jobs"]["publish"]["permissions"]["contents"])
+
+    def test_build_all_dispatch_is_read_only_outside_main_but_keeps_packaging(self):
+        primary = workflow("build-all.yml")
+        self.assertEqual(["main"], primary["on"]["push"]["branches"])
+        self.assertIn("github.event_name == 'workflow_dispatch'", primary["jobs"]["scan"]["if"])
+        self.assertIn("github.ref_type == 'branch'", primary["jobs"]["scan"]["if"])
+        args = primary["jobs"]["build"]["with"]
+        self.assertEqual("${{ github.ref != 'refs/heads/main' }}", args["dry_run"])
+        self.assertEqual(args["dry_run"], args["skip_publish"])
+        self.assertNotIn("skip_release", args)
+        nested = workflow("build-release.yml")
+        for name in ("publish", "auto-heal"):
+            condition = nested["jobs"][name]["if"]
+            self.assertIn("github.ref == 'refs/heads/main'", condition)
+            self.assertIn("!inputs.dry_run", condition)
+            self.assertIn("!inputs.skip_publish", condition)
+        self.assertIn("inputs.dry_run", next(step for step in nested["jobs"]["plan"]["steps"]
+                      if step.get("id") == "plan")["env"]["FFBUILD_FORCE"])
 
     def test_no_temporary_smoke_workflow_or_branch_push_bypass(self):
         self.assertFalse((ROOT / ".github/workflows/ci-e2e.yml").exists())

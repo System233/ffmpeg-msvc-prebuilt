@@ -133,8 +133,14 @@ def plan_release(environ=None) -> dict:
     env = os.environ if environ is None else environ
     version = env["FFBUILD_VERSION"]
     shared_attempt = env.get("FFBUILD_SHARED_SEED_ATTEMPT", "")
+    branch_validation = (env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+                         and env.get("GITHUB_REF", "").startswith("refs/heads/")
+                         and env.get("GITHUB_REF") != "refs/heads/main"
+                         and env["FFBUILD_PRODUCTION"] == "false" and env["FFBUILD_FORCE"] == "true"
+                         and not env.get("FFBUILD_TARGET_ARCH") and not env.get("FFBUILD_TARGET_LICENSE"))
     if shared_attempt and (not shared_attempt.isdecimal() or not 1 <= int(shared_attempt) <= int(env["GITHUB_RUN_ATTEMPT"])
-                           or env.get("GITHUB_WORKFLOW") != "Build All" or env["FFBUILD_PRODUCTION"] != "true"):
+                           or env.get("GITHUB_WORKFLOW") != "Build All"
+                           or (env["FFBUILD_PRODUCTION"] != "true" and not branch_validation)):
         raise ValueError("Invalid shared Seed generation")
     if env["FFBUILD_PRODUCTION"] not in ("true", "false") or env["FFBUILD_FORCE"] not in ("true", "false"):
         raise ValueError("Invalid build mode")

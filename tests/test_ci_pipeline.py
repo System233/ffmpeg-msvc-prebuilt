@@ -313,13 +313,14 @@ class SharedSeedReleasePlan(unittest.TestCase):
     def test_shared_plan_reuse_and_real_dependency_coverage_fallback(self):
         from ffbuild.seed import seed_hash
         from ffbuild.versions import GENERATED_PORTS
-        for mismatch in (False, True):
-            with self.subTest(mismatch=mismatch), tempfile.TemporaryDirectory() as tmp:
+        for production, mismatch in ((True, False), (True, True), (False, False), (False, True)):
+            with self.subTest(production=production, mismatch=mismatch), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 overlay = root/"generated"
-                env = self.env(root, FFBUILD_PRODUCTION="true", FFBUILD_TARGET_ARCH="",
+                env = self.env(root, FFBUILD_PRODUCTION=str(production).lower(), FFBUILD_TARGET_ARCH="",
                                FFBUILD_TARGET_LICENSE="", FFBUILD_SHARED_SEED_ATTEMPT="1",
-                               GITHUB_WORKFLOW="Build All")
+                               GITHUB_WORKFLOW="Build All", GITHUB_EVENT_NAME="workflow_dispatch",
+                               GITHUB_REF="refs/heads/main" if production else "refs/heads/ci/test")
                 plans = {}
                 for triplet in ("x64-windows", "arm64-windows"):
                     batch = {"abis": {f"zlib_{triplet}": "a"*64},
@@ -386,6 +387,18 @@ class SharedSeedReleasePlan(unittest.TestCase):
             self.assertEqual({"x64-windows"}, set(plans))
             self.assertEqual(1, len(plans["x64-windows"]["batches"]))
             self.assertEqual(ci.seed_plan_identity(plans)[1], result["request"]["download_specs"])
+
+    def test_branch_seed_requires_full_forced_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self.env(Path(tmp), FFBUILD_SHARED_SEED_ATTEMPT="1",
+                           GITHUB_WORKFLOW="Build All", GITHUB_EVENT_NAME="workflow_dispatch",
+                           GITHUB_REF="refs/heads/ci/test", FFBUILD_TARGET_ARCH="", FFBUILD_TARGET_LICENSE="")
+            for change in ({"FFBUILD_FORCE": "false"}, {"GITHUB_REF": "refs/heads/main"},
+                           {"GITHUB_REF": "refs/tags/test"}, {"GITHUB_EVENT_NAME": "push"},
+                           {"FFBUILD_TARGET_LICENSE": "lgpl"}, {"FFBUILD_TARGET_ARCH": "x64-windows"},
+                           {"FFBUILD_SHARED_SEED_ATTEMPT": "3"}):
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Invalid shared Seed generation"):
+                    ci.plan_release(dict(env, **change))
 
     def test_shared_seed_cannot_be_injected_into_manual_or_pr_build(self):
         with tempfile.TemporaryDirectory() as tmp:

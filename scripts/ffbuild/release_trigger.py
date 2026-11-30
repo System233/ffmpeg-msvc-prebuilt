@@ -170,15 +170,19 @@ def automatic_publication_allowed(version: str, automatic: str) -> bool:
 
 
 def maintained_targets(payload: dict, environ: dict[str, str]) -> list[str]:
-    """Enumerate the exact main checkout for the native caller matrix."""
-    if (environ.get("GITHUB_EVENT_NAME") not in ("push", "workflow_dispatch")
-            or environ.get("GITHUB_REF") != "refs/heads/main"):
-        raise ValueError("Maintenance requires main")
+    """Enumerate the exact checkout; only main may run production maintenance."""
+    event_name = environ.get("GITHUB_EVENT_NAME")
+    ref = environ.get("GITHUB_REF", "")
+    main = ref == "refs/heads/main"
+    if (event_name not in ("push", "workflow_dispatch")
+            or not ref.startswith("refs/heads/")
+            or (not main and event_name != "workflow_dispatch")):
+        raise ValueError("Maintenance requires main or an explicit branch dispatch")
     head = commit_sha(environ["GITHUB_SHA"])
     if ((environ["GITHUB_EVENT_NAME"] == "push" and commit_sha(payload["after"]) != head)
             or git("rev-parse", "HEAD") != head):
         raise ValueError("Maintenance checkout differs from source commit")
-    return [*maintained_stable_versions(), "master"] if main_head() == head else []
+    return [*maintained_stable_versions(), "master"] if not main or main_head() == head else []
 
 
 
@@ -219,13 +223,16 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
     release_entry = caller == "Build Release" and event_name == "workflow_dispatch"
     production = (ref == "refs/heads/main" and (maintenance or master_entry or release_entry)
                   and not manual_validation)
-    if maintenance and automatic != commit_sha(environ.get("GITHUB_SHA")):
+    branch_validation = (maintenance and event_name == "workflow_dispatch"
+                         and ref.startswith("refs/heads/") and ref != "refs/heads/main"
+                         and validation and skip)
+    if maintenance and production and automatic != commit_sha(environ.get("GITHUB_SHA")):
         raise ValueError("Maintenance source identity differs")
     if automatic and (not maintenance or not production or environ.get("REQUESTED_FORCE", "").lower() == "true"):
         raise ValueError("Automatic mode requires an ordinary Build All production build")
     if (target_arch or target_license) and not manual_validation:
         raise ValueError("Selective targets are allowed only for explicit manual validation")
-    if production or manual_validation:
+    if production or manual_validation or branch_validation:
         if production and (validation or skip or
                 environ.get("SKIP_RELEASE", "").lower() == "true"):
             raise ValueError("Production requires the complete single-version publication scope")
@@ -243,7 +250,13 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
         actual = commit_sha(git("rev-parse", "HEAD"))
         if actual != commit_sha(environ.get("GITHUB_SHA")):
             raise ValueError("Checkout differs from the dispatch source")
-        subprocess.run(["git", "merge-base", "--is-ancestor", actual, "origin/main"], check=True)
+        if branch_validation:
+            if version not in [*maintained_stable_versions(), "master"]:
+                raise ValueError("Not a maintained Build All validation target")
+            if environ.get("SKIP_RELEASE", "").lower() == "true":
+                raise ValueError("Build All validation requires complete packaging checks")
+        else:
+            subprocess.run(["git", "merge-base", "--is-ancestor", actual, "origin/main"], check=True)
     elif not validation or not skip:
         raise ValueError("Only explicit main dispatch or scheduled Master may publish")
     if ref.startswith("refs/tags/"):
@@ -258,7 +271,7 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
         base = commit_sha(pr["base"]["sha"])
         check_pr(requested, base, git("rev-parse", "HEAD"), Path.cwd(),
                  allow_new=selected[1] == "new")
-    elif not production and not manual_validation:
+    elif not production and not manual_validation and not branch_validation:
         raise ValueError("Unauthorized native build event")
     version = version_name(requested)
     from .versions import versions, has_source

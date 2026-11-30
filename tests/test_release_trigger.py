@@ -201,7 +201,7 @@ class TriggerTests(unittest.TestCase):
               patch.object(subprocess, "run") as dispatch):
             self.assertEqual([], trigger.maintained_targets({}, env))
             for change in ({"GITHUB_EVENT_NAME": "pull_request"},
-                           {"GITHUB_REF": "refs/heads/feature"},
+                           {"GITHUB_REF": "refs/heads/feature", "GITHUB_EVENT_NAME": "push"},
                            {"GITHUB_REF": "refs/tags/example"}):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     trigger.maintained_targets({}, dict(env, **change))
@@ -211,6 +211,41 @@ class TriggerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 trigger.maintained_targets({}, env)
             dispatch.assert_not_called()
+
+    def test_branch_build_all_is_full_validation_of_the_dispatched_checkout(self):
+        env = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/ci/test",
+               "GITHUB_WORKFLOW": "Build All", "GITHUB_SHA": SHA, "TARGET_VERSION": "8.1.3",
+               "VALIDATION_ONLY": "true", "SKIP_PUBLISH": "true"}
+        payload = {"ref": "ci/test", "inputs": {"parallel": "2"}}
+        pin = {"ref": "n9.2-dev-1-gabcdef0", "commit": "b"*40, "sha512": "c"*128}
+        with (patch.object(trigger, "git", return_value=SHA) as checkout,
+              patch.object(trigger, "main_head", side_effect=AssertionError("not main")),
+              patch.object(trigger, "maintained_stable_versions", return_value=["8.1.3"]),
+              patch.object(trigger, "prior_source_pin") as prior,
+              patch.object(subprocess, "run") as run,
+              patch("ffbuild.master.master_metadata", return_value=pin) as upstream):
+            self.assertEqual(["8.1.3", "master"], trigger.maintained_targets(payload, env))
+            result = trigger.build_gate(payload, env)
+            self.assertEqual("false", result["production"])
+            self.assertEqual("8.1.3", result["version"])
+            master = trigger.build_gate(payload, dict(env, TARGET_VERSION="master"))
+            self.assertEqual("false", master["production"])
+            self.assertEqual(pin["commit"], master["commit"])
+            for change in ({"VALIDATION_ONLY": "false"}, {"SKIP_PUBLISH": "false"},
+                           {"AUTOMATIC": SHA}, {"TARGET_VERSION": "8.0.1"},
+                           {"TARGET_ARCH": "x64-windows"}, {"TARGET_LICENSE": "lgpl"},
+                           {"SKIP_RELEASE": "true"}, {"GITHUB_EVENT_NAME": "push"},
+                           {"GITHUB_REF": "refs/tags/test"}, {"GITHUB_WORKFLOW": "Build Release"}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    trigger.build_gate(payload, dict(env, **change))
+            checkout.return_value = "d"*40
+            with self.assertRaisesRegex(ValueError, "Checkout differs"):
+                trigger.build_gate(payload, env)
+            with self.assertRaisesRegex(ValueError, "checkout differs"):
+                trigger.maintained_targets(payload, env)
+            run.assert_not_called()
+            prior.assert_not_called()
+            upstream.assert_called_once()
 
     def test_automatic_master_defers_source_lookup_until_native_abi_scan(self):
         env={"GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch",

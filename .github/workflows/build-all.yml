@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   scan:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch')
     runs-on: ubuntu-latest
     outputs:
       versions: ${{ steps.scan.outputs.versions }}
@@ -49,4 +49,6 @@ jobs:
     with:
       yaml: ${{ matrix.version }}
       shared_seed_attempt: ${{ needs.seed-setup.outputs.attempt }}
+      dry_run: ${{ github.ref != 'refs/heads/main' }}
+      skip_publish: ${{ github.ref != 'refs/heads/main' }}
     secrets: inherit
