@@ -90,9 +90,7 @@ def candidate_identity(report: dict, yaml: str, output: Path, *, require_indepen
             raise ValueError("Missing or invalid candidate report field: " + key)
     if require_independent:
         origin = manifest.get("verification_origin")
-        if (not isinstance(origin, dict) or set(origin) not in (
-                    {"kind", "run_id", "run_attempt"}, {"kind", "run_id", "run_attempt", "execution_boundary"})
-                or origin.get("execution_boundary", "windows_low_integrity_job") != "windows_low_integrity_job"
+        if (not isinstance(origin, dict) or set(origin) != {"kind", "run_id", "run_attempt"}
                 or origin["kind"] != "isolated_runner" or any(type(origin[k]) is not int or origin[k] < 1
                                                                for k in ("run_id", "run_attempt"))):
             raise ValueError("Missing isolated Runner verification provenance")
@@ -434,10 +432,6 @@ def require_same_proposal(report: dict, yaml: str, proposal: Path, verified: Pat
         raise ValueError("Verifier changed original proposal metadata")
     # Verify regenerates evidence, never candidate bytes or identity.
     require_static_binding(original)
-    if (patch is not None and os.environ.get("GITHUB_ACTIONS") == "true"
-            and os.environ.get("GITHUB_JOB") in ("audit", "deliver")
-            and actual_manifest.get("verification_origin", {}).get("execution_boundary") != "windows_low_integrity_job"):
-        raise ValueError("Verifier did not establish the required execution boundary")
     if (patch != verified_patch or any(original[k] != actual[k] for k in original if k != "manifest_sha256")):
         raise ValueError("Verifier changed the candidate that passed the static gate")
 

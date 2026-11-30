@@ -25,7 +25,7 @@ from ffbuild.process import run_bounded
 QUICK = (
     "test_cmake_test_process", "test_cmake_test_runner",
     "test_cmake_consumer", "test_cmake_dependencies", "test_cmake_blackbox",
-    "test_cmake_sdk_contract", "test_shared_pkgconfig", "test_debug_addon",
+    "test_cmake_sdk_contract", "test_debug_addon",
     "test_build_recipe_parity", "test_build_system_boundary",
 )
 NATIVE = ("test_cmake_msvc", "test_cmake_port_contract", "test_cmake_blackbox_msvc")

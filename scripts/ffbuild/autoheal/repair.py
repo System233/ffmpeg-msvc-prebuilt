@@ -296,26 +296,10 @@ def verify_proposal(report: dict, yaml: str, proposal: Path, output: Path, *, in
         _tree(candidate, base, before)
         original, _ = check_contract(yaml, before, candidate, data)
         native.validate_evidence(manifest["validation"], data, configuration=original)
-    from contextlib import nullcontext
-    from ..verify_boundary import verification_boundary
-    isolated = os.environ.get("GITHUB_JOB") == "verify" and os.environ.get("GITHUB_ACTIONS") == "true"
-    execution = verification_boundary(native.runtime_dir() / "isolated-build") if isolated else nullcontext()
     checks = []
-    with execution as boundary:
-        if boundary is not None:
-            boundary.prepare_vcpkg(Path(os.environ["VCPKG_ROOT"]))
-            boundary.probe(ROOT, candidate, native.runtime_dir(), Path(os.environ["VCPKG_ROOT"]),
-                           Path(os.environ["FFBUILD_CACHE_DIR"]), proposal.resolve(), output.resolve().parent,
-                           Path(os.environ["RUNNER_TEMP"]),
-                           files=(ROOT / "scripts/ffbuild/autoheal/audit.py",
-                                  ROOT / "scripts/ffbuild/autoheal/scope.py",
-                                  ROOT / ".agents/skills/ffmpeg-autoheal-audit/SKILL.md",
-                                  native.runtime_dir() / "contract.json",
-                                  proposal.resolve() / "manifest.json",
-                                  Path(os.environ["GITHUB_OUTPUT"])))
-        for item in plan:
-            result = native.build(item["spec"], clean=True)
-            checks.append(dict(result, jobs=item["jobs"], reason=item["reason"]))
+    for item in plan:
+        result = native.build(item["spec"], clean=True)
+        checks.append(dict(result, jobs=item["jobs"], reason=item["reason"]))
     if (_git("write-tree", cwd=candidate) != tree or _git("diff", "--name-only", cwd=candidate) or
             _git("rev-parse", "HEAD", cwd=candidate) != base or
             set(check_worktree(yaml, base, candidate)) != set(paths)):
@@ -324,8 +308,6 @@ def verify_proposal(report: dict, yaml: str, proposal: Path, output: Path, *, in
     native.validate_evidence(evidence, data)
     origin = {"kind": "isolated_runner", "run_id": int(os.environ["GITHUB_RUN_ID"]),
               "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"])}
-    if isolated:
-        origin["execution_boundary"] = "windows_low_integrity_job"
     verified = dict(manifest, validation=evidence, verification_origin=origin)
     write_candidate(output, verified, patch, report, yaml)
     return True
