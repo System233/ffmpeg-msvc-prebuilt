@@ -93,7 +93,7 @@ jobs:
           TARGET_LICENSE: ${{ inputs.target_license }}
         run: python -m ffbuild.release_trigger build-gate --github-output
       - uses: actions/upload-artifact@v6
-        if: ${{ steps.target.outputs.production == 'true' }}
+        if: ${{ steps.target.outputs.production == 'true' && (steps.target.outputs.version != 'master' || steps.target.outputs.commit != '') }}
         with:
           name: ffbuild-source-a${{ github.run_attempt }}
           path: ffbuild-source.json
@@ -106,6 +106,7 @@ jobs:
     runs-on: windows-2022
     permissions:
       contents: read
+      actions: read
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       publication_required: ${{ steps.plan.outputs.publication_required }}
@@ -127,10 +128,12 @@ jobs:
       - name: Generate native build plan
         id: plan
         env:
+          GH_TOKEN: ${{ github.token }}
           FFBUILD_VERSION: ${{ needs.select.outputs.version }}
           FFBUILD_DATE: ${{ needs.select.outputs.date }}
           FFBUILD_PRODUCTION: ${{ needs.select.outputs.production }}
           FFBUILD_FORCE: ${{ inputs.force || inputs.dry_run || false }}
+          FFBUILD_AUTOMATIC: ${{ inputs.automatic || '' }}
           FFBUILD_REF: ${{ needs.select.outputs.ref }}
           FFBUILD_COMMIT: ${{ needs.select.outputs.commit }}
           FFBUILD_SHA512: ${{ needs.select.outputs.sha512 }}
@@ -140,6 +143,13 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           CACHE_RECIPE: ${{ hashFiles('ports/**', '!ports/ffmpeg-tester/**', 'vcpkg-configuration.json') }}
         run: python -m ffbuild.ci plan
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() && needs.select.outputs.version == 'master' && needs.select.outputs.commit == '' && hashFiles('ffbuild-source.json') != '' }}
+        with:
+          name: ffbuild-source-a${{ github.run_attempt }}
+          path: ffbuild-source.json
+          retention-days: 30
+          if-no-files-found: error
       - uses: actions/upload-artifact@v6
         with:
           name: ffbuild-generated-ports-a${{ github.run_attempt }}

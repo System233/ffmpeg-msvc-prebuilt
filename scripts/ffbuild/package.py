@@ -234,6 +234,8 @@ def package_job(package: Path, job: dict, output: Path,
                    "expected_variants": job.get("expected_variants", 0)})
     if job["yaml"] == "master":
         record["source_commit"] = job["source_ref"]
+        if "recipe_abi" in job:
+            record["recipe_abi"] = job["recipe_abi"]
     metadata = output / f"{identifier}.var.yaml"
     metadata.write_text(yaml.safe_dump(record, allow_unicode=True, sort_keys=False),
                         encoding="utf-8")

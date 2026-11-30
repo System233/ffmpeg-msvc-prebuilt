@@ -15,8 +15,8 @@ build script, third-party Port, data branch content, or another version YAML.
 
 1. The independently triggered FFmpeg Auto-Heal workflow observes completed
    Build All FFmpeg Versions automatic version PRs, explicit main Build FFmpeg
-   Release dispatches, scheduled Build FFmpeg Master runs and validated main pushes
-   that build a changed Master recipe, or accepts an explicitly supplied completed
+   Release dispatches (including automatic maintained-version builds), scheduled
+   Build FFmpeg Master runs, or accepts an explicitly supplied completed
    run ID/attempt. Other main pushes and human/fork PRs cannot become source-repair inputs.
 2. A read-only Triage job combines the GitHub run/attempt, job/step conclusions,
    native ffbuild-plan, exact matrix identity, vcpkg ABI, and build log artifacts.
@@ -57,9 +57,10 @@ build script, third-party Port, data branch content, or another version YAML.
 9. The bot pushes without force, creates or updates only its own repair PR,
    synchronizes the PR description and comments. Only verified complete
    single-version CI success permits GitHub native squash Auto-merge.
-   The main push after merge dispatches maintained stable releases for normal
-   incremental production builds; any change to the effective Master recipe
-   (including a merged Master repair) builds Master directly at the validated push commit. Only verified production builds publish tags and assets.
+   The main push after merge dispatches maintained releases and Master through
+   the same incremental production workflow. Master resolves upstream HEAD only
+   when its normalized native recipe ABI matrix differs from the latest published
+   matrix. Only verified production builds publish tags and assets.
 
 Read-only CLI commands:
 

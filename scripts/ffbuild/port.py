@@ -129,6 +129,11 @@ def generate_port(config_name: str, *, destination: Path, ref: str = "",
     checksum = sha512 or source.get("sha512", "")
     if not re.fullmatch(r"[0-9a-f]{128}", checksum):
         raise ValueError(f"FFmpeg {config_name} requires a SHA512 source checksum")
+    recipe_only = config_name == "master" and (source_ref == "0" * 40 or checksum == "0" * 128)
+    if recipe_only:
+        from .master import recipe_snapshot
+        if dict(ref=source_version, commit=source_ref, sha512=checksum) != recipe_snapshot():
+            raise ValueError("Invalid Master recipe-only source identity")
     features = resolve_features(config, config_name if config_name != "master" else version.split("-", 1)[0])
     port_name = ffmpeg_port_name(config_name)
     manifest = manifest_for(config, features, version, "ffmpeg")
@@ -192,8 +197,11 @@ def generate_port(config_name: str, *, destination: Path, ref: str = "",
     (port / "features.cmake").write_text("\n".join(feature_lines) + "\n", encoding="utf-8")
 
     build = config.get("build", {})
-    options = [f"set(FFMPEG_VERSION {_cmake(version)})",
-               f"set(FFMPEG_SHA512 {_cmake(checksum)})"]
+    options = []
+    if recipe_only:
+        options.append('message(FATAL_ERROR "Recipe-only Master Port: use a real source snapshot for compilation")')
+    options.extend([f"set(FFMPEG_VERSION {_cmake(version)})",
+                    f"set(FFMPEG_SHA512 {_cmake(checksum)})"])
     for key, value in (("FFMPEG_BASE_OPTIONS", build.get("base_options")),
                        ("FFMPEG_OPTIONS_DEBUG", build.get("debug", {}).get("options"))):
         if value:

@@ -42,16 +42,15 @@ class ReleasePlan(unittest.TestCase):
             env=self.env(root)
             with contextlib.chdir(root),patch.dict(os.environ,env,clear=True), \
                  patch("ffbuild.master.master_metadata",return_value=PIN) as master, \
-                 patch("ffbuild.versions.generate_all") as generate, \
-                 patch("ffbuild.versions.generate") as target_generate, \
+                 patch("ffbuild.versions.generate_ports") as generate, \
                  patch("ffbuild.native_abi.scan_native_abis",side_effect=self.native), \
                  patch("ffbuild.catalog.validate_catalog") as catalog, \
                  patch("ffbuild.state.PublishedState.find_abi",side_effect=AssertionError("forced builds cannot read data")), \
                  patch.object(ci,"seed_plans",return_value=({"x64-windows":"a"*64,"arm64-windows":"b"*64},"f"*64)) as seed:
                 result=ci.plan_release()
                 master.assert_not_called()
-                target_generate.assert_called_once_with("8.1.3")
-                generate.assert_called_once_with(master=None)
+                self.assertEqual([unittest.mock.call(["8.1.3"], master=None),
+                                  unittest.mock.call(master=None)], generate.call_args_list)
                 catalog.assert_not_called()
                 self.assertEqual(("x64-windows","arm64-windows"),seed.call_args.args[0])
                 self.assertEqual(2,len(result["jobs"]))
@@ -94,7 +93,7 @@ class ReleasePlan(unittest.TestCase):
                         ("ffmpeg[all-gpl]","ffmpeg[all-gpl,static]")}) else None)
                 with contextlib.chdir(root),patch.dict(os.environ,env,clear=True), \
                      patch("ffbuild.master.master_metadata",return_value=PIN), \
-                     patch("ffbuild.versions.generate_all"),patch("ffbuild.versions.generate"), \
+                     patch("ffbuild.versions.generate_ports"), \
                      patch("ffbuild.native_abi.scan_native_abis",side_effect=self.native), \
                      patch.object(ci,"patch_arm_sdk"), \
                      patch("ffbuild.state.PublishedState",return_value=state), \
@@ -126,8 +125,7 @@ class ReleasePlan(unittest.TestCase):
             state.find_abi.return_value={"published":True}
             with contextlib.chdir(root),patch.dict(os.environ,env,clear=True), \
                  patch("ffbuild.master.master_metadata",return_value=PIN) as master, \
-                 patch("ffbuild.versions.generate_all") as generate_all, \
-                 patch("ffbuild.versions.generate") as generate, \
+                 patch("ffbuild.versions.generate_ports") as generate, \
                  patch("ffbuild.native_abi.scan_native_abis",side_effect=scan), \
                  patch("ffbuild.catalog.validate_catalog") as catalog, \
                  patch("ffbuild.state.PublishedState",return_value=state), \
@@ -137,8 +135,7 @@ class ReleasePlan(unittest.TestCase):
                 self.assertTrue(state.find_abi.called)
                 seed.assert_not_called()
                 master.assert_not_called()
-                generate_all.assert_not_called()
-                generate.assert_called_once_with("8.1.3")
+                generate.assert_called_once_with(["8.1.3"], master=None)
                 self.assertNotIn("seed_master",result["request"])
                 self.assertFalse(result["publication_required"])
                 self.assertEqual([],result["jobs"])
@@ -152,7 +149,7 @@ class ReleasePlan(unittest.TestCase):
             root=Path(directory)
             with contextlib.chdir(root),patch.dict(os.environ,self.env(root),clear=True), \
                  patch("ffbuild.master.master_metadata",return_value=PIN), \
-                 patch("ffbuild.versions.generate_all"), \
+                 patch("ffbuild.versions.generate_ports"), \
                  patch("ffbuild.native_abi.scan_native_abis",return_value=[]), \
                  patch.object(ci,"seed_plans") as seed:
                 with self.assertRaisesRegex(ValueError,"Incomplete CI target matrix"):
@@ -165,7 +162,7 @@ class ReleasePlan(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
             with patch.dict(os.environ,self.env(root,FFBUILD_PRODUCTION="true"),clear=True), \
-                 patch("ffbuild.versions.generate_all") as generate:
+                 patch("ffbuild.versions.generate_ports") as generate:
                 with self.assertRaisesRegex(ValueError,"Production requires"):
                     ci.plan_release()
                 generate.assert_not_called()
@@ -180,8 +177,7 @@ class ReleasePlan(unittest.TestCase):
                     env.update({f"FFBUILD_{k.upper()}": v for k,v in PIN.items()})
                 with (contextlib.chdir(root), patch.dict(os.environ, env, clear=True),
                      patch("ffbuild.master.master_metadata") as upstream,
-                     patch("ffbuild.versions.generate"),
-                     patch("ffbuild.versions.generate_all") as generate,
+                     patch("ffbuild.versions.generate_ports") as generate,
                      patch("ffbuild.native_abi.scan_native_abis", side_effect=self.native),
                      patch("ffbuild.catalog.validate_catalog") as catalog,
                      patch("ffbuild.state.PublishedState.find_abi", side_effect=AssertionError("forced lookup")),
@@ -189,10 +185,108 @@ class ReleasePlan(unittest.TestCase):
                     result = ci.plan_release()
                     catalog.assert_called_once_with(Path("data"))
                     upstream.assert_not_called()
-                    generate.assert_called_once_with(master=PIN if version == "master" else None)
+                    pin = PIN if version == "master" else None
+                    calls=[unittest.mock.call([version], master=pin), unittest.mock.call(master=pin)]
+                    if version == "master":
+                        from ffbuild.master import recipe_snapshot
+                        calls.insert(0,unittest.mock.call([version],master=recipe_snapshot()))
+                        self.assertTrue(all("recipe_abi" in row for row in result["jobs"]))
+                    self.assertEqual(calls, generate.call_args_list)
                     self.assertTrue(result["publication_required"])
                     self.assertEqual(8, len(result["jobs"]))
                     self.assertEqual(PIN if version == "master" else None, result["request"].get("seed_master"))
+
+    def test_automatic_master_unchanged_recipe_stops_before_source_and_seed(self):
+        from ffbuild.master import recipe_snapshot
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            env=self.env(root,FFBUILD_VERSION="master",FFBUILD_PRODUCTION="true",FFBUILD_FORCE="false",
+                         FFBUILD_TARGET_ARCH="",FFBUILD_TARGET_LICENSE="",FFBUILD_AUTOMATIC="d"*40)
+            state=Mock()
+            state.master_recipe_matches.return_value=True
+            with (contextlib.chdir(root),patch.dict(os.environ,env,clear=True),
+                  patch("ffbuild.catalog.validate_catalog"),
+                  patch("ffbuild.state.PublishedState",return_value=state),
+                  patch("ffbuild.versions.generate_ports") as generate,
+                  patch("ffbuild.native_abi.scan_native_abis",side_effect=self.native) as scan,
+                  patch("ffbuild.master.master_metadata") as upstream,
+                  patch.object(ci,"seed_plans") as seed):
+                result=ci.plan_release()
+                upstream.assert_not_called()
+                seed.assert_not_called()
+                state.find_abi.assert_not_called()
+                generate.assert_called_once_with(["master"],master=recipe_snapshot())
+                scan.assert_called_once()
+                self.assertEqual(8,len(state.master_recipe_matches.call_args.args[0]))
+                self.assertEqual([],result["jobs"])
+                self.assertFalse(result["publication_required"])
+                self.assertFalse((root/"ffbuild-source.json").exists())
+                outputs=dict(line.split("=",1) for line in (root/"output").read_text().splitlines())
+                self.assertEqual([],json.loads(outputs["matrix"]))
+                self.assertEqual("false",outputs["publication_required"])
+
+    def test_automatic_master_changed_recipe_resolves_and_records_real_source_once(self):
+        from ffbuild.master import recipe_snapshot
+        for prior in (False,True):
+            with self.subTest(prior=prior),tempfile.TemporaryDirectory() as directory:
+                root=Path(directory)
+                env=self.env(root,FFBUILD_VERSION="master",FFBUILD_PRODUCTION="true",FFBUILD_FORCE="false",
+                             FFBUILD_TARGET_ARCH="",FFBUILD_TARGET_LICENSE="",FFBUILD_AUTOMATIC="d"*40,
+                             GITHUB_RUN_ATTEMPT="2" if prior else "1")
+                if prior:
+                    env.update({f"FFBUILD_{k.upper()}":v for k,v in PIN.items()})
+                state=Mock()
+                state.master_recipe_matches.return_value=False
+                state.find_abi.return_value=None
+                def scan(requests,**kw):
+                    rows=self.native(requests,**kw)
+                    # Distinguish real source ABI from normalized recipe ABI.
+                    for row in rows:
+                        row["abi_hash"]=hashlib.sha256((row["source_ref"]+row["package"]).encode()).hexdigest()
+                    return rows
+                with (contextlib.chdir(root),patch.dict(os.environ,env,clear=True),
+                      patch("ffbuild.catalog.validate_catalog"),
+                      patch("ffbuild.state.PublishedState",return_value=state),
+                      patch("ffbuild.versions.generate_ports") as generate,
+                      patch("ffbuild.native_abi.scan_native_abis",side_effect=scan) as scanner,
+                      patch("ffbuild.master.master_metadata",return_value=PIN) as upstream,
+                      patch.object(ci,"seed_plans",return_value=({"x64-windows":"a"*64,"arm64-windows":"b"*64},"f"*64))):
+                    result=ci.plan_release()
+                    self.assertEqual(0 if prior else 1,upstream.call_count)
+                    self.assertEqual(2,scanner.call_count)
+                    self.assertEqual(PIN["commit"],result["request"]["commit"])
+                    self.assertEqual(8,len(result["jobs"]))
+                    self.assertTrue(all(j["recipe_abi"]!=j["abi_hash"] and j["source_ref"]==PIN["commit"] for j in result["jobs"]))
+                    self.assertEqual([unittest.mock.call(["master"],master=recipe_snapshot()),
+                                      unittest.mock.call(["master"],master=PIN),
+                                      unittest.mock.call(master=PIN)],generate.call_args_list)
+                    if not prior:
+                        source=json.loads((root/"ffbuild-source.json").read_text())
+                        self.assertEqual(PIN["commit"],source["commit"])
+                        self.assertEqual("d"*40,source["repository_commit"])
+
+
+    def test_deferred_master_retry_reuses_prior_pin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = self.env(root, FFBUILD_VERSION="master", FFBUILD_PRODUCTION="true",
+                           FFBUILD_FORCE="false", FFBUILD_AUTOMATIC="d"*40,
+                           FFBUILD_TARGET_ARCH="", FFBUILD_TARGET_LICENSE="")
+            state = Mock()
+            state.master_recipe_matches.return_value = False
+            state.find_abi.return_value = None
+            prior = dict(version="master", date=env["FFBUILD_DATE"], production="true", **PIN)
+            with (contextlib.chdir(root), patch.dict(os.environ, env, clear=True),
+                  patch("ffbuild.versions.generate_ports"), patch("ffbuild.catalog.validate_catalog"),
+                  patch("ffbuild.state.PublishedState", return_value=state),
+                  patch("ffbuild.native_abi.scan_native_abis", side_effect=self.native),
+                  patch("ffbuild.release_trigger.prior_source_pin", return_value=prior) as previous,
+                  patch("ffbuild.master.master_metadata") as upstream,
+                  patch.object(ci, "seed_plans", return_value=({"x64-windows":"a"*64,"arm64-windows":"b"*64},"f"*64))):
+                result = ci.plan_release()
+                previous.assert_called_once()
+                upstream.assert_not_called()
+                self.assertEqual(PIN["commit"], result["request"]["commit"])
 
 
 class CacheExecution(unittest.TestCase):
@@ -343,7 +437,7 @@ class CurrentCIContract(unittest.TestCase):
                 with self.subTest(key=key),patch.dict(os.environ,{"VCPKG_TAG":"2031.02.03"}), \
                      patch.object(repair,"prepare_context",return_value={"source_snapshot":source}), \
                      patch.object(build,"runtime_dir",return_value=root), \
-                     patch("ffbuild.versions.generate_all") as generate:
+                     patch("ffbuild.versions.generate_ports") as generate:
                     with self.assertRaises(ValueError):
                         repair.prepare({},"master")
                     generate.assert_not_called()
@@ -357,7 +451,7 @@ class CurrentCIContract(unittest.TestCase):
                  patch.object(repair, "prepare_context", return_value={"source_snapshot":source,"base_sha":"a"*40,"triplets":["x64-windows"]}),
                  patch.object(build, "runtime_dir", return_value=root),
                  patch.object(build, "contract", return_value={}),
-                 patch("ffbuild.versions.generate_all") as generate):
+                 patch("ffbuild.versions.generate_ports") as generate):
                 (root/"agent_context.json").write_text("{}")
                 repair.prepare({}, "8.1.3")
                 generate.assert_called_once_with(master=None)

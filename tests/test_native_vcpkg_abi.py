@@ -20,7 +20,7 @@ from ffbuild.port import ffmpeg_port_name, generate_port
 from ffbuild.state import PublishedState
 from ffbuild.catalog import register_release
 from ffbuild.targets import Target
-from ffbuild.versions import ROOT, generate_all, has_source, versions
+from ffbuild.versions import ROOT, generate_ports, has_source, versions
 
 
 class NativeABIQueries(unittest.TestCase):
@@ -162,7 +162,7 @@ class VersionedPorts(unittest.TestCase):
     def test_generator_compiles_all_source_backed_versions(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            ports = generate_all(output=directory)
+            ports = generate_ports(output=directory)
             self.assertEqual(sum(has_source(name) for name in versions()), len(ports))
             self.assertEqual(len(ports), len({port.name for port in ports}))
             for port in ports:
