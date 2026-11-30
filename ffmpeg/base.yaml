@@ -264,7 +264,7 @@ features:
     flag: "--enable-vulkan"
     depends: ["vulkan"]
     platform: "!uwp & !xbox"
-    version: ">=7.0" # hwcontext_vulkan.c INTERNAL COMPILER ERROR @4.x 5.x
+    version: ">=4.4"
     description: "H.264, HEVC and AV1 de/encoding via Vulkan"
   opencl:
     flag: "--enable-opencl"
