@@ -16,8 +16,8 @@ from ..markdown import render_template
 from .scope import check_worktree
 
 
-def _git(*args: str) -> str:
-    result = subprocess.run(["git", *args], capture_output=True, text=True, encoding="utf-8", check=True)
+def _git(*args: str, cwd: Path | None = None) -> str:
+    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", check=True)
     return result.stdout.strip()
 
 
@@ -66,11 +66,7 @@ def prepare_context(report: dict, yaml: str) -> dict:
     base = data["base_sha"]
     trusted = _git("rev-parse", "HEAD")
     _git("fetch", "origin", base)
-    _git("checkout", "--detach", base)
-    if _git("rev-parse", "HEAD").lower() != base.lower():
-        raise ValueError("Cannot reproduce failed source commit")
-    if _git("status", "--porcelain", "--untracked-files=no"):
-        raise ValueError("Repair requires unmodified tracked repository files")
+    # Check before changing any checkout. Verify never changes its trusted root.
     # Workflow code is from trusted main. An older/incompatible failed run must
     # be rebuilt with current tools, not execute different code with Agent secrets.
     if _git("diff", "--name-only", trusted, base, "--", "scripts", "ports", "triplets",
@@ -78,6 +74,20 @@ def prepare_context(report: dict, yaml: str) -> dict:
             ".agents/skills/ffmpeg-autoheal", ".agents/skills/ffmpeg-autoheal-audit", ".github/actions",
             ".github/workflows/build-release.yml", ".github/ci.env"):
         raise ValueError("Failed source uses different build/repair tooling; rebuild with current main")
+    from ..versions import ROOT, verification_source_root
+    candidate = verification_source_root()
+    if candidate != ROOT:
+        if candidate.exists():
+            raise ValueError("Verification candidate directory already exists")
+        candidate.parent.mkdir(parents=True, exist_ok=True)
+        _git("worktree", "add", "--detach", str(candidate), base)
+    else:
+        _git("checkout", "--detach", base)
+    location = {"cwd": candidate} if candidate != ROOT else {}
+    if _git("rev-parse", "HEAD", **location).lower() != base.lower():
+        raise ValueError("Cannot reproduce failed source commit")
+    if _git("status", "--porcelain", "--untracked-files=no", **location):
+        raise ValueError("Repair requires unmodified tracked repository files")
     for job in data["diagnostics"]:
         if job["artifact"]:
             github.download_artifact(data["workflow_run_id"], job["artifact"], Path(job["log_directory"]))
@@ -97,11 +107,11 @@ def prepare(report: dict, yaml: str) -> dict:
     runtime = native.runtime_dir()
     runtime.mkdir(parents=True, exist_ok=True)
     (runtime / "ready.json").unlink(missing_ok=True)
-    # Use the same pinned Master recipe as the original Seed scan. The
-    # selected repair source remains unchanged; stable targets do not use it.
+    # Reproduce the original dependency Seed, including Master only if pinned.
     from ..release_trigger import snapshot
     source = data["source_snapshot"]
-    pin = snapshot(source.get("seed_master"))
+    seed_master = source.get("seed_master")
+    pin = snapshot(seed_master) if yaml == "master" or seed_master is not None else None
     download_specs = source.get("download_specs")
     if not isinstance(download_specs, str) or not re.fullmatch(r"[0-9a-f]{64}", download_specs):
         raise ValueError("Invalid original source download cache identity")
@@ -121,7 +131,9 @@ def require_ready(data: dict) -> None:
     from . import build as native
     if native.context() != data:
         raise ValueError("Prepared context differs from authenticated incident")
-    if _git("rev-parse", "HEAD") != data["base_sha"] or _git("status", "--porcelain", "--untracked-files=no"):
+    from ..versions import ROOT, source_root
+    candidate = source_root() if source_root() != ROOT else Path.cwd()
+    if _git("rev-parse", "HEAD", cwd=candidate) != data["base_sha"] or _git("status", "--porcelain", "--untracked-files=no", cwd=candidate):
         raise ValueError("Prepared repair checkout is not the exact clean source")
     ready = json.loads((native.runtime_dir() / "ready.json").read_text(encoding="utf-8"))
     if ready != native.bindings():
@@ -248,9 +260,12 @@ def verify_proposal(report: dict, yaml: str, proposal: Path, output: Path, *, in
     The input manifest and original validation claims are untrusted. A decline
     is a no-op. A candidate must build in this separately prepared checkout.
     """
-    from .audit import candidate_identity
+    from .audit import candidate_identity, check_contract, check_source_patches, require_static_binding
     from . import build as native
+    from ..versions import ROOT, source_root
+    candidate = source_root() if source_root() != ROOT else Path.cwd()
     binding, manifest, patch = candidate_identity(report, yaml, proposal, require_independent=False)
+    require_static_binding(binding)
     if patch is None:
         output.mkdir(parents=True, exist_ok=True)
         (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -267,25 +282,50 @@ def verify_proposal(report: dict, yaml: str, proposal: Path, output: Path, *, in
     with tempfile.TemporaryDirectory(prefix="ffbuild-verify-") as tmp:
         patch_path = Path(tmp) / "candidate.patch"
         patch_path.write_bytes(patch)
-        _git("apply", "--index", "--check", str(patch_path))
-        _git("apply", "--index", str(patch_path))
+        _git("apply", "--index", "--check", str(patch_path), cwd=candidate)
+        _git("apply", "--index", str(patch_path), cwd=candidate)
     base = binding["base_sha"]
-    tree = _git("write-tree")
-    paths = check_worktree(yaml, base, Path.cwd())
+    tree = _git("write-tree", cwd=candidate)
+    paths = check_worktree(yaml, base, candidate)
     if tree != binding["candidate_tree"] or set(paths) != set(manifest["paths"]):
         raise ValueError("Proposal tree/scope differs from declared candidate")
+    check_source_patches(candidate, paths)
+    from .scope import _tree
+    with tempfile.TemporaryDirectory(prefix="ffbuild-verify-baseline-") as tmp:
+        before = Path(tmp) / "baseline"
+        _tree(candidate, base, before)
+        original, _ = check_contract(yaml, before, candidate, data)
+        native.validate_evidence(manifest["validation"], data, configuration=original)
+    from contextlib import nullcontext
+    from ..verify_boundary import verification_boundary
+    isolated = os.environ.get("GITHUB_JOB") == "verify" and os.environ.get("GITHUB_ACTIONS") == "true"
+    execution = verification_boundary(native.runtime_dir() / "isolated-build") if isolated else nullcontext()
     checks = []
-    for item in plan:
-        result = native.build(item["spec"], clean=True)
-        checks.append(dict(result, jobs=item["jobs"], reason=item["reason"]))
-    if (_git("write-tree") != tree or _git("diff", "--name-only") or
-            _git("rev-parse", "HEAD") != base or
-            set(check_worktree(yaml, base, Path.cwd())) != set(paths)):
+    with execution as boundary:
+        if boundary is not None:
+            boundary.prepare_vcpkg(Path(os.environ["VCPKG_ROOT"]))
+            boundary.probe(ROOT, candidate, native.runtime_dir(), Path(os.environ["VCPKG_ROOT"]),
+                           Path(os.environ["FFBUILD_CACHE_DIR"]), proposal.resolve(), output.resolve().parent,
+                           Path(os.environ["RUNNER_TEMP"]),
+                           files=(ROOT / "scripts/ffbuild/autoheal/audit.py",
+                                  ROOT / "scripts/ffbuild/autoheal/scope.py",
+                                  ROOT / ".agents/skills/ffmpeg-autoheal-audit/SKILL.md",
+                                  native.runtime_dir() / "contract.json",
+                                  proposal.resolve() / "manifest.json",
+                                  Path(os.environ["GITHUB_OUTPUT"])))
+        for item in plan:
+            result = native.build(item["spec"], clean=True)
+            checks.append(dict(result, jobs=item["jobs"], reason=item["reason"]))
+    if (_git("write-tree", cwd=candidate) != tree or _git("diff", "--name-only", cwd=candidate) or
+            _git("rev-parse", "HEAD", cwd=candidate) != base or
+            set(check_worktree(yaml, base, candidate)) != set(paths)):
         raise ValueError("Candidate changed during isolated verification")
     evidence = {"schema": 1, "candidate": manifest["validation"]["candidate"], "tree": tree, "checks": checks}
     native.validate_evidence(evidence, data)
     origin = {"kind": "isolated_runner", "run_id": int(os.environ["GITHUB_RUN_ID"]),
               "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"])}
+    if isolated:
+        origin["execution_boundary"] = "windows_low_integrity_job"
     verified = dict(manifest, validation=evidence, verification_origin=origin)
     write_candidate(output, verified, patch, report, yaml)
     return True

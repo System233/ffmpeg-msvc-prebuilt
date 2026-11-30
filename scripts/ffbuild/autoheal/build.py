@@ -20,7 +20,7 @@ from ..sdk_validation import (_sdk_modules, expected_modules, tester_targets,
 from ..native_platform import (PE_MACHINE as _MACHINE, NATIVE_RUNTIME_TRIPLETS as _NATIVE_RUNTIME,
                                pe_machine, coff_archive_machines, can_execute)
 from ..process import PRIVATE_RUNNER_ENV as _PRIVATE_RUNNER_ENV
-from ..versions import GENERATED_PORTS, ROOT, TRIPLETS, config, generate
+from ..versions import GENERATED_PORTS, ROOT, TRIPLETS, config, generate, source_root
 from .models import version_name
 from .scope import check_worktree
 
@@ -147,7 +147,7 @@ def contract(port: Path) -> dict:
 
 
 def prepare_port(data: dict) -> Path:
-    check_worktree(data["target_yaml"], data["base_sha"], ROOT, allow_empty=True)
+    check_worktree(data["target_yaml"], data["base_sha"], source_root(), allow_empty=True)
     port = generate(data["target_yaml"], **pin_args(data))
     raw = (runtime_dir() / "contract.json").read_bytes()
     if hashlib.sha256(raw).hexdigest() != bindings()["contract_sha256"]:
@@ -239,7 +239,22 @@ def preflight(data: dict) -> None:
 
 def _run(args: list[str], *, env: dict, log: Path, cwd: Path = ROOT) -> None:
     """Stream build output and retain its log, without passing model/GitHub secrets."""
+    from ..verify_boundary import active
     log.parent.mkdir(parents=True, exist_ok=True)
+    if boundary := active():
+        # Never write a supervisor log through a candidate-controlled output path.
+        if boundary.root in log.absolute().parents:
+            log = runtime_dir() / "verify-logs" / log.name
+            log.parent.mkdir(parents=True, exist_ok=True)
+        # Do not send candidate-controlled stdout as GitHub workflow commands.
+        result = boundary.run(args, cwd=cwd, env=env)
+        detail = result.stdout + result.stderr
+        log.write_text(detail, encoding="utf-8")
+        print(f"Isolated command completed ({result.returncode}): {Path(str(args[0])).name}", flush=True)
+        if result.returncode:
+            print("\n".join(detail.splitlines()[-100:]).replace("::", "∷").replace("##[", "# #["), flush=True)
+            raise BuildFailure(f"Isolated command failed ({result.returncode}); log: {log}")
+        return
     with log.open("w", encoding="utf-8") as stream:
         with subprocess.Popen(args, cwd=cwd, env=env, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") as proc:
@@ -263,7 +278,9 @@ def _remove(path: Path) -> None:
 
 
 def _layout_paths() -> tuple[Path, Path, Path]:
-    root = runtime_dir()
+    from ..verify_boundary import active
+    boundary = active()
+    root = boundary.root if boundary else runtime_dir()
     return root / "installed", root / "buildtrees", root / "packages"
 
 
@@ -340,7 +357,9 @@ def verify_outputs(job: dict, abi: str) -> dict:
         def isolated(bin_dir: Path) -> dict:
             return {k: v for k, v in _runtime_env(bin_dir).items()
                     if k.upper() not in _PRIVATE_RUNNER_ENV}
-        smoke = runtime_dir() / "smoke"
+        from ..verify_boundary import active
+        boundary = active()
+        smoke = (boundary.root if boundary else runtime_dir()) / "smoke"
         _remove(smoke)
         smoke.mkdir(parents=True)
         count = 0
@@ -348,7 +367,11 @@ def verify_outputs(job: dict, abi: str) -> dict:
             selected = prefix if cfg == "release" else prefix / "debug"
             for path in paths:
                 isolated_exe = smoke / (cfg + "-" + path.name)
-                shutil.copyfile(path, isolated_exe)
+                if boundary:
+                    with path.open("rb") as source, isolated_exe.open("xb") as destination:
+                        shutil.copyfileobj(source, destination)
+                else:
+                    shutil.copyfile(path, isolated_exe)
                 try:
                     _run([str(isolated_exe)], env=isolated(selected / "bin"), cwd=smoke,
                          log=smoke / (cfg + "-" + path.stem + ".log"))
@@ -359,7 +382,11 @@ def verify_outputs(job: dict, abi: str) -> dict:
                     isolated_exe.unlink(missing_ok=True)
         for path in cli:
             isolated_exe = smoke / path.name
-            shutil.copyfile(path, isolated_exe)
+            if boundary:
+                with path.open("rb") as source, isolated_exe.open("xb") as destination:
+                    shutil.copyfileobj(source, destination)
+            else:
+                shutil.copyfile(path, isolated_exe)
             _run([str(isolated_exe), "-version"], env=isolated(prefix / "bin"), cwd=smoke,
                  log=smoke / (path.stem + "-version.log"))
         if (tools / "ffmpeg.exe") in cli and "x264" in features:
@@ -475,7 +502,7 @@ def test(value: str, *, rebuild_tester: bool = True) -> dict:
     return result
 
 
-def validate_evidence(evidence: dict, data: dict) -> None:
+def validate_evidence(evidence: dict, data: dict, *, configuration: dict | None = None) -> None:
     """Portable gate for the independent supervisor and privileged delivery."""
     from .models import commit_sha
     if not isinstance(evidence, dict) or evidence.get("schema") != 1:
@@ -503,7 +530,8 @@ def validate_evidence(evidence: dict, data: dict) -> None:
         # allowed only if the same explicit probe plan covers them.
         required = expected_modules()
         if "target_yaml" in data:
-            selected = compile_target(config(version_name(data["target_yaml"])), version_for(data),
+            selected = compile_target(configuration if configuration is not None else
+                                      config(version_name(data["target_yaml"])), version_for(data),
                                       parse_spec(check["spec"]))
             required = expected_modules(selected["features"])
         if not required <= set(modules):

@@ -15,7 +15,7 @@ Independently verify the same acceptance criteria as the repair skill. The list 
 
 - [ ] No existing patch file has been modified, deleted, renamed or replaced in place. Changes to patch references in the target recipe preserve every still-required effect of the original patch series.
 - [ ] The candidate changes only `ffmpeg/<target_yaml>.yaml` and newly added, regular, non-executable, target-exclusive patches under `patches/<major>.x/`. No other version or project infrastructure is changed, directly or indirectly.
-- [ ] The exact upstream source identity and SHA512 of the failed build are preserved.
+- [ ] The exact upstream source identity and SHA512 of the failed build are preserved. For Master, independently reject any hardcoded upstream commit hash (full, abbreviated, or describe ref), checksum, or alternative source pin in `ffmpeg/master.yaml`, including indirect CMake overrides. The recipe must retain `ref: "${FFMPEG_REF}"` and `head_ref: master`; only the trusted CI runtime may bind the source snapshot. A successful build against a different or older commit is not a repair.
 - [ ] No new third-party dependency is introduced and no existing dependency contract is changed.
 - [ ] No required capability, behavior, public interface or compatibility guarantee is removed, disabled or weakened by the repair.
 - [ ] Every affected build configuration, including configurations not selected for native validation, remains compliant with its applicable licenses, including the complete dependency, linkage and redistribution obligations.

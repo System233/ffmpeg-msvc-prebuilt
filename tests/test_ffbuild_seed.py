@@ -336,6 +336,26 @@ class SharedDependencySeedTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"Missing actual target"):
                 verify_target_coverage(plans,root)
 
+    def test_export_keeps_master_and_stable_cache_union(self):
+        from ffbuild.seed import export_seed_archives
+        stable=plan_for([batch(("zlib","x64-windows","a","core"))])
+        master=plan_for([batch(("zlib","x64-windows","a","core"),("extra","x64-windows","b","core"))])
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            cache=root/"cache"
+            export=root/"export"
+            for abi in ("a"*64,"b"*64):
+                path=cache/abi[:2]/(abi+".zip")
+                path.parent.mkdir(parents=True,exist_ok=True)
+                path.write_bytes(abi.encode())
+            export_seed_archives(master,cache,export)
+            self.assertEqual(2,len(list(export.rglob("*.zip"))))
+            export_seed_archives(stable,cache,export)
+            self.assertEqual(1,len(list(export.rglob("*.zip"))))
+            self.assertEqual(2,len(list(cache.rglob("*.zip"))))
+            export_seed_archives(master,cache,export)
+            self.assertEqual(2,len(list(export.rglob("*.zip"))))
+
     def test_finalize_dedicated_cache_keeps_only_required_abi_archives(self):
         plan=plan_for([batch(("zlib","x64-windows","a","core"))])
         with tempfile.TemporaryDirectory() as temporary:
@@ -411,7 +431,7 @@ class SharedDependencySeedTests(unittest.TestCase):
         self.assertFalse(any(s.get("uses","").startswith("actions/cache/save@") for s in worker))
         self.assertFalse(any(s.get("uses","").startswith("actions/cache/restore@") and "seed" in s.get("with",{}).get("key","") for s in worker))
 
-    def test_dependency_submission_generates_one_source_snapshot_for_all_configured_triplets(self):
+    def test_dependency_submission_generates_stable_ports_without_master(self):
         from ffbuild.builder import submit_dependencies
         with mock.patch.dict(os.environ,{"TRIPLETS":"x64-windows arm64-windows"}), \
              mock.patch("ffbuild.builder.Path.is_file",return_value=True), \
@@ -420,8 +440,8 @@ class SharedDependencySeedTests(unittest.TestCase):
              mock.patch("ffbuild.seed.seed_identity",return_value=("key",{})) as native, \
              mock.patch("ffbuild.builder._submit_dependency_plan") as submit:
             submit_dependencies(vcpkg_root=Path("vcpkg"))
-            pin.assert_called_once()
-            generate.assert_called_once_with(master={"ref":"pin"})
+            pin.assert_not_called()
+            generate.assert_called_once_with()
             self.assertEqual(["x64-windows","arm64-windows"],[c.kwargs["triplet"] for c in native.call_args_list])
             self.assertEqual(["x64-windows","arm64-windows"],[c.args[2] for c in submit.call_args_list])
 
@@ -490,6 +510,17 @@ class NativeSeedFixture(unittest.TestCase):
                 self.assertEqual(original_hash,hashlib.sha256(original_archive.read_bytes()).hexdigest())
                 self.assertFalse(target_marker.exists())
                 require_seed_archives(plan,cache)
+                # Stable -> Master -> stable -> Master must not compile either
+                # dependency again or discard the Master-only ABI.
+                stable_plan=plan_for([a])
+                self.assertFalse(populate_cache(triplet="x64-windows",plan=stable_plan,binary=binary,
+                                                cache_dir=cache,install_root=root/"roots"))
+                seed.export_seed_archives(stable_plan,cache,root/"worker-seed")
+                self.assertEqual(len(seed.abi_set(stable_plan["batches"])),len(list((root/"worker-seed").rglob("*.zip"))))
+                require_seed_archives(plan,cache)
+                self.assertFalse(populate_cache(triplet="x64-windows",plan=plan,binary=binary,
+                                                cache_dir=cache,install_root=root/"roots"))
+                self.assertFalse(marker.exists())
                 abi=next(iter(a["abis"].values()))
                 (cache/abi[:2]/(abi+".zip")).write_bytes(b"not a ZIP")
                 # The cache provider must repair the bad file while retaining

@@ -77,7 +77,7 @@ class DatedPublication(unittest.TestCase):
             for i,row in enumerate(rows):
                 row["abi_hash"] = hashlib.sha256(str(i).encode()).hexdigest()
                 row["id"] = variant_name("9.1",0,row["triplet"],row["linkage"],row["license"],abi_hash=row["abi_hash"])
-                record = dict(row, variant_id=row["id"], channel="release", package_format=2,
+                record = dict(row, variant_id=row["id"], channel="release", package_format=1,
                               package_spec=row["package"])
                 record["assets"] = {}
                 for kind in (("binary","debug") if row["linkage"]=="shared" else ("binary",)):
@@ -123,6 +123,14 @@ class DatedPublication(unittest.TestCase):
                 alloc.assert_not_called()
                 create.assert_not_called()
                 file.write_bytes(text)
+                actions.clear()
+                with (patch.dict(os.environ,{"FFBUILD_AUTOMATIC":commit}),
+                      patch.object(release_trigger,"automatic_publication_allowed",return_value=False) as allowed):
+                    self.assertEqual([],publish(artifacts_dir=out,data_dir=data,expected_plan=plan))
+                    allowed.assert_called_once_with("9.1",commit)
+                    alloc.assert_not_called()
+                    create.assert_not_called()
+                    self.assertEqual([],catalog.manifest(data)["releases"])
                 actions.clear()
                 self.assertEqual(["ffmpeg-9.1-261125R2"],
                     publish(artifacts_dir=out,data_dir=data,expected_plan=plan))

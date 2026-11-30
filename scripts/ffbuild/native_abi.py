@@ -24,7 +24,7 @@ from ffvcpkg import executable, command as vcpkg_command, environment
 from .identity import variant_name, utc_release_date
 from .port import ffmpeg_port_name
 from .targets import Target, compile_target, load_targets
-from .versions import GENERATED_PORTS, ROOT, config, has_source, latest_per_family, versions
+from .versions import GENERATED_PORTS, ROOT, config, has_source, maintained_versions, versions
 
 
 _ABI_SUFFIX = re.compile(r"-vcpkg([0-9a-f]{64})$")
@@ -208,7 +208,7 @@ def build_requests(*, version: str = "", history: bool = False,
     candidates = (list(selected_versions) if selected_versions is not None else
                   ([version] if version else [v for v in versions() if has_source(v)]))
     if not version and not history and selected_versions is None:
-        candidates = latest_per_family(candidates)
+        candidates = maintained_versions(candidates)
     if "master" in candidates and snapshot is None:
         from .master import master_metadata
         snapshot = master_metadata()

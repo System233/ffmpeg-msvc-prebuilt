@@ -196,7 +196,7 @@ def _recover_orphan(
             if sorted(applied) != sorted(expected_paths):
                 raise ValueError("Candidate patch scope differs from orphan commit")
             check_modes(workspace)
-            if report["source"].get("event") in ("workflow_dispatch", "schedule"):
+            if report["source"].get("event") in ("workflow_dispatch", "schedule", "push"):
                 check_worktree(yaml, base, workspace)
             if git("write-tree", cwd=workspace) != actual_tree:
                 raise ValueError("Orphan commit tree differs from submitted repair patch")
@@ -209,7 +209,7 @@ def _recover_orphan(
         file.write(summary)
         body_path = Path(file.name)
     try:
-        label_args = (["--label", ensure_label(yaml)] if report["source"].get("event") in ("workflow_dispatch", "schedule") else [])
+        label_args = (["--label", ensure_label(yaml)] if report["source"].get("event") in ("workflow_dispatch", "schedule", "push") else [])
         run("gh", "pr", "create", "--repo", github.repository(),
             "--base", "main", "--head", branch,
             "--title", repair_title(yaml, (detail.get("commit", {}).get("message") or "").split("\n", 1)[0]),
@@ -232,8 +232,10 @@ def deliver(report: dict, yaml: str, output: Path, audit_output: Path | None = N
         print("No authorized fix proposed; no GitHub mutation.")
         return
     approved = read_approved_audit(identity, audit_output or Path("audit-output"))
-    if report["source"].get("event") not in ("workflow_dispatch", "schedule", "pull_request"):
+    if report["source"].get("event") not in ("workflow_dispatch", "schedule", "push", "pull_request"):
         raise ValueError("Unsupported repair source event")
+    if report["source"].get("event") == "push" and (yaml != "master" or report["source"].get("run_name") != "Build All FFmpeg Versions"):
+        raise ValueError("Only Master recipe production pushes may be repaired")
     base = identity["base_sha"]
     verified_tree = identity["candidate_tree"]
     audit_report = AuditReport(int(os.environ.get("GITHUB_RUN_ID", "0")),
@@ -275,7 +277,7 @@ def deliver(report: dict, yaml: str, output: Path, audit_output: Path | None = N
             return
         raise ValueError("Incident branch has a PR for a different source run")
     if not previous_pr:
-        if report["source"].get("event") in ("workflow_dispatch", "schedule"):
+        if report["source"].get("event") in ("workflow_dispatch", "schedule", "push"):
             from .duplicates import open_repairs
             if any(p["head"]["ref"] != branch for p in open_repairs(yaml, incident.signature)):
                 raise ValueError("An equivalent repair incident already has an open PR")
@@ -287,16 +289,17 @@ def deliver(report: dict, yaml: str, output: Path, audit_output: Path | None = N
         if main_sha != base.lower():
             # A build can finish after unrelated main commits. Use the original
             # build tree only if it is an ancestor and target inputs are unchanged.
-            if report["source"].get("event") not in ("workflow_dispatch", "schedule"):
+            if report["source"].get("event") not in ("workflow_dispatch", "schedule", "push"):
                 raise ValueError("Main branch advanced since the failed source run")
             if report["source"].get("request", {}).get("yaml") != yaml:
                 raise ValueError("Failed build target differs")
             git("fetch", "origin", main_sha, base)
             git("merge-base", "--is-ancestor", base, main_sha)
             changed = git("diff", "--name-only", base, main_sha, "--",
-                          "ffmpeg", "patches", "ports", "triplets", "scripts", "licenses",
-                          "vcpkg-configuration.json", "requirements.txt")
-            if changed:
+                          "ports", "triplets", "scripts", "licenses", ".github/ci.env",
+                          ".github/actions/setup-vcpkg", "vcpkg-configuration.json", "requirements.txt")
+            from .scope import version_recipe_changed
+            if changed or version_recipe_changed(yaml, base, main_sha, Path.cwd()):
                 raise ValueError("Build inputs changed since the failed build; manual retry required")
     previous_rounds = (pr_history.load_new_version_rounds(previous_pr) if new_pr else
                        pr_history.load_rounds(previous_pr, incident.signature) if previous_pr else [])
@@ -347,7 +350,7 @@ def deliver(report: dict, yaml: str, output: Path, audit_output: Path | None = N
                       f"Autoheal-Audit: {audit_report.trailer()}\n"
                       f"Autoheal-Details: {details.trailer()}", cwd=workspace)
             submitted_sha = commit_sha(git("rev-parse", "HEAD", cwd=workspace))
-            if report.get("automatic_version_pr") or report["source"].get("event") in ("workflow_dispatch", "schedule"):
+            if report.get("automatic_version_pr") or report["source"].get("event") in ("workflow_dispatch", "schedule", "push"):
                 git("fetch", "origin", "main", cwd=workspace)
                 check_pr(yaml, git("rev-parse", "FETCH_HEAD", cwd=workspace), submitted_sha,
                          workspace, allow_new=new_pr)
@@ -379,7 +382,7 @@ def deliver(report: dict, yaml: str, output: Path, audit_output: Path | None = N
             f.write(body)
             name = Path(f.name)
         try:
-            label_args = (["--label", ensure_label(yaml)] if report["source"].get("event") in ("workflow_dispatch", "schedule") else [])
+            label_args = (["--label", ensure_label(yaml)] if report["source"].get("event") in ("workflow_dispatch", "schedule", "push") else [])
             run("gh", "pr", "create", "--repo", github.repository(),
                 "--base", "main", "--head", branch,
                 "--title", subject,

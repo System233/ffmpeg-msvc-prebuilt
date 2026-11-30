@@ -26,7 +26,7 @@ concurrency:
 
 jobs:
   triage:
-    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'pull_request' || ((github.event.workflow_run.event == 'workflow_dispatch' || github.event.workflow_run.event == 'schedule') && github.event.workflow_run.head_branch == 'main')) }}
+    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'pull_request' || ((github.event.workflow_run.event == 'workflow_dispatch' || github.event.workflow_run.event == 'schedule' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.name == 'Build All FFmpeg Versions')) && github.event.workflow_run.head_branch == 'main')) }}
     runs-on: ubuntu-latest
     outputs:
       repair_target: ${{ steps.analyze.outputs.repair_target }}
@@ -114,9 +114,40 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  verify:
+  static-audit:
     needs: [triage, repair]
     if: ${{ !cancelled() && needs.repair.result == 'success' && needs.triage.outputs.repair_target != '' }}
+    runs-on: ubuntu-latest
+    outputs:
+      binding: ${{ steps.check.outputs.binding }}
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python
+      - uses: actions/download-artifact@v8
+        with:
+          name: autoheal-triage-a${{ github.run_attempt }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: autoheal-proposal-a${{ github.run_attempt }}
+          path: proposal-input
+      - name: Reject unauthorized candidate before native execution
+        id: check
+        env:
+          TARGET_YAML: ${{ needs.triage.outputs.repair_target }}
+        run: python -m ffbuild autoheal static-audit --triage autoheal-triage.json --yaml "$TARGET_YAML" --output proposal-input --github-output
+
+  verify:
+    needs: [triage, static-audit]
+    env:
+      FFBUILD_STATIC_BINDING: ${{ needs.static-audit.outputs.binding }}
+    if: ${{ !cancelled() && needs.static-audit.result == 'success' && needs.triage.outputs.repair_target != '' }}
     runs-on: windows-2022
     permissions:
       contents: read
@@ -186,7 +217,9 @@ jobs:
           if-no-files-found: ignore
 
   audit:
-    needs: [triage, verify]
+    needs: [triage, static-audit, verify]
+    env:
+      FFBUILD_STATIC_BINDING: ${{ needs.static-audit.outputs.binding }}
     if: ${{ !cancelled() && needs.verify.result == 'success' && needs.triage.outputs.repair_target != '' }}
     runs-on: ubuntu-latest
     permissions:
@@ -207,6 +240,10 @@ jobs:
           name: autoheal-patch-a${{ github.run_attempt }}
           path: repair-output
       - uses: ./.github/actions/setup-python
+      - uses: actions/download-artifact@v8
+        with:
+          name: autoheal-proposal-a${{ github.run_attempt }}
+          path: proposal-input
       - name: Review exact candidate without executing it
         env:
           OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
@@ -215,7 +252,7 @@ jobs:
           OPENAI_AUDIT_MODEL: ${{ vars.OPENAI_AUDIT_MODEL }}
           TARGET_YAML: ${{ needs.triage.outputs.repair_target }}
         run: |
-          python -m ffbuild autoheal audit --triage autoheal-triage.json --yaml "$TARGET_YAML" --output repair-output --audit-output audit-output
+          python -m ffbuild autoheal audit --triage autoheal-triage.json --yaml "$TARGET_YAML" --output repair-output --audit-output audit-output --proposal proposal-input
       - uses: actions/upload-artifact@v6
         if: ${{ always() && steps.candidate.outcome == 'success' }}
         with:
@@ -225,7 +262,9 @@ jobs:
           if-no-files-found: error
 
   deliver:
-    needs: [triage, verify, audit]
+    needs: [triage, static-audit, verify, audit]
+    env:
+      FFBUILD_STATIC_BINDING: ${{ needs.static-audit.outputs.binding }}
     # A failed audit job (including duplicate artifact upload) must never authorize delivery.
     if: ${{ !cancelled() && needs.verify.result == 'success' && needs.audit.result == 'success' && needs.triage.outputs.repair_target != '' }}
     runs-on: ubuntu-latest
@@ -256,12 +295,16 @@ jobs:
         with:
           name: autoheal-audit-a${{ github.run_attempt }}
           path: audit-output
+      - uses: actions/download-artifact@v8
+        with:
+          name: autoheal-proposal-a${{ github.run_attempt }}
+          path: proposal-input
       - name: Require exact independent approval before write credentials
         id: gate
         env:
           TARGET_YAML: ${{ needs.triage.outputs.repair_target }}
         run: |
-          python -m ffbuild autoheal audit-gate --triage autoheal-triage.json --yaml "$TARGET_YAML" --output repair-output --audit-output audit-output --github-output
+          python -m ffbuild autoheal audit-gate --triage autoheal-triage.json --yaml "$TARGET_YAML" --output repair-output --audit-output audit-output --proposal proposal-input --github-output
       - uses: actions/create-github-app-token@v3
         if: ${{ steps.gate.outputs.approved == 'true' }}
         id: bot

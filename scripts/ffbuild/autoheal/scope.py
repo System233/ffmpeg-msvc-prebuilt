@@ -127,6 +127,33 @@ def _tree(root: Path, revision: str, dest: Path) -> None:
         z.extractall(dest)
 
 
+def version_recipe_changed(target: str, base: str, head: str, root: Path) -> bool:
+    """Compare resolved version declarations and the bytes of their referenced patches."""
+    import tempfile
+    from .models import commit_sha
+    from ..spec import read_spec
+    target = version_name(target)
+    base, head = commit_sha(base), commit_sha(head)
+    if base == head:
+        return False
+    with tempfile.TemporaryDirectory(prefix="ffbuild-recipe-") as tmp:
+        before, after = Path(tmp) / "before", Path(tmp) / "after"
+        _tree(root, base, before)
+        _tree(root, head, after)
+        if not (before / "ffmpeg" / f"{target}.yaml").is_file():
+            return True
+        old, _ = read_spec(target, directory=before / "ffmpeg")
+        new, _ = read_spec(target, directory=after / "ffmpeg")
+        if old != new:
+            return True
+        for name in old.get("patches", []):
+            if not re.fullmatch(r"[0-9]+\.x/[A-Za-z0-9._-]+\.patch", name):
+                raise ValueError("Invalid version patch reference")
+            if (before / "patches" / name).read_bytes() != (after / "patches" / name).read_bytes():
+                return True
+    return False
+
+
 def _rules(target: str, changed: list[tuple[str, str]], before: Path, after: Path,
            *, allow_new: bool = False) -> list[str]:
     from ..spec import read_spec

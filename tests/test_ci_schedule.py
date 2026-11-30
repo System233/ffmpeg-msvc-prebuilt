@@ -28,7 +28,7 @@ class WorkflowReleasePolicyTests(unittest.TestCase):
                           "retention-cleanup.yml": ["0 0 * * 0"]}, schedules)
         self.assertNotIn("schedule", workflow("build-all.yml")["on"])
 
-    def test_push_and_normal_pr_only_run_static_checks(self):
+    def test_main_dispatches_after_validation_normal_pr_stays_static(self):
         ci = workflow("build-all.yml")
         self.assertEqual({"push", "pull_request"}, set(ci["on"]))
         self.assertEqual("validate", ci["jobs"]["build"]["needs"])
@@ -37,6 +37,14 @@ class WorkflowReleasePolicyTests(unittest.TestCase):
         self.assertEqual("true", ci["jobs"]["build"]["with"]["force"])
         self.assertEqual("true", ci["jobs"]["build"]["with"]["skip_publish"])
         self.assertIn("release_trigger pr-gate", str(ci["jobs"]["validate"]["steps"]))
+        self.assertEqual("validate", ci["jobs"]["dispatch"]["needs"])
+        self.assertIn("github.event_name == 'push'", ci["jobs"]["dispatch"]["if"])
+        self.assertEqual("write", ci["jobs"]["dispatch"]["permissions"]["actions"])
+        self.assertIn("release_trigger dispatch-maintained", str(ci["jobs"]["dispatch"]["steps"]))
+        self.assertEqual("validate",ci["jobs"]["master"]["needs"])
+        self.assertEqual("master",ci["jobs"]["master"]["with"]["yaml"])
+        self.assertIn("needs.validate.outputs.master == 'true'",ci["jobs"]["master"]["if"])
+        self.assertEqual("inherit",ci["jobs"]["master"]["secrets"])
         submission = workflow("dependency-submission.yml")
         self.assertEqual(["main"], submission["on"]["push"]["branches"])
         self.assertIn("ports/**", submission["on"]["push"]["paths"])
@@ -47,7 +55,7 @@ class WorkflowReleasePolicyTests(unittest.TestCase):
     def test_production_build_requires_dispatch_and_single_version(self):
         ci = workflow("build-release.yml")
         self.assertEqual({"workflow_dispatch", "workflow_call"}, set(ci["on"]))
-        self.assertEqual({"yaml", "dry_run", "target_arch", "target_license"},
+        self.assertEqual({"yaml", "dry_run", "target_arch", "target_license", "force", "automatic"},
                          set(ci["on"]["workflow_dispatch"]["inputs"]))
         self.assertEqual("false", ci["on"]["workflow_dispatch"]["inputs"]["dry_run"]["default"])
         self.assertEqual("true", ci["on"]["workflow_dispatch"]["inputs"]["yaml"]["required"])
@@ -57,7 +65,7 @@ class WorkflowReleasePolicyTests(unittest.TestCase):
         self.assertIn("needs.select.outputs.production == 'true'", condition)
         self.assertIn("needs.build.result == 'success'", condition)
         self.assertNotIn("build-extra", ci["jobs"])
-        self.assertIn("!inputs.force", condition)
+        self.assertNotIn("!inputs.force", condition)
         self.assertIn("ffbuild.ci plan", str(ci["jobs"]["plan"]["steps"]))
         requests, blocked = build_requests(version="8.1.3", release_date="2026-11-25")
         self.assertFalse(blocked)
@@ -66,7 +74,7 @@ class WorkflowReleasePolicyTests(unittest.TestCase):
         self.assertEqual({"8.1.3"}, {row["yaml"] for row in requests})
         self.assertEqual({"2026-11-25"}, {row["release_date"] for row in requests})
 
-    def test_no_workflow_builds_on_tag_push_or_pr_merge(self):
+    def test_no_workflow_builds_on_tag_push_or_direct_pr_merge_event(self):
         master = workflow("master-build.yml")
         self.assertEqual({"schedule"}, set(master["on"]))
         self.assertEqual("master", master["jobs"]["build"]["with"]["yaml"])

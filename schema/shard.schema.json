@@ -130,7 +130,7 @@
           "pattern": "^[0-9a-f]{64}$"
         },
         "format": {
-          "const": 2
+          "const": 1
         },
         "date": {
           "type": "string",

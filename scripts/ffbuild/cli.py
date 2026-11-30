@@ -129,6 +129,8 @@ def _plan(args: argparse.Namespace) -> None:
 def _validate() -> None:
     from .spec import read_spec, resolve_features
 
+    # Validate the moving Master recipe without resolving or downloading HEAD.
+    read_spec("master")
     with tempfile.TemporaryDirectory(prefix="ffbuild-validate-") as temporary:
         count = 0
         templates = 0

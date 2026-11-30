@@ -66,7 +66,6 @@ def plan_release(environ=None) -> dict:
     """One source-bound CI plan, written once after every native check succeeds."""
     from .targets import configured_triplets, select_targets, require_complete_targets
     from .versions import generate, generate_all, GENERATED_PORTS
-    from .master import master_metadata
     from .native_abi import build_requests, scan_native_abis
     from .planner import plan_native, write_github_output
     from .state import PublishedState
@@ -77,17 +76,14 @@ def plan_release(environ=None) -> dict:
         raise ValueError("Invalid build mode")
     production = env["FFBUILD_PRODUCTION"] == "true"
     force = env["FFBUILD_FORCE"] == "true"
-    if production and (force or env.get("FFBUILD_TARGET_ARCH") or env.get("FFBUILD_TARGET_LICENSE")):
-        raise ValueError("Production requires the full configured matrix without force")
+    if production and (env.get("FFBUILD_TARGET_ARCH") or env.get("FFBUILD_TARGET_LICENSE")):
+        raise ValueError("Production requires the full configured matrix")
     targets = select_targets(arch=env.get("FFBUILD_TARGET_ARCH", ""), license_=env.get("FFBUILD_TARGET_LICENSE", ""))
     pin = {key: env["FFBUILD_" + key.upper()] for key in ("ref", "commit", "sha512")}
     if production:
         validate_catalog(Path("data"))
     master = pin if version == "master" else None
-    if force:
-        master = master or master_metadata()
-        generate_all(master=master)
-    elif version == "master":
+    if version == "master":
         generate(version, source_version=pin["ref"], ref=pin["commit"], sha512=pin["sha512"])
     else:
         generate(version)
@@ -112,10 +108,9 @@ def plan_release(environ=None) -> dict:
                              plan_attempt=int(env["GITHUB_RUN_ATTEMPT"]), **pin)
     keys, downloads = {}, ""
     if result["jobs"]:
-        if not force:
-            master = master or master_metadata()
-            generate_all(master=master)
-        result["request"]["seed_master"] = master
+        generate_all(master=master)
+        if master is not None:
+            result["request"]["seed_master"] = master
         keys, downloads = seed_plans(triplets, evidence=evidence / "seed",
                                     output=GENERATED_PORTS / "seed-plan.json",
                                     target_evidence=evidence / "targets", dependency_batches=dependency_batches)
@@ -148,20 +143,31 @@ def download_sources() -> None:
         prepare_seed(triplet=triplet, plan=load_seed_plan(DEFAULT_PLAN, triplet), only_downloads=True)
 
 
-def prepare_cache(triplet: str, expected: str, *, matched_key: str = "") -> str:
-    from .seed import load_seed_plan, populate_cache, prune_seed_cache, DEFAULT_PLAN
+def seed_fallback_needed(triplet: str, expected: str, matched_key: str) -> bool:
+    """Use an older exact-plan cache only if the rolling cache lacks required archives."""
+    from .seed import load_seed_plan, require_seed_archives, CacheUnavailable, DEFAULT_PLAN
+    key = cache_request("seed", tag=os.environ["VCPKG_TAG"], triplet=triplet, abi=expected)["key"]
+    if not matched_key or matched_key == key or matched_key.startswith(key + "-"):
+        return False
+    plan = load_seed_plan(DEFAULT_PLAN, triplet, expected)
+    try:
+        require_seed_archives(plan, Path(os.environ["FFBUILD_CACHE_DIR"]))
+    except CacheUnavailable:
+        return True
+    return False
+
+
+def prepare_cache(triplet: str, expected: str, *, matched_key: str = "", merged_key: str = "") -> str:
+    from .seed import load_seed_plan, populate_cache, DEFAULT_PLAN
     plan = load_seed_plan(DEFAULT_PLAN, triplet, expected)
     cache = Path(os.environ["FFBUILD_CACHE_DIR"])
     key = cache_request("seed", tag=os.environ["VCPKG_TAG"], triplet=triplet, abi=expected)["key"]
-    same_identity = matched_key == key or matched_key.startswith(key + "-")
     if triplet == "arm-windows":
         patch_arm_sdk()
     refreshed = populate_cache(triplet=triplet, plan=plan, cache_dir=cache,
                                evidence=Path("abi-evidence/seed-verified"))
-    prune_seed_cache(plan, cache)
-    if not same_identity:
-        return key
-    if refreshed:
+    # Preserve the rolling union across stable and Master requests.
+    if refreshed or not matched_key or (merged_key and merged_key != matched_key):
         return f"{key}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
     return ""
 
@@ -220,6 +226,14 @@ def main(argv: list[str] | None = None) -> None:
     seed_prepare.add_argument("--triplet", required=True)
     seed_prepare.add_argument("--expected", required=True)
     seed_prepare.add_argument("--matched-key", default="")
+    seed_prepare.add_argument("--merged-key", default="")
+    fallback = command.add_parser("seed-fallback")
+    fallback.add_argument("--triplet", required=True)
+    fallback.add_argument("--expected", required=True)
+    fallback.add_argument("--matched-key", default="")
+    export = command.add_parser("export-seed")
+    export.add_argument("--triplet", required=True)
+    export.add_argument("--expected", required=True)
     submission = command.add_parser("submit-dependencies")
     submission.add_argument("--triplet")
     prepare = command.add_parser("prepare-host")
@@ -275,7 +289,15 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "download":
         download_sources()
     elif args.command == "prepare-cache":
-        _cache_outputs({"save_key": prepare_cache(args.triplet, args.expected, matched_key=args.matched_key)})
+        _cache_outputs({"save_key": prepare_cache(args.triplet, args.expected, matched_key=args.matched_key,
+                                                  merged_key=args.merged_key)})
+    elif args.command == "seed-fallback":
+        _cache_outputs({"required": str(seed_fallback_needed(args.triplet, args.expected, args.matched_key)).lower()})
+    elif args.command == "export-seed":
+        from .seed import load_seed_plan, export_seed_archives, DEFAULT_PLAN
+        plan = load_seed_plan(DEFAULT_PLAN, args.triplet, args.expected)
+        destination = Path(os.environ["RUNNER_TEMP"]) / "ffbuild" / "seed-export"
+        export_seed_archives(plan, Path(os.environ["FFBUILD_CACHE_DIR"]), destination)
     elif args.command == "worker-build":
         worker_build()
     elif args.command == "worker-package":

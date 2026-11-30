@@ -3,9 +3,9 @@
 | Contract | Version | Purpose |
 |---|---|---|
 | Release catalog JSON | 1 | Root discovery index and one authoritative shard per stable version or Master year. |
-| Native package format | 2 | First native ABI-qualified release format: Static CLI, Shared Binary plus differential Debug. |
+| Native package format | 1 | First native ABI-qualified release format: Static CLI, Shared Binary plus differential Debug. |
 
-The historical archives are immutable and have no native package format or ABI. No intermediate native package formats were released. A native variant requires the full ABI and format 2; it must contain Binary plus Debug for Shared, Binary only for Static. Legacy Develop is recognized by its asset key, not an invented format number.
+The historical archives are immutable and have no native package format or ABI. No intermediate native package formats were released. A native variant requires the full ABI and format 1; it must contain Binary plus Debug for Shared, Binary only for Static. Legacy Develop is recognized by its asset key, not an invented format number.
 
 The catalog schema changes only for incompatible storage changes. Compatible additions do not require another version. Package format identifies the archive layout and qualification gate; bump only when a deployed format must no longer be reused. The license policy has its own independently tracked revision in internal audit evidence.
 

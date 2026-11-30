@@ -355,7 +355,7 @@ def _validate_dated_record(record: dict) -> None:
 def _verify_distribution(record: dict, directory: Path, *, reused: bool = False) -> None:
     # Fresh artifacts always need the full CI evidence. Previously published
     # assets are trusted only by the current-format Data index and exact bytes.
-    if int(record.get("package_format", 1)) != PACKAGE_FORMAT_VERSION or (not reused and not record.get("compliance")):
+    if int(record.get("package_format", 0)) != PACKAGE_FORMAT_VERSION or (not reused and not record.get("compliance")):
         raise ValueError("Missing required license evidence")
     if record.get("release_date"):
         _validate_dated_record(record)
@@ -504,13 +504,15 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
         from .identity import public_version
         request = plan.get("request") if expected_plan is not None else None
         if (os.environ.get("GITHUB_REF") != "refs/heads/main" or
-                os.environ.get("GITHUB_EVENT_NAME") not in ("workflow_dispatch", "schedule") or
+                os.environ.get("GITHUB_EVENT_NAME") not in ("workflow_dispatch", "schedule", "push") or
                 not request or request.get("production") is not True or
                 request.get("yaml") != os.environ.get("FFBUILD_PUBLISH_VERSION") or
                 request.get("date") != os.environ.get("FFBUILD_PUBLISH_DATE") or
                 commit_sha(request.get("repository_commit")) != commit_sha(os.environ.get("GITHUB_SHA")) or
                 len(groups) != 1):
             raise ValueError("Publication differs from verified production request")
+        if os.environ.get("GITHUB_EVENT_NAME") == "push" and (request["yaml"] != "master" or os.environ.get("GITHUB_WORKFLOW") != "Build All FFmpeg Versions"):
+            raise ValueError("Only validated Master recipe pushes may publish")
         group = next(iter(groups.values()))
         from .native_abi import build_requests
         expected_rows, blocked = build_requests(version=request["yaml"],
@@ -558,7 +560,7 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
         for source, target in reused:
             _fetch_reused(source, reused_dir)
         if production:
-            from .release_trigger import publication_tag_candidate, write_publication_tag, git
+            from .release_trigger import publication_tag_candidate, write_publication_tag, git, automatic_publication_allowed
             group = next(iter(groups.values()))
             _, _, batch_record = catalog.release_from_records(group)
             # Content identity binds every published slot, SHA256, ABI and source.
@@ -567,6 +569,9 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
             commit = request["repository_commit"]
             if git("rev-parse", "HEAD") != commit:
                 raise ValueError("Publication checkout differs from verified build")
+            if not automatic_publication_allowed(request["yaml"], os.environ.get("FFBUILD_AUTOMATIC", "")):
+                print(f"Skipping publication of superseded automatic version: {request['yaml']}")
+                return []
             tag, exists = publication_tag_candidate(request["yaml"], request["date"], commit, batch)
             for record in group:
                 record["publication_tag"] = tag

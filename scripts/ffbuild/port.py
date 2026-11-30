@@ -112,9 +112,10 @@ def _policy_script(spec: FeatureSet) -> str:
 
 
 def generate_port(config_name: str, *, destination: Path, ref: str = "",
-                  sha512: str = "", source_version: str | None = None) -> Path:
-    """Compile one source configuration to a clean, standalone overlay port."""
-    config, _ = read_spec(config_name)
+                  sha512: str = "", source_version: str | None = None,
+                  source_root: Path = ROOT) -> Path:
+    """Compile recipe data; always load the build engine from the trusted root."""
+    config, _ = read_spec(config_name, directory=source_root / "ffmpeg")
     if config_name == "master":
         if not (source_version and re.fullmatch(r"n?\d+\.\d+[A-Za-z0-9.+-]*", source_version)):
             raise ValueError("Master requires an upstream describe version")
@@ -143,7 +144,7 @@ def generate_port(config_name: str, *, destination: Path, ref: str = "",
     patch_dir.mkdir()
     patch_refs: list[str] = []
     for index, name in enumerate(config.get("patches", [])):
-        file = ROOT / "patches" / name
+        file = source_root / "patches" / name
         if not file.is_file():
             raise FileNotFoundError(f"Missing FFmpeg patch: {file}")
         target = f"{index:03d}-{file.name}"

@@ -16,7 +16,7 @@ from ffbuild.state import PublishedState
 def record(version="9.1", when="2026-11-25", arch="x64", channel="release", commit=None):
     row = {"version": version, "release_date": when, "channel": channel,
            "triplet": arch + "-windows", "linkage": "static", "license": "lgpl",
-           "abi_hash": "a" * 64, "package_format": 2, "expected_variants": 1,
+           "abi_hash": "a" * 64, "package_format": 1, "expected_variants": 1,
            "features": ["base"], "dependencies": ["zlib"], "compliance": {"private": True}}
     if commit:
         row["source_commit"] = commit
@@ -86,7 +86,7 @@ class CatalogTests(unittest.TestCase):
     def test_native_format_and_legacy_asset_sets(self):
         from ffbuild.versions import ROOT
         schema = json.loads((ROOT / "schema/shard.schema.json").read_text())
-        self.assertEqual(2, schema["$defs"]["variant"]["properties"]["format"]["const"])
+        self.assertEqual(1, schema["$defs"]["variant"]["properties"]["format"]["const"])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             row = dict(record(), linkage="shared")
@@ -95,7 +95,7 @@ class CatalogTests(unittest.TestCase):
             path = catalog.register_release(root, [row])
             original = catalog.read_json(path)
             import copy
-            for fmt in (1, 3, 4, 99):
+            for fmt in (0, 2, 3, 4, 99):
                 invalid = copy.deepcopy(original)
                 invalid["releases"][0]["variants"]["x64-windows-shared-lgpl"]["format"] = fmt
                 catalog.write_json(path, invalid)

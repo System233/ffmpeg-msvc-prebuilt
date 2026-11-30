@@ -15,8 +15,9 @@ build script, third-party Port, data branch content, or another version YAML.
 
 1. The independently triggered FFmpeg Auto-Heal workflow observes completed
    Build All FFmpeg Versions automatic version PRs, explicit main Build FFmpeg
-   Release dispatches, and scheduled Build FFmpeg Master runs, or accepts an explicitly supplied completed run ID/attempt. Main Push
-   and human/fork PRs cannot become source-repair inputs.
+   Release dispatches, scheduled Build FFmpeg Master runs and validated main pushes
+   that build a changed Master recipe, or accepts an explicitly supplied completed
+   run ID/attempt. Other main pushes and human/fork PRs cannot become source-repair inputs.
 2. A read-only Triage job combines the GitHub run/attempt, job/step conclusions,
    native ffbuild-plan, exact matrix identity, vcpkg ABI, and build log artifacts.
    Artifacts include their exact run attempt in the names (e.g. `ffbuild-plan-a2`
@@ -31,20 +32,37 @@ build script, third-party Port, data branch content, or another version YAML.
    each chosen representative from a clean install root before committing.
    The worker produces repair.patch, manifest.json, and repair-report.md;
    it receives no GitHub write permission or GitHub App token.
-5. Verify starts on a fresh Windows Runner with the same trusted workflow commit, restores dependencies independently, applies only the proposal patch and clean-builds the selected representatives. It emits a new manifest with its own validation evidence and provenance. It has no model API key or GitHub App write credentials. A declined proposal is a no-op.
-6. An independent read-only Audit job reviews only the freshly native-verified patch.
+5. A fresh read-only Static Audit job loads code and policy from the trusted
+   workflow commit, checks the actual candidate tree, scope, strict recipe
+   declaration, new source-patch paths and dependency/feature/license contract
+   without executing candidate code, and exports the exact input identity.
+6. Verify starts on a fresh Windows Runner, leaves the trusted checkout unchanged,
+   and restores the failed recipe into a separate worktree. It rechecks the static
+   audit identity and candidate contract, restores dependencies independently, and
+   clean-builds the selected representatives. Candidate native commands and
+   consumer executables run with a privilege-stripped low-integrity Windows
+   token in non-breakaway Jobs. Build scratch is writable, while the prepared
+   binary cache, trusted code, proposal and evidence are protected by the
+   Windows mandatory integrity boundary (not a full network/VM sandbox).
+   A real permission probe is required before execution. Failure to establish
+   isolation fails verification; there is no unrestricted fallback in CI.
+   The verifier has no model API key or GitHub App write credentials.
+   A declined proposal is a no-op.
+7. An independent read-only Audit job checks the original proposal against
+   the static job's identity and the freshly verified artifact, then reviews
+   only that exact patch using trusted instructions and read-only tools.
    Only a matching approval receipt permits delivery.
-7. An independent privileged Delivery job verifies the source run identity,
+8. An independent privileged Delivery job repeats the static gate before
+   requesting write credentials and verifies the source run identity,
    exact source SHA, target YAML, patch checksum, path additions/changes,
    patch ownership, staged modes, and branch ancestry **again**. Fail closed
    if any material is missing, ambiguous, or out of scope.
-8. The bot pushes without force, creates or updates only its own repair PR,
+9. The bot pushes without force, creates or updates only its own repair PR,
    synchronizes the PR description and comments. Only verified complete
    single-version CI success permits GitHub native squash Auto-merge.
-   The repair lifecycle ends at merge. Neither successful CI nor merging
-   an automatic PR creates a production tag or publishes a release.
-   Master is checked on the next Friday or by manual dispatch; stable
-   versions are built for publication only by explicit workflow dispatch.
+   The main push after merge dispatches maintained stable releases for normal
+   incremental production builds; any change to the effective Master recipe
+   (including a merged Master repair) builds Master directly at the validated push commit. Only verified production builds publish tags and assets.
 
 Read-only CLI commands:
 
@@ -77,7 +95,8 @@ job is assigned merely by finding an architecture string in its display name.
 Only the authorized same-repository Bot, matching version label and branch
 (auto/ffmpeg-<version> or autoheal/<version>/<incident>) may enter native
 validation. The full 16-variant matrix for that single version is forced.
-Ordinary PRs and Main Push never compile or scan native ABIs. Master repair
+Ordinary PRs never compile or scan native ABIs; Main Push dispatches separate
+production runs after validation. Master repair
 PRs retain the exact upstream snapshot of the original failed Master run/attempt. The exact source pin comes from the verified Build Plan, not a tag.
 
 ## File and patch policy

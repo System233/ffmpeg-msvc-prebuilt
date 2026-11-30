@@ -45,13 +45,15 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--output", type=Path, required=True)
     verify.add_argument("--inspect", action="store_true")
     verify.add_argument("--github-output", action="store_true")
-    for name in ("audit", "audit-gate"):
+    for name in ("audit", "audit-gate", "static-audit"):
         audit = commands.add_parser(name, help="Independently audit or require approval for a candidate")
         audit.add_argument("--triage", type=Path, required=True)
         audit.add_argument("--yaml", required=True)
         audit.add_argument("--output", type=Path, default=Path("repair-output"))
         audit.add_argument("--audit-output", type=Path, default=Path("audit-output"))
-        if name == "audit-gate":
+        if name in ("audit", "audit-gate"):
+            audit.add_argument("--proposal", type=Path)
+        if name in ("audit-gate", "static-audit"):
             audit.add_argument("--github-output", action="store_true")
     deliver = commands.add_parser("deliver", help="Validate, push and synchronize a bot PR")
     deliver.add_argument("--triage", type=Path, required=True)
@@ -154,14 +156,29 @@ def main(argv: list[str] | None = None) -> None:
             if args.github_output:
                 with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
                     file.write("has_candidate=" + str(candidate).lower() + "\n")
-        elif args.action in ("audit", "audit-gate"):
+        elif args.action in ("audit", "audit-gate", "static-audit"):
             if not report.get("trusted_repair_source"):
                 raise ValueError("Untrusted source cannot enter audit")
-            from .audit import audit, verify_delivery
+            from .audit import audit, verify_delivery, static_check, require_same_proposal
+            if args.action == "static-audit":
+                from .audit import candidate_identity
+                static_check(report, args.yaml, args.output)
+                if args.github_output:
+                    binding, _, _ = candidate_identity(report, args.yaml, args.output, require_independent=False)
+                    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
+                        file.write("binding=" + json.dumps(binding, separators=(",", ":")) + "\n")
+                print("Static candidate audit completed")
+                return
+            if os.environ.get("GITHUB_JOB") in ("audit", "deliver") and args.proposal is None:
+                raise ValueError("Original proposal is required for independent audit/delivery")
+            if args.proposal is not None:
+                require_same_proposal(report, args.yaml, args.proposal, args.output)
             if args.action == "audit":
                 audit(report, args.yaml, args.output, args.audit_output)
             else:
                 approved = verify_delivery(report, args.yaml, args.output, args.audit_output)
+                if approved:
+                    static_check(report, args.yaml, args.output, require_independent=True)
                 if args.github_output:
                     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
                         file.write("approved=" + str(approved).lower() + "\n")

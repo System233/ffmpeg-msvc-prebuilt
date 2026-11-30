@@ -26,15 +26,22 @@ _CONSUMER_MODES = ("CONFIG", "MODULE", "LEGACY", "PKGCONFIG", "COMPONENT")
 def _run(args, *, cwd=None, env=None):
     result = run_bounded(args, cwd=cwd, env=env)
     if result.returncode:
-        raise RuntimeError(f"SDK validation failed ({result.returncode}): {args[0]}\n"
-                           + result.stdout + result.stderr)
+        from .verify_boundary import active
+        if active() is not None:
+            # The isolated process's output is evidence, never runner commands.
+            detail = (result.stdout + result.stderr).replace("::", "∷").replace("##[", "# #[")
+        else:
+            detail = result.stdout + result.stderr
+        raise RuntimeError(f"SDK validation failed ({result.returncode}): {args[0]}\n" + detail)
     return result.stdout.strip()
 
 
 @contextmanager
 def _runner_temporary_directory(prefix: str):
     """Create CI scratch space under GitHub's per-run temporary directory."""
-    parent = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
+    from .verify_boundary import active
+    boundary = active()
+    parent = boundary.root if boundary else Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
     parent.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
     try:

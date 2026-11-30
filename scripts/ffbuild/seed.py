@@ -243,6 +243,23 @@ def require_seed_archives(plan: dict, cache: Path) -> set[str]:
 
 
 
+def export_seed_archives(plan: dict, cache: Path, destination: Path) -> None:
+    """Export just this plan's verified ABI archives without pruning the shared cache."""
+    import shutil
+    required = require_seed_archives(plan, cache)
+    if destination.exists():
+        shutil.rmtree(destination)
+    destination.mkdir(parents=True)
+    for abi in sorted(required):
+        relative = Path(abi[:2]) / (abi + ".zip")
+        target = destination / relative
+        target.parent.mkdir(exist_ok=True)
+        try:
+            os.link(cache / relative, target)
+        except OSError:
+            shutil.copyfile(cache / relative, target)
+
+
 def prune_seed_cache(plan: dict, cache: Path) -> int:
     """Remove obsolete ABI archives only in the explicitly supplied CI cache.
 

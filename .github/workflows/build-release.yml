@@ -11,6 +11,14 @@ on:
         description: 'Validate without publishing; permits optional target filters'
         type: boolean
         default: false
+      force:
+        description: Rebuild and publish regardless of existing ABI
+        type: boolean
+        default: false
+      automatic:
+        description: Internal validated main commit for automatic maintenance dispatch
+        type: string
+        default: ''
       target_arch:
         description: 'Optional validation Triplet (blank means all)'
         type: string
@@ -76,6 +84,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_VERSION: ${{ inputs.yaml }}
+          AUTOMATIC: ${{ inputs.automatic || '' }}
           REQUESTED_FORCE: ${{ inputs.force }}
           SKIP_RELEASE: ${{ inputs.skip_release }}
           VALIDATION_ONLY: ${{ inputs.dry_run }}
@@ -93,6 +102,7 @@ jobs:
 
   plan:
     needs: select
+    if: ${{ needs.select.outputs.version != '' }}
     runs-on: windows-2022
     permissions:
       contents: read
@@ -109,7 +119,7 @@ jobs:
       - uses: ./.github/actions/setup-vcpkg
         id: config
       - name: Restore Release catalog from data branch
-        if: ${{ !inputs.force && !inputs.dry_run }}
+        if: ${{ needs.select.outputs.production == 'true' || (!inputs.force && !inputs.dry_run) }}
         uses: actions/checkout@v6
         with:
           ref: data
@@ -214,7 +224,7 @@ jobs:
 
   publish:
     needs: [select, plan, build]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.publication_required == 'true' && ((needs.plan.outputs.matrix == '[]' && needs.build.result == 'skipped') || (needs.plan.outputs.matrix != '[]' && needs.build.result == 'success')) && needs.select.outputs.production == 'true' && !inputs.dry_run && !inputs.force && !inputs.skip_release && !inputs.skip_publish }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.publication_required == 'true' && ((needs.plan.outputs.matrix == '[]' && needs.build.result == 'skipped') || (needs.plan.outputs.matrix != '[]' && needs.build.result == 'success')) && needs.select.outputs.production == 'true' && !inputs.dry_run && !inputs.skip_release && !inputs.skip_publish }}
     concurrency:
       group: data-branch
       cancel-in-progress: false
@@ -250,6 +260,7 @@ jobs:
         run: python -m ffbuild.run_artifacts --plan-attempt "$PLAN_ATTEMPT"
       - name: Publish verified single-version Release
         env:
+          FFBUILD_AUTOMATIC: ${{ inputs.automatic || '' }}
           GH_TOKEN: ${{ steps.bot.outputs.token }}
           FFBUILD_PUBLISH: "true"
           FFBUILD_PUBLISH_VERSION: ${{ needs.select.outputs.version }}

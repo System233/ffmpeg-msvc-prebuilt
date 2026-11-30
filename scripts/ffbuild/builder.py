@@ -55,7 +55,6 @@ def submit_dependencies(*, vcpkg_root: Path, triplet: str | None = None) -> None
     """Request the native vcpkg dependency graph for GitHub submission."""
     from .seed import seed_identity
     from .versions import generate_all
-    from .master import master_metadata
     from .targets import configured_triplets
     triplets = (triplet,) if triplet is not None else configured_triplets()
     if not set(triplets) <= set(configured_triplets()):
@@ -65,7 +64,7 @@ def submit_dependencies(*, vcpkg_root: Path, triplet: str | None = None) -> None
         raise FileNotFoundError(executable)
     if "arm-windows" in triplets:
         patch_arm_sdk()
-    generate_all(master=master_metadata())
+    generate_all()
     for target in triplets:
         _, plan = seed_identity(triplet=target, binary=executable)
         _submit_dependency_plan(vcpkg_root, executable, target, plan)

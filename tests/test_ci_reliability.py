@@ -59,12 +59,13 @@ class MatrixAndPolicyTests(unittest.TestCase):
                     main(["plan", "--abi-file", str(scan),
                           "--output", str(root / "plan.json")])
 
-    def test_force_input_is_available_and_does_not_publish(self):
+    def test_force_input_can_publish_but_dry_run_cannot(self):
         path = ROOT / ".github/workflows/build-release.yml"
         workflow = yaml.load(path.read_text(encoding="utf-8"),
                              Loader=yaml.BaseLoader)
         self.assertIn("force", workflow["on"]["workflow_call"]["inputs"])
-        self.assertIn("!inputs.force", workflow["jobs"]["publish"]["if"])
+        self.assertNotIn("!inputs.force", workflow["jobs"]["publish"]["if"])
+        self.assertIn("!inputs.dry_run", workflow["jobs"]["publish"]["if"])
 
     def test_all_worker_matrices_required_for_publication(self):
         workflow = yaml.load((ROOT / ".github/workflows/build-release.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)

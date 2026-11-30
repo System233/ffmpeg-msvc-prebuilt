@@ -66,21 +66,28 @@ reflected in every generated Port without silently dropping its behavior.
 
 ## CI completeness and recovery contracts
 
-- Main Push and ordinary PRs run only Ubuntu validation and unit tests.
-  No Windows ABI scan, dependency Seed, or FFmpeg compilation runs.
+- Main Push runs Ubuntu validation and unit tests, then dispatches isolated
+  production runs for the latest release of each Major and LTS line (deduplicated).
+  Stable automatic requests are bound to the validated main commit. Superseded
+  targets and stale requests skip before Windows planning. Automatic stable
+  releases are checked again before tag creation to exclude superseded versions.
+  Ordinary PRs only validate.
 - Only same-repository PRs created by the authorized GitHub App Bot with
   matching `version:<version>` labels and version-specific branches can
   compile. Their cumulative diff must preserve every other version's
   resolved recipe, inheritance and patch bytes. They validate all configured
   targets for exactly one version, without publishing.
-- The single daily workflow discovers upstream stable versions and creates
-  missing labeled PRs. Weekly Friday (06:00 UTC) directly requests a Master
-  build. There is no stable-version daily rotation.
+- The single daily workflow discovers new maintained Latest/LTS releases and
+  creates missing labeled PRs without backfilling superseded versions. Weekly
+  Friday (06:00 UTC) directly requests a Master build. There is no stable-version daily rotation.
 - Production builds are requested on main through `Build FFmpeg Release`
-  workflow_dispatch with one required YAML version, or the weekly Master
-  caller. A source pin and exact repository commit are recorded before
-  native compilation. A complete-run retry retains the original pin/date.
-  Tag pushes never trigger builds. New-version and repair PRs end at merge.
+  workflow_dispatch with one required YAML version (including automatic main
+  dispatches), or the weekly Master caller. A change to the effective Master
+  recipe invokes the same reusable release workflow directly at the validated
+  main push commit, including merged Master repairs. A source pin and exact repository commit
+  are recorded before native compilation. A complete-run retry retains the original pin/date.
+  Tag pushes never trigger builds. New-version and repair PRs validate before merge;
+  main push then schedules the applicable production builds.
 - Only after the entire build matrix and reused ZIPs have been validated does
   the publisher allocate `ffmpeg-<version>-YYMMDD` (same-day distinct
   verified batches use `R2`, `R3`, etc.) and create an annotated tag at the
@@ -97,8 +104,8 @@ reflected in every generated Port without silently dropping its behavior.
 - The native ABI plan is one immutable artifact for a single production
   version. The expected target set is generated from the declared matrix
   dimensions and validated by identity, not a fixed number. Only missing
-  native ABIs are built on a production request; authorized Bot PRs force
-  verification of the complete target matrix. CI rejects duplicate targets,
+  native ABIs are built on a production request unless explicit force publication
+  is requested; authorized Bot PRs force verification of the complete target matrix. CI rejects duplicate targets,
   multiple versions and matrices beyond GitHub Actions' 256-job limit.
   Local JSON planning remains unrestricted.
 - Agent repair is read-only with respect to GitHub. It must run
@@ -135,9 +142,9 @@ Release artifacts; only FFmpeg Port outputs are packaged. Versioned FFmpeg
 Ports do not imply version-specific copies of identical dependencies.
 
 The dependency Seed is an archive set, not a vcpkg Port. Plan scans every
-source-backed release and the pinned Master recipe against the declared CI
-target matrix using vcpkg's native install plan. Identical dependency
-declarations are scanned once, including linkage-only variants whose
+source-backed stable release and, only for a Master build, the pinned Master
+recipe against the declared CI target matrix using vcpkg's native install plan.
+Identical dependency declarations are scanned once, including linkage-only variants whose
 requested Features have no dependency edges. Each native plan records the
 complete package specs (including explicit core, Features and host Triplet)
 and ABI hashes, excluding only the two FFmpeg target packages. The Seed selects a deterministic cover of the original observed graphs.
@@ -171,11 +178,12 @@ CI's work order is (Plan and Download are shared, then each Triplet runs indepen
    current identity cannot be restored, preparation retries in readwrite mode
    against the same directory. Before publishing a new cache, it restores each
    batch in cache-only mode and checks installed ABIs. A failed refresh is fatal.
-   After verification,
-   unneeded vcpkg ABI archives from earlier current-namespace plans are removed only from
-   the dedicated CI cache; local and shared repair caches are not pruned.
-   Prepare uploads the verified archive set once per needed Triplet as an
-   attempt-bound artifact (five-day retention, matching generated Ports).
+   The rolling persistent cache preserves the union of ABI archives for all
+   stable and Master builds within the same vcpkg tag and Triplet. If required
+   archives are missing, an older exact-plan cache can supplement the union
+   before native vcpkg builds anything. Prepare exports only the current
+   plan's verified archives as an attempt-bound artifact (five-day retention,
+   matching generated Ports), without pruning the persistent cache.
    The persistent binary cache is only an accelerator for future Prepare runs.
 4. As soon as that Triplet's Prepare succeeds, its Worker matrix starts;
    other Triplets do not block it. Both matrix levels disable fail-fast.
@@ -254,7 +262,7 @@ python -m ffbuild plan --abi-file ffbuild-abi.json --state-dir data
 ```
 
 Use `scan --history` for every source-backed stable release; the default
-without `--version` selects the latest release in each family, while the
+without `--version` selects the latest release of each Major and LTS line, while the
 generator still prepares *all* versions. The shared environment declarations select
 other native Package Specs/Triplets. The matrix generator produces native package profiles
 using `ffmpeg[...]`; the scanner selects the matching version-directory
@@ -312,7 +320,7 @@ vcpkg ABI input file** at `share/ffmpeg/vcpkg_abi_info.txt` and refuses to publi
 from the proposed pre-build ABI. The dry-run ABI is only the proposal, not
 independent evidence that the package was built with those inputs.
 
-Package-format v2 also requires the Worker-installed vcpkg root and unpacked
+Package-format v1 also requires the Worker-installed vcpkg root and unpacked
 FFmpeg source (`--installed-root`, `--buildtrees` or `--source-tree`).
 It enumerates dependency packages actually installed and reachable from
 FFmpeg's status records, copies reachable Port copyright and original SPDX,
@@ -375,13 +383,13 @@ their copyleft terms do not by themselves determine target linkage licensing.
 The CI audit records policy version, actual license profile, scope, and selected
 license terms. Fresh publication recomputes decisions from original evidence;
 ABI reuse requires the current publication format and original archive digest.
-Policy changes must advance the publication format; no independent policy
-record is stored in Data. See SPDX 2.3 Annex D and
+Use an explicit forced publication when existing artifacts must be regenerated
+without a native ABI change. No independent policy record is stored in Data. See SPDX 2.3 Annex D and
 the GNU license list and GPL FAQ for the rule basis. The internal
 license_reviews.yaml registry supports scoped approval of unknown atoms or
 WITH exceptions: exact installed package version/revision, copyright SHA-256,
 complete expression, GNU profile, linkage and review source/reason. Explicit
-policy denials cannot be overridden. Update POLICY_VERSION and the publication format when rules change.
+policy denials cannot be overridden. The archive format describes the public layout, not the policy revision.
 
 
 The scan pins a UTC date shared by the build plan. Public filenames use

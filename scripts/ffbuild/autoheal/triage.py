@@ -197,14 +197,15 @@ def production_request(run: dict, plan: dict | None) -> dict | None:
     if (run.get("head_branch") != "main" or
             (run.get("name"), event) not in {
                 ("Build FFmpeg Release", "workflow_dispatch"),
-                ("Build FFmpeg Master", "schedule")} or not plan):
+                ("Build FFmpeg Master", "schedule"),
+                ("Build All FFmpeg Versions", "push")} or not plan):
         return None
     request = plan.get("request")
     if not isinstance(request, dict) or request.get("production") is not True:
         return None
     try:
         version = version_name(request["yaml"])
-        if event == "schedule" and version != "master":
+        if event in ("schedule", "push") and version != "master":
             return None
         if commit_sha(request["repository_commit"]) != commit_sha(run["head_sha"]):
             return None
@@ -245,7 +246,7 @@ def triage_run(run_id: int, attempt: int | None = None) -> dict:
         raise ValueError("Cannot establish run attempt artifact provenance")
     plan = _plan_from_artifact(run_id, attempt, artifacts, started)
     attempt_history = None
-    if plan is None and attempt > 1 and run.get("event") in ("workflow_dispatch", "schedule", "pull_request"):
+    if plan is None and attempt > 1 and run.get("event") in ("workflow_dispatch", "schedule", "push", "pull_request"):
         from ..run_artifacts import plan_artifact
         selected = plan_artifact(run_id, attempt, artifacts)
         if selected and selected[0] < attempt:

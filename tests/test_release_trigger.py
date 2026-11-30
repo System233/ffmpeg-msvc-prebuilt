@@ -54,16 +54,17 @@ class TriggerTests(unittest.TestCase):
     def test_upstream_discovery_does_not_backfill_old_versions(self):
         from ffbuild.updates import select_new_versions
         upstream = {(4,4,3),(4,4,8),(4,4,9),(8,1,1),(8,1,3),(8,1,4),
-                    (8,2,1),(9,0,2),(9,1,1),(9,2,0),(9,2,1)}
-        self.assertEqual(["4.4.9", "8.1.4", "9.1.1", "9.2.1"],
+                    (8,2,1),(9,0,2),(9,0,3),(9,1,1),(9,2,0),(9,2,1),(7,1,99)}
+        self.assertEqual(["4.4.9", "8.2.1", "9.1.1", "9.2.1"],
                          select_new_versions(upstream, ["4.4.8","8.1.3","9.0.2","9.1"]))
+        self.assertEqual(["9.1.2","9.2.1"],select_new_versions({(9,1,2),(9,2,1)},["9.2"]))
 
     def test_catalog_preserves_same_day_retry_tag_and_reuse_identity(self):
         from ffbuild.identity import archive_name, variant_name
         from ffbuild.state import PublishedState
         row = {"version":"8.1.3", "channel":"release", "release_date":"2026-11-25",
                "triplet":"x64-windows","linkage":"static","license":"lgpl",
-               "abi_hash":"c"*64,"package_format":2,"expected_variants":1,
+               "abi_hash":"c"*64,"package_format":1,"expected_variants":1,
                "publication_tag":"ffmpeg-8.1.3-261125R2"}
         row["variant_id"] = variant_name(row["version"],0,row["triplet"],row["linkage"],row["license"],abi_hash=row["abi_hash"])
         row["assets"]={"binary":{"file":archive_name(row),"size":123,"digest":"sha256:"+"d"*64}}
@@ -100,11 +101,78 @@ class TriggerTests(unittest.TestCase):
             self.assertEqual("8.1.3", selected["version"])
             for extra in ({"GITHUB_REF": "refs/tags/ffmpeg-8.1.3-261125"},
                           {"GITHUB_REF": "refs/heads/feature"}, {"GITHUB_EVENT_NAME": "push"},
-                          {"TARGET_VERSION": "7.1"}, {"REQUESTED_FORCE":"true"},
+                          {"TARGET_VERSION": "7.1"},
                           {"GITHUB_EVENT_NAME": "schedule"}):
                 with self.assertRaises(ValueError):
                     trigger.build_gate(payload, dict(env, **extra))
+            forced = trigger.build_gate(dict(inputs={"yaml":"8.1.3","force":"true"}), dict(env, REQUESTED_FORCE="true"))
+            self.assertEqual("true", forced["production"])
             write.assert_not_called()
+
+    def test_maintained_versions_keep_lts_after_new_minor(self):
+        from ffbuild.versions import maintained_versions
+        self.assertEqual(["4.4.8","7.1.5","7.2","9.1.2","9.2"],
+            maintained_versions(["4.4.7","4.4.8","7.0.2","7.1.5","7.2","9.0.2","9.1","9.1.2","9.2","master"]))
+
+    def test_automatic_dispatch_uses_independent_runs(self):
+        env = {"GITHUB_EVENT_NAME":"push","GITHUB_REF":"refs/heads/main",
+               "GITHUB_SHA":SHA,"GITHUB_REPOSITORY":REPO}
+        payload = {"before":"b"*40,"after":SHA}
+        with (patch.object(trigger,"git",return_value=SHA),
+              patch.object(trigger,"main_head",return_value=SHA),
+              patch.object(subprocess,"run") as dispatch):
+            result=trigger.dispatch_maintained(payload,env)
+            self.assertEqual(["3.4.14","4.4.8","5.1.10","6.1.6","7.1.5","8.1.3","9.1"],result)
+            self.assertEqual(len(result),dispatch.call_count)
+            for call, version in zip(dispatch.call_args_list,result):
+                self.assertEqual(["gh","workflow","run","build-release.yml","--ref","main","-f",f"yaml={version}","-f",f"automatic={SHA}"],call.args[0])
+        with self.assertRaises(ValueError):
+            trigger.dispatch_maintained(payload,dict(env,GITHUB_REF="refs/heads/feature"))
+
+    def test_master_recipe_push_pins_validated_checkout(self):
+        env={"GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"push",
+             "GITHUB_WORKFLOW":"Build All FFmpeg Versions","TARGET_VERSION":"master","GITHUB_SHA":SHA}
+        payload={"before":"b"*40,"after":SHA}
+        pin={"ref":"n9.1-123-gabcdef0","commit":"b"*40,"sha512":"c"*128}
+        with (patch.object(trigger,"git",return_value=SHA),patch.object(subprocess,"run"),
+              patch.object(trigger,"master_recipe_changed",return_value=True),
+              patch("ffbuild.master.master_metadata",return_value=pin) as upstream):
+            self.assertEqual("true",trigger.build_gate(payload,env)["production"])
+            upstream.assert_called_once()
+            with self.assertRaises(ValueError):
+                trigger.build_gate(payload,dict(env,GITHUB_WORKFLOW="Unrelated"))
+            with self.assertRaises(ValueError):
+                trigger.build_gate({"inputs":{"yaml":"master","automatic":SHA}},
+                                   dict(env,GITHUB_EVENT_NAME="workflow_dispatch",AUTOMATIC=SHA))
+        with patch.object(trigger,"master_recipe_changed",return_value=False):
+            with self.assertRaises(ValueError):
+                trigger.build_gate(payload,env)
+
+    def test_automatic_publication_skips_superseded_only(self):
+        with (patch.object(trigger,"main_head",return_value=SHA),
+              patch.object(trigger,"git") as git,
+              patch.object(trigger,"maintained_stable_versions",return_value=["8.1.3"])):
+            self.assertFalse(trigger.automatic_publication_allowed("8.0.1",SHA))
+            self.assertTrue(trigger.automatic_publication_allowed("8.1.3",SHA))
+            self.assertTrue(trigger.automatic_publication_allowed("8.0.1",""))
+            self.assertEqual(2,git.call_count)
+        self.assertTrue(trigger.automatic_publication_allowed("master",""))
+
+    def test_queued_superseded_automatic_target_skips_only_automatic_build(self):
+        env={"GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch",
+             "TARGET_VERSION":"8.0.1","GITHUB_SHA":SHA,"GITHUB_RUN_ATTEMPT":"1","AUTOMATIC":SHA}
+        with (patch.object(trigger,"git",return_value=SHA),patch.object(subprocess,"run"),
+             patch.object(trigger,"main_head",return_value=SHA),
+             patch.object(trigger,"maintained_stable_versions",return_value=["8.1.3"]),
+             patch("ffbuild.master.master_metadata") as upstream):
+            self.assertEqual("",trigger.build_gate({"inputs":{"yaml":"8.0.1","automatic":SHA}},env)["version"])
+            self.assertEqual("8.0.1",trigger.build_gate({"inputs":{"yaml":"8.0.1"}},dict(env,AUTOMATIC=""))["version"])
+            upstream.assert_not_called()
+        with (patch.object(trigger,"git",return_value=SHA), patch.object(subprocess,"run"),
+              patch.object(trigger,"main_head",return_value="b"*40),
+              patch.object(trigger,"maintained_stable_versions",return_value=["8.1.3"])):
+            self.assertEqual("",trigger.build_gate({"inputs":{"yaml":"8.1.3","automatic":SHA}},
+                dict(env,TARGET_VERSION="8.1.3"))["version"])
 
     def test_weekly_master_pins_source_without_tag(self):
         env = {"GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"schedule",
@@ -135,6 +203,9 @@ class TriggerTests(unittest.TestCase):
         plan={"jobs":rows,"request":request}
         self.assertEqual(request,production_request(run,plan))
         self.assertIsNone(production_request(dict(run,event="push"),plan))
+        self.assertEqual(request,production_request(dict(run,event="push",name="Build All FFmpeg Versions"),plan))
+        self.assertIsNone(production_request(dict(run,event="push",name="Build All FFmpeg Versions"),
+            dict(plan,request=dict(request,yaml="9.1"),jobs=[dict(rows[0],yaml="9.1")])))
         self.assertIsNone(production_request(dict(run,head_sha="d"*40),plan))
         self.assertIsNone(production_request(run,dict(plan,jobs=[dict(rows[0],source_ref="e"*40)])))
 
@@ -202,6 +273,8 @@ class TriggerTests(unittest.TestCase):
 
 
 class ScopeGitTests(unittest.TestCase):
+    MASTER_SOURCE = {"method":"git","repo":"ffmpeg/ffmpeg","ref":"${FFMPEG_REF}","head_ref":"master"}
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -213,7 +286,7 @@ class ScopeGitTests(unittest.TestCase):
         self.write("ffmpeg/8.1.yaml", {"extends": "base", "patches": []})
         for version in ("8.1.1", "8.1.2", "8.1.3"):
             self.write(f"ffmpeg/{version}.yaml", self.config(version))
-        self.write("ffmpeg/master.yaml", {"extends": "base", "source": {"ref":"master"}})
+        self.write("ffmpeg/master.yaml", {"extends": "base", "source": self.MASTER_SOURCE})
         self.write("patches/8.x/shared.patch", "old patch\n")
         self.base = self.commit()
 
@@ -233,6 +306,76 @@ class ScopeGitTests(unittest.TestCase):
         self.git("add","-A")
         self.git("commit","-qm","candidate")
         return self.git("rev-parse","HEAD")
+
+    def test_recipe_changes_are_version_scoped(self):
+        from ffbuild.autoheal.scope import version_recipe_changed
+        self.write("ffmpeg/8.1.2.yaml",self.config("8.1.2",patches=["8.x/shared.patch"]))
+        stable=self.commit()
+        self.assertFalse(version_recipe_changed("master",self.base,stable,self.root))
+        self.assertFalse(version_recipe_changed("8.1.3",self.base,stable,self.root))
+        self.assertTrue(version_recipe_changed("8.1.2",self.base,stable,self.root))
+        self.write("patches/8.x/shared.patch","changed patch")
+        patch_head=self.commit()
+        self.assertTrue(version_recipe_changed("8.1.2",stable,patch_head,self.root))
+        self.assertFalse(version_recipe_changed("8.1.3",stable,patch_head,self.root))
+        self.write("ffmpeg/master.yaml",{"extends":"base","source":self.MASTER_SOURCE,"build":{"options":"fixed"}})
+        master_head=self.commit()
+        self.assertTrue(version_recipe_changed("master",patch_head,master_head,self.root))
+        self.assertFalse(version_recipe_changed("8.1.3",patch_head,master_head,self.root))
+        self.write("ffmpeg/base.yaml",{"patches":[],"build":{"options":"new"}})
+        shared=self.commit()
+        self.assertTrue(version_recipe_changed("8.1.3",master_head,shared,self.root))
+
+    def test_master_trigger_uses_effective_recipe_in_real_git(self):
+        import contextlib
+        self.write("ffmpeg/8.1.2.yaml",self.config("8.1.2",build={"options":"stable fix"}))
+        stable=self.commit()
+        self.write("ffmpeg/master.yaml",{"extends":"base","source":self.MASTER_SOURCE,"build":{"options":"master fix"}})
+        master=self.commit()
+        def changed(before,after):
+            self.git("checkout","--detach",after)
+            env={"GITHUB_EVENT_NAME":"push","GITHUB_REF":"refs/heads/main","GITHUB_SHA":after}
+            with contextlib.chdir(self.root):
+                return trigger.master_recipe_changed({"before":before,"after":after},env)
+        self.assertFalse(changed(self.base,stable))
+        self.assertTrue(changed(stable,master))
+        self.write("ports/lame/portfile.cmake", "# dependency recipe change")
+        dependency=self.commit()
+        self.assertTrue(changed(master,dependency))
+        with contextlib.chdir(self.root):
+            self.assertEqual(["8.1.3"],trigger.maintained_stable_versions(stable))
+
+    def test_master_source_pin_is_runtime_only(self):
+        from ffbuild.spec import read_spec
+        for source in (
+            dict(self.MASTER_SOURCE, ref="a"*40),
+            dict(self.MASTER_SOURCE, ref="abcdef0"),
+            dict(self.MASTER_SOURCE, ref="n9.1-123-gabcdef0"),
+            dict(self.MASTER_SOURCE, head_ref="a"*40),
+            dict(self.MASTER_SOURCE, sha512="b"*128),
+            dict(self.MASTER_SOURCE, commit="abcdef0"),
+            dict(self.MASTER_SOURCE, ref="master"),
+        ):
+            with self.subTest(source=source):
+                self.write("ffmpeg/master.yaml", {"extends":"base", "source":source})
+                with self.assertRaisesRegex(ValueError,"Master source"):
+                    read_spec("master",directory=self.root/"ffmpeg")
+                with self.assertRaisesRegex(ValueError,"Master source"):
+                    check_worktree("master",self.base,self.root)
+        for key in ("FFMPEG_REF","FFMPEG_SHA512","FFMPEG_VERSION"):
+            self.write("ffmpeg/master.yaml", {"extends":"base","source":self.MASTER_SOURCE,
+                "build":{"cmake_defines":{key:"abcdef0"}}})
+            with self.assertRaisesRegex(ValueError,"source pin"):
+                check_worktree("master",self.base,self.root)
+        self.write("ffmpeg/master.yaml", {"extends":"base","source":self.MASTER_SOURCE,
+            "build":{"options":"https://github.com/ffmpeg/ffmpeg/commit/"+"b"*40}})
+        with self.assertRaisesRegex(ValueError,"commit hash"):
+            check_worktree("master",self.base,self.root)
+        self.write("ffmpeg/master.yaml", {"extends":"base","source":self.MASTER_SOURCE,
+            "build":{"options":"legitimate repair"}})
+        self.assertEqual(["ffmpeg/master.yaml"],check_worktree("master",self.base,self.root))
+        head=self.commit()
+        self.assertEqual(["ffmpeg/master.yaml"],check_pr("master",self.base,head,self.root))
 
     def test_worktree_check_before_and_after_commit(self):
         self.write("ffmpeg/8.1.3.yaml", self.config("8.1.3", patches=["8.x/only-813.patch"]))

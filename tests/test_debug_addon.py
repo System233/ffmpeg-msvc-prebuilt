@@ -68,7 +68,7 @@ class CatalogCompatibilityTests(unittest.TestCase):
             self.assertIn("develop", old["variants"]["x64-windows-shared-lgpl"])
             self.assertIsNone(PublishedState(directory=root).find_abi(
                 "9.1", "x64-windows", "a"*64))
-            fresh = dict(row, package_format=2, abi_hash="a"*64, release_date="2026-11-26")
+            fresh = dict(row, package_format=1, abi_hash="a"*64, release_date="2026-11-26")
             fresh["assets"] = assets(fresh, "debug")
             catalog.register_release(root, [fresh])
             rows = catalog.load_shard(root, "releases", "9.1")["releases"]

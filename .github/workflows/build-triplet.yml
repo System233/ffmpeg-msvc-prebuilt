@@ -53,15 +53,28 @@ jobs:
         with:
           path: ${{ steps.config.outputs.cache_dir }}
           key: ${{ inputs.seed_key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ inputs.seed_prefix }}
+      - name: Check whether an older exact Seed can supply missing archives
+        id: seed-fallback
+        env:
+          SEED_MATCHED_KEY: ${{ steps.seed-cache.outputs.cache-matched-key }}
+        run: python -m ffbuild.ci seed-fallback --triplet "${{ inputs.triplet }}" --expected "${{ inputs.seed_abi }}" "--matched-key=$env:SEED_MATCHED_KEY"
+      - name: Restore older exact Seed only when needed
+        id: seed-exact
+        if: steps.seed-fallback.outputs.required == 'true'
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.config.outputs.cache_dir }}
+          key: ${{ inputs.seed_key }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             ${{ inputs.seed_key }}-
             ${{ inputs.seed_key }}
-            ${{ inputs.seed_prefix }}
       - name: Prepare and verify exact dependency cache
         id: prepare-cache
         env:
           SEED_MATCHED_KEY: ${{ steps.seed-cache.outputs.cache-matched-key }}
-        run: python -m ffbuild.ci prepare-cache --triplet "${{ inputs.triplet }}" --expected "${{ inputs.seed_abi }}" "--matched-key=$env:SEED_MATCHED_KEY"
+          SEED_MERGED_KEY: ${{ steps.seed-exact.outputs.cache-matched-key }}
+        run: python -m ffbuild.ci prepare-cache --triplet "${{ inputs.triplet }}" --expected "${{ inputs.seed_abi }}" "--matched-key=$env:SEED_MATCHED_KEY" "--merged-key=$env:SEED_MERGED_KEY"
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -69,11 +82,13 @@ jobs:
           path: abi-evidence/
           retention-days: 7
           if-no-files-found: ignore
+      - name: Export exact dependency Seed for Workers
+        run: python -m ffbuild.ci export-seed --triplet "${{ inputs.triplet }}" --expected "${{ inputs.seed_abi }}"
       - name: Upload verified dependency Seed for this plan
         uses: actions/upload-artifact@v6
         with:
           name: ffbuild-seed-a${{ inputs.plan_attempt }}-${{ inputs.triplet }}
-          path: ${{ steps.config.outputs.cache_dir }}/
+          path: ${{ runner.temp }}/ffbuild/seed-export/
           if-no-files-found: error
           compression-level: 0
           retention-days: 5

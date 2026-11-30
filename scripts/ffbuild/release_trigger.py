@@ -132,12 +132,83 @@ def prior_source_pin(environ: dict[str, str], version: str) -> dict | None:
     return {k: prior[k] for k in ("version", "date", "production", "ref", "commit", "sha512")}
 
 
+def maintained_stable_versions(ref: str | None = None) -> list[str]:
+    from .versions import versions, has_source, maintained_versions
+    if ref is None:
+        return maintained_versions([v for v in versions() if has_source(v)])
+    from tempfile import TemporaryDirectory
+    from .autoheal.scope import _tree
+    from .spec import read_spec
+    with TemporaryDirectory(prefix="ffbuild-maintained-") as tmp:
+        tree = Path(tmp) / "tree"
+        _tree(Path.cwd(), commit_sha(ref), tree)
+        names = []
+        for path in (tree / "ffmpeg").glob("*.yaml"):
+            if re.fullmatch(r"\d+\.\d+(?:\.\d+)?", path.stem):
+                source = read_spec(path.stem, directory=tree / "ffmpeg")[0].get("source", {})
+                if source.get("ref") and source.get("sha512"):
+                    names.append(path.stem)
+        return maintained_versions(names)
+
+
+def main_head() -> str:
+    lines = git("ls-remote", "--exit-code", "origin", "refs/heads/main").split()
+    if len(lines) != 2 or lines[1] != "refs/heads/main":
+        raise ValueError("Cannot resolve current main")
+    return commit_sha(lines[0])
+
+
+def master_recipe_changed(payload: dict, environ: dict[str, str]) -> bool:
+    """A validated main push changes the effective Master recipe, not just a PR label."""
+    if environ.get("GITHUB_EVENT_NAME") != "push" or environ.get("GITHUB_REF") != "refs/heads/main":
+        return False
+    head = commit_sha(environ["GITHUB_SHA"])
+    if commit_sha(payload["after"]) != head or git("rev-parse", "HEAD") != head:
+        raise ValueError("Master recipe check differs from the main push")
+    before = commit_sha(payload["before"])
+    if before == "0" * 40:
+        return True
+    from .autoheal.scope import version_recipe_changed
+    if git("diff", "--name-only", before, head, "--", "scripts/cmake", "scripts/ffbuild/port.py",
+           "scripts/ffbuild/spec.py", "ports", "triplets", "vcpkg-configuration.json", ".github/ci.env"):
+        return True
+    return version_recipe_changed("master", before, head, Path.cwd())
+
+
+def automatic_publication_allowed(version: str, automatic: str) -> bool:
+    """Recheck current maintenance selection before publishing automatic stable builds."""
+    if not automatic or version == "master":
+        return True
+    commit_sha(automatic)
+    head = main_head()
+    git("fetch", "--no-tags", "origin", head)
+    return version in maintained_stable_versions(head)
+
+
+def dispatch_maintained(payload: dict, environ: dict[str, str]) -> list[str]:
+    """Dispatch isolated single-version production runs after main validation."""
+    if environ.get("GITHUB_EVENT_NAME") != "push" or environ.get("GITHUB_REF") != "refs/heads/main":
+        raise ValueError("Automatic production dispatch requires a main push")
+    head = commit_sha(environ["GITHUB_SHA"])
+    if commit_sha(payload["after"]) != head or git("rev-parse", "HEAD") != head:
+        raise ValueError("Dispatch checkout differs from the validated main push")
+    candidates = maintained_stable_versions() if main_head() == head else []
+    # Master is invoked directly from the validated push, with its exact SHA.
+    for version in candidates:
+        subprocess.run(["gh", "workflow", "run", "build-release.yml", "--ref", "main",
+                        "-f", f"yaml={version}", "-f", f"automatic={head}"], check=True)
+    return candidates
+
+
 def build_gate(payload: dict, environ: dict[str, str]) -> dict:
     ref = environ.get("GITHUB_REF", "")
     requested = environ.get("TARGET_VERSION", "")
     validation = environ.get("VALIDATION_ONLY", "").lower() == "true"
     skip = environ.get("SKIP_PUBLISH", "").lower() == "true"
     event_name = environ.get("GITHUB_EVENT_NAME")
+    automatic = environ.get("AUTOMATIC", "")
+    if automatic:
+        automatic = commit_sha(automatic)
     target_arch = environ.get("TARGET_ARCH", "")
     target_license = environ.get("TARGET_LICENSE", "")
     from .targets import matrix_axes
@@ -148,13 +219,17 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
         raise ValueError("Unknown validation target license")
     manual_validation = (event_name == "workflow_dispatch" and ref == "refs/heads/main"
                          and validation and skip)
-    production = (event_name in ("workflow_dispatch", "schedule")
+    master_push = (event_name == "push" and requested == "master"
+                   and environ.get("GITHUB_WORKFLOW") == "Build All FFmpeg Versions"
+                   and master_recipe_changed(payload, environ))
+    production = ((event_name in ("workflow_dispatch", "schedule") or master_push)
                   and ref == "refs/heads/main" and not manual_validation)
+    if automatic and (not production or event_name != "workflow_dispatch" or environ.get("REQUESTED_FORCE", "").lower() == "true"):
+        raise ValueError("Automatic dispatch requires an ordinary production build")
     if (target_arch or target_license) and not manual_validation:
         raise ValueError("Selective targets are allowed only for explicit manual validation")
     if production or manual_validation:
         if production and (validation or skip or
-                environ.get("REQUESTED_FORCE", "").lower() == "true" or
                 environ.get("SKIP_RELEASE", "").lower() == "true"):
             raise ValueError("Production requires the complete single-version publication scope")
         version = version_name(requested)
@@ -164,6 +239,8 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
             inputs = payload.get("inputs", {})
             if inputs.get("yaml") != version:
                 raise ValueError("Dispatch target differs from requested version")
+            if automatic != (inputs.get("automatic") or ""):
+                raise ValueError("Automatic dispatch mode differs from request")
             if manual_validation and (str(inputs.get("dry_run", "")).lower() != "true"
                     or (inputs.get("target_arch") or "") != target_arch
                     or (inputs.get("target_license") or "") != target_license):
@@ -173,7 +250,7 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
             raise ValueError("Checkout differs from the dispatch source")
         subprocess.run(["git", "merge-base", "--is-ancestor", actual, "origin/main"], check=True)
     elif not validation or not skip:
-        raise ValueError("Only explicit main dispatch or scheduled Master may publish")
+        raise ValueError("Only explicit main dispatch, scheduled Master or validated Master recipe push may publish")
     if ref.startswith("refs/tags/"):
         raise ValueError("Tag pushes never build FFmpeg")
     if environ.get("GITHUB_EVENT_NAME") == "pull_request":
@@ -190,6 +267,13 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
         raise ValueError("Unauthorized native build event")
     version = version_name(requested)
     from .versions import versions, has_source
+    if automatic:
+        if version == "master":
+            raise ValueError("Master recipe changes use the validated main push, not automatic dispatch")
+        if (automatic != actual or main_head() != actual or
+              version not in maintained_stable_versions()):
+            print(f"Skipping superseded automatic target or stale main checkout: {version}")
+            return {"version": "", "date": "", "production": "false", "ref": "", "commit": "", "sha512": ""}
     if version != "master" and (version not in versions() or not has_source(version)):
         raise ValueError("Not a source-backed FFmpeg version")
     if production:
@@ -329,10 +413,16 @@ def master_pr_pin(pr: dict) -> dict:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("dispatch-maintained")
+    sub.add_parser("master-recipe")
     for command in ("pr-gate", "build-gate"):
         sub.add_parser(command).add_argument("--github-output", action="store_true")
     args = parser.parse_args(argv)
-    if args.command == "pr-gate":
+    if args.command == "dispatch-maintained":
+        print(json.dumps(dispatch_maintained(event(), os.environ)))
+    elif args.command == "master-recipe":
+        output({"changed": str(master_recipe_changed(event(), os.environ)).lower()}, True)
+    elif args.command == "pr-gate":
         output(pr_gate(event(), os.environ["GITHUB_REPOSITORY"]), args.github_output)
     else:
         result = build_gate(event(), os.environ)

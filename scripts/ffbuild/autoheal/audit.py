@@ -8,6 +8,7 @@ import re
 import subprocess
 import tarfile
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.request import Request, build_opener, HTTPRedirectHandler, urlopen
 
@@ -16,7 +17,7 @@ from .build import validate_evidence, version_for, pin_args
 from .models import commit_sha, validate_triage
 from .repair import incident_context
 from .scope import check_worktree, _tree
-from ..spec import read_spec, resolve_features
+from ..spec import read_spec, resolve_features, load_recipe, validate_repair_declaration
 from ..port import manifest_for, _policy_script
 from ..versions import ROOT
 from ..markdown import render_template
@@ -89,7 +90,9 @@ def candidate_identity(report: dict, yaml: str, output: Path, *, require_indepen
             raise ValueError("Missing or invalid candidate report field: " + key)
     if require_independent:
         origin = manifest.get("verification_origin")
-        if (not isinstance(origin, dict) or set(origin) != {"kind", "run_id", "run_attempt"}
+        if (not isinstance(origin, dict) or set(origin) not in (
+                    {"kind", "run_id", "run_attempt"}, {"kind", "run_id", "run_attempt", "execution_boundary"})
+                or origin.get("execution_boundary", "windows_low_integrity_job") != "windows_low_integrity_job"
                 or origin["kind"] != "isolated_runner" or any(type(origin[k]) is not int or origin[k] < 1
                                                                for k in ("run_id", "run_attempt"))):
             raise ValueError("Missing isolated Runner verification provenance")
@@ -102,7 +105,9 @@ def candidate_identity(report: dict, yaml: str, output: Path, *, require_indepen
     evidence = manifest.get("validation")
     try:
         data = incident_context(report, yaml)
-        validate_evidence(evidence, data)
+        # Source-specific module checks use the exact replayed baseline,
+        # not whatever version happens to exist in the current main checkout.
+        validate_evidence(evidence, {k: v for k, v in data.items() if k != "target_yaml"})
     except KeyError as exc:
         raise ValueError("Missing incident build-plan evidence") from exc
     if not patch.startswith(("From " + evidence["candidate"] + " ").encode("ascii")):
@@ -330,6 +335,113 @@ def write_record(output: Path, record: dict) -> None:
     (output / "audit-report.md").write_text(markdown + "\n", encoding="utf-8")
 
 
+def check_source_patches(after: Path, paths: list[str]) -> None:
+    """Parse newly added upstream patches without applying or executing them."""
+    for relative in paths:
+        if not relative.startswith("patches/"):
+            continue
+        patch = after / relative
+        text = bounded(patch, MAX_PATCH).decode("utf-8")
+        if re.search(r"(?m)^(?:GIT binary patch|Binary files .* differ|(?:new file|deleted file|old|new) mode (?!100644$))", text):
+            raise ValueError("Unsafe binary or non-regular upstream patch")
+        # Git's parser handles both plain unified diffs and git-format patches.
+        result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "apply",
+                                 "--numstat", "-z", str(patch.resolve())],
+                                cwd=after, capture_output=True, check=True)
+        entries = result.stdout.split(b"\0")
+        if not entries or entries[-1] != b"" or len(entries) < 2:
+            raise ValueError("Source patch contains no textual changes")
+        for entry in entries[:-1]:
+            fields = entry.decode("utf-8").split("\t", 2)
+            if len(fields) != 3 or not fields[0].isdigit() or not fields[1].isdigit():
+                raise ValueError("Unexpected source patch change")
+            path = fields[2]
+            if (not path or "\\" in path or ":" in path or any(ord(c) < 32 for c in path)
+                    or any(part.lower() in ("", ".", "..", ".git") for part in path.split("/"))):
+                raise ValueError("Unsafe upstream patch path")
+
+
+def check_contract(yaml: str, before: Path, after: Path, data: dict) -> tuple[dict, dict]:
+    """Deterministic semantic gate using only trusted recipe and policy code."""
+    validate_repair_declaration(load_recipe(after / "ffmpeg" / (yaml + ".yaml")))
+    original, _ = read_spec(yaml, directory=before / "ffmpeg")
+    modified, _ = read_spec(yaml, directory=after / "ffmpeg")
+    version = version_for(data)
+    old_graph, new_graph = resolve_features(original, version), resolve_features(modified, version)
+    if (manifest_for(original, old_graph, version) != manifest_for(modified, new_graph, version)
+            or _policy_script(old_graph) != _policy_script(new_graph)):
+        raise ValueError("Candidate changes dependency/feature/license contract")
+    return original, modified
+
+
+@contextmanager
+def checked_candidate(report: dict, yaml: str, binding: dict, manifest: dict, patch: bytes,
+                      *, root: Path = ROOT):
+    """Replay inert bytes under trusted code, before any candidate execution."""
+    base = binding["base_sha"]
+    git(root, "fetch", "origin", base)
+    with tempfile.TemporaryDirectory(prefix="ffbuild-static-audit-") as temp:
+        scratch = Path(temp)
+        before, after = scratch / "baseline", scratch / "candidate"
+        _tree(root, base, before)
+        git(root, "worktree", "add", "--detach", str(after), base)
+        try:
+            patch_file = scratch / "candidate.patch"
+            patch_file.write_bytes(patch)
+            git(after, "apply", "--index", "--check", str(patch_file))
+            git(after, "apply", "--index", str(patch_file))
+            git(after, "diff", "--cached", "--check")
+            if git(after, "write-tree") != binding["candidate_tree"]:
+                raise ValueError("Candidate tree differs from declared identity")
+            if set(check_worktree(yaml, base, after)) != set(manifest["paths"]):
+                raise ValueError("Candidate paths differ from manifest")
+            check_source_patches(after, manifest["paths"])
+            data = incident_context(report, yaml)
+            original, modified = check_contract(yaml, before, after, data)
+            validate_evidence(manifest["validation"], data, configuration=original)
+            yield before, after, scratch, original, modified, data
+        finally:
+            git(root, "worktree", "remove", "--force", str(after))
+
+
+def static_check(report: dict, yaml: str, directory: Path, *, root: Path = ROOT,
+                 require_independent: bool = False) -> bool:
+    binding, manifest, patch = candidate_identity(report, yaml, directory,
+                                                   require_independent=require_independent)
+    if patch is None:
+        return False
+    with checked_candidate(report, yaml, binding, manifest, patch, root=root):
+        return True
+
+
+def require_static_binding(binding: dict) -> None:
+    """Check the independent static job's output, not a repair-supplied receipt."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    if os.environ.get("GITHUB_JOB") not in ("verify", "audit", "deliver"):
+        return
+    raw = os.environ.get("FFBUILD_STATIC_BINDING")
+    if not raw or json.loads(raw) != binding:
+        raise ValueError("Candidate differs from independent static audit identity")
+
+
+def require_same_proposal(report: dict, yaml: str, proposal: Path, verified: Path) -> None:
+    original, original_manifest, patch = candidate_identity(report, yaml, proposal, require_independent=False)
+    actual, actual_manifest, verified_patch = candidate_identity(report, yaml, verified)
+    fields = set(original_manifest) | set(actual_manifest)
+    if any(original_manifest.get(k) != actual_manifest.get(k)
+           for k in fields - {"validation", "verification_origin"}):
+        raise ValueError("Verifier changed original proposal metadata")
+    # Verify regenerates evidence, never candidate bytes or identity.
+    require_static_binding(original)
+    if (patch is not None and os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("GITHUB_JOB") in ("audit", "deliver")
+            and actual_manifest.get("verification_origin", {}).get("execution_boundary") != "windows_low_integrity_job"):
+        raise ValueError("Verifier did not establish the required execution boundary")
+    if (patch != verified_patch or any(original[k] != actual[k] for k in original if k != "manifest_sha256")):
+        raise ValueError("Verifier changed the candidate that passed the static gate")
+
+
 def audit(report: dict, yaml: str, candidate: Path, output: Path, *, root: Path = ROOT) -> None:
     if not report.get("trusted_repair_source"):
         raise ValueError("Untrusted source cannot enter audit")
@@ -340,46 +452,22 @@ def audit(report: dict, yaml: str, candidate: Path, output: Path, *, root: Path 
         write_record(output, {"schema": 1, "binding": binding, "decision": "not_applicable"})
         return
     config = api_config(audit=True)
-    data = incident_context(report, yaml)
     base = binding["base_sha"]
-    # Read exact failed baseline. Never import, build, or execute its code.
-    git(root, "fetch", "origin", base)
-    with tempfile.TemporaryDirectory(prefix="ffbuild-audit-") as temp:
-        scratch = Path(temp)
-        before, after = scratch / "baseline", scratch / "candidate"
-        _tree(root, base, before)
-        git(root, "worktree", "add", "--detach", str(after), base)
-        try:
-            git(after, "apply", "--index", "--check", str((candidate / "repair.patch").resolve()))
-            git(after, "apply", "--index", str((candidate / "repair.patch").resolve()))
-            git(after, "diff", "--cached", "--check")
-            if git(after, "write-tree") != binding["candidate_tree"]:
-                raise ValueError("Audit candidate tree differs from native verification")
-            if set(check_worktree(yaml, base, after)) != set(manifest["paths"]):
-                raise ValueError("Audit candidate paths differ from manifest")
-            original, _ = read_spec(yaml, directory=before / "ffmpeg")
-            modified, _ = read_spec(yaml, directory=after / "ffmpeg")
-            version = version_for(data)
-            old_graph, new_graph = resolve_features(original, version), resolve_features(modified, version)
-            if (manifest_for(original, old_graph, version) != manifest_for(modified, new_graph, version)
-                    or _policy_script(old_graph) != _policy_script(new_graph)):
-                raise ValueError("Candidate changes dependency/feature/license contract")
-            pin = pin_args(data)
-            source = {"ref": pin.get("ref") or original["source"]["ref"].replace("${VERSION}", yaml),
-                      "sha512": pin.get("sha512") or original["source"]["sha512"]}
-            incident = validate_triage(report, yaml)
-            prompt = json.dumps({"target": yaml, "source": source, "failure_evidence": [
-                {"job_id": j["job_id"], "diagnostic": j.get("diagnostic"), "build_plan": j.get("build_plan")}
-                for j in incident.jobs], "native_validation": manifest["validation"],
-                "root_cause_hypothesis": manifest.get("root_cause_hypothesis"),
-                "repair_rationale": manifest["repair_rationale"],
-                "verification_origin": manifest["verification_origin"],
-                "baseline_config": original, "candidate_config": modified,
-                "patch": patch.decode("utf-8")}, ensure_ascii=False)
-            if len(prompt.encode("utf-8")) > 1024 * 1024:
-                raise ValueError("Audit input exceeds limit")
-            verdict, response_id = review(config, prompt, Context(before, after, source, scratch, base, root))
-            write_record(output, {"schema": 1, "binding": binding, "model": config.model,
-                                  "response_id": response_id, "decision": verdict["decision"], "verdict": verdict})
-        finally:
-            git(root, "worktree", "remove", "--force", str(after))
+    with checked_candidate(report, yaml, binding, manifest, patch, root=root) as (before, after, scratch, original, modified, data):
+        pin = pin_args(data)
+        source = {"ref": pin.get("ref") or original["source"]["ref"].replace("${VERSION}", yaml),
+                  "sha512": pin.get("sha512") or original["source"]["sha512"]}
+        incident = validate_triage(report, yaml)
+        prompt = json.dumps({"target": yaml, "source": source, "failure_evidence": [
+            {"job_id": j["job_id"], "diagnostic": j.get("diagnostic"), "build_plan": j.get("build_plan")}
+            for j in incident.jobs], "native_validation": manifest["validation"],
+            "root_cause_hypothesis": manifest.get("root_cause_hypothesis"),
+            "repair_rationale": manifest["repair_rationale"],
+            "verification_origin": manifest["verification_origin"],
+            "baseline_config": original, "candidate_config": modified,
+            "patch": patch.decode("utf-8")}, ensure_ascii=False)
+        if len(prompt.encode("utf-8")) > 1024 * 1024:
+            raise ValueError("Audit input exceeds limit")
+        verdict, response_id = review(config, prompt, Context(before, after, source, scratch, base, root))
+        write_record(output, {"schema": 1, "binding": binding, "model": config.model,
+                              "response_id": response_id, "decision": verdict["decision"], "verdict": verdict})

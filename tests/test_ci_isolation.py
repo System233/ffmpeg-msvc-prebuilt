@@ -25,11 +25,13 @@ class IsolatedE2ETests(unittest.TestCase):
         dispatch = nested["on"]["workflow_dispatch"]["inputs"]
         # Manual validation is explicit, non-publishing, and defaults off.
         # It must not expose the reusable workflow's publication bypasses.
-        self.assertEqual({"yaml", "dry_run", "target_arch", "target_license"}, set(dispatch))
+        self.assertEqual({"yaml", "dry_run", "target_arch", "target_license", "force", "automatic"}, set(dispatch))
         self.assertEqual("false", dispatch["dry_run"]["default"])
         self.assertNotIn("skip_release", dispatch)
         self.assertNotIn("skip_publish", dispatch)
-        self.assertNotIn("force", dispatch)
+        self.assertEqual("false", dispatch["force"]["default"])
+        self.assertEqual("", dispatch["automatic"]["default"])
+        self.assertNotIn("!inputs.force", nested["jobs"]["publish"]["if"])
         self.assertIn("!inputs.dry_run", nested["jobs"]["publish"]["if"])
         self.assertNotIn("workflow_dispatch", primary["on"])
         self.assertEqual("true", primary["jobs"]["build"]["with"]["skip_publish"])

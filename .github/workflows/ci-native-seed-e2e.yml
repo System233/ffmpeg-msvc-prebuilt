@@ -14,6 +14,25 @@ concurrency:
   queue: max
 
 jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python
+      - run: python -m ffbuild validate
+      - run: python -m unittest discover -s tests
+
+  verify-windows-boundary:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python
+      - run: python -m unittest discover -s tests -p 'test_autoheal_boundary.py'
+
   select:
     runs-on: ubuntu-latest
     outputs:
@@ -31,7 +50,7 @@ jobs:
           test "$GITHUB_REF" = refs/heads/ci/native-seed-e2e-20261128
           test "$GITHUB_EVENT_NAME" = push
           echo 'production=false' >> "$GITHUB_OUTPUT"
-          echo 'version=9.1' >> "$GITHUB_OUTPUT"
+          echo 'version=8.1.3' >> "$GITHUB_OUTPUT"
           echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
           echo 'ref=' >> "$GITHUB_OUTPUT"
           echo 'commit=' >> "$GITHUB_OUTPUT"
@@ -70,7 +89,7 @@ jobs:
           FFBUILD_REF: ${{ needs.select.outputs.ref }}
           FFBUILD_COMMIT: ${{ needs.select.outputs.commit }}
           FFBUILD_SHA512: ${{ needs.select.outputs.sha512 }}
-          FFBUILD_TARGET_ARCH: 'x86-windows'
+          FFBUILD_TARGET_ARCH: ''
           FFBUILD_TARGET_LICENSE: ''
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}

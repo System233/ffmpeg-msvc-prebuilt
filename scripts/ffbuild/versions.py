@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -21,19 +22,33 @@ TRIPLETS = tuple(sorted(PE_MACHINE))
 LICENSE_PROFILES = ("lgpl", "gpl", "nonfree")
 
 
+def verification_source_root() -> Path:
+    """Location reserved for the failed-source data in independent Verify."""
+    if os.environ.get("GITHUB_JOB") == "verify" and os.environ.get("GITHUB_ACTIONS") == "true":
+        return Path(os.environ["FFBUILD_REPAIR_DIR"]).resolve() / "candidate-source"
+    return ROOT
+
+
+def source_root() -> Path:
+    """Before preparation, inspection uses the trusted checkout."""
+    candidate = verification_source_root()
+    return candidate if candidate.is_dir() else ROOT
+
+
 def versions() -> list[str]:
     return sorted(
-        (p.stem for p in (ROOT / "ffmpeg").glob("*.yaml") if p.stem not in {"base", "master"}),
+        (p.stem for p in (source_root() / "ffmpeg").glob("*.yaml") if p.stem not in {"base", "master"}),
         key=lambda s: tuple(int(x) for x in s.split(".")),
     )
 
 
 def config(name: str) -> dict[str, Any]:
-    return read_spec(name)[0]
+    return read_spec(name, directory=source_root() / "ffmpeg")[0]
 
 
 def spec_files(name: str) -> set[str]:
-    return {path.relative_to(ROOT).as_posix() for path in read_spec(name)[1]}
+    root = source_root()
+    return {path.relative_to(root).as_posix() for path in read_spec(name, directory=root / "ffmpeg")[1]}
 
 
 def has_source(name: str) -> bool:
@@ -52,12 +67,29 @@ def latest_per_family(items: list[str]) -> list[str]:
     return [latest[key] for key in sorted(latest, key=lambda s: tuple(map(int, s.split("."))))]
 
 
+def maintained_versions(items: list[str]) -> list[str]:
+    """Latest release in every major, plus latest release of every LTS line."""
+    from .identity import is_lts
+    latest = {}
+    for version in items:
+        if not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", version):
+            continue
+        number = tuple(map(int, version.split(".")))
+        number += (0,) * (3 - len(number))
+        key = number[0]
+        if key not in latest or number > latest[key][0]:
+            latest[key] = (number, version)
+    selected = {value[1] for value in latest.values()}
+    selected.update(latest_per_family([v for v in items if is_lts(v)]))
+    return sorted(selected, key=lambda v: tuple(map(int, v.split("."))))
+
+
 def generate(name: str, *, ref: str | None = None, sha512: str | None = None,
              source_version: str | None = None,
              output: Path | None = None) -> Path:
     return generate_port(name, destination=output or GENERATED_PORTS,
                          source_version=source_version, ref=ref or "",
-                         sha512=sha512 or "")
+                         sha512=sha512 or "", source_root=source_root())
 
 
 def generate_all(*, output: Path | None = None, master: dict[str, str] | None = None) -> list[Path]:
