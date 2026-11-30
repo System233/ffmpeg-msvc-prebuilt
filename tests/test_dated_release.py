@@ -57,6 +57,15 @@ def package_variant(variant, output):
 
 class DatedPublication(unittest.TestCase):
     def test_production_tag_only_after_verified_complete_batch(self):
+        self._verified_production_batch("workflow_dispatch", "Build Release")
+
+    def test_build_all_push_publishes_verified_complete_batch(self):
+        self._verified_production_batch("push", "Build All")
+
+    def test_build_all_dispatch_publishes_verified_complete_batch(self):
+        self._verified_production_batch("workflow_dispatch", "Build All")
+
+    def _verified_production_batch(self, event_name, workflow):
         from ffbuild.native_abi import build_requests
         from ffbuild import release_trigger
         day = "2026-11-25"
@@ -90,7 +99,8 @@ class DatedPublication(unittest.TestCase):
             plan.write_text(json.dumps({"schema":3,"jobs":rows,"reuse":[],"request":request}),encoding="utf-8")
             env = {"FFBUILD_PUBLISH":"true","FFBUILD_PUBLISH_VERSION":"9.1",
                    "FFBUILD_PUBLISH_DATE":day,"GITHUB_REF":"refs/heads/main",
-                   "GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_SHA":commit,
+                   "GITHUB_EVENT_NAME":event_name,"GITHUB_WORKFLOW":workflow,"GITHUB_SHA":commit,
+                   "FFBUILD_AUTOMATIC":commit if workflow == "Build All" else "",
                    "GH_TOKEN":"mock","GITHUB_REPOSITORY":"test/repo"}
             actions=[]
             def verified(*args,**kwargs):
@@ -113,8 +123,8 @@ class DatedPublication(unittest.TestCase):
                   patch.object(release_trigger,"publication_tag_candidate",side_effect=allocate) as alloc,
                   patch.object(release_trigger,"write_publication_tag",side_effect=write) as create,
                   patch("ffbuild.publication._release_api",return_value=None),
-                  patch("ffbuild.publication._release_assets",side_effect=release),
-                  patch("ffbuild.publication._push_data")):
+                  patch("ffbuild.publication._release_assets",side_effect=release) as upload,
+                  patch("ffbuild.publication._push_data") as push_data):
                 file = next(out.glob("*.var.yaml"))
                 text = file.read_bytes()
                 file.unlink()
@@ -123,17 +133,40 @@ class DatedPublication(unittest.TestCase):
                 alloc.assert_not_called()
                 create.assert_not_called()
                 file.write_bytes(text)
+                if workflow == "Build All":
+                    if event_name == "push":
+                        for change in (
+                            {"GITHUB_WORKFLOW":"Build Release"},
+                            {"FFBUILD_AUTOMATIC":""},
+                            {"FFBUILD_AUTOMATIC":"b"*40},
+                            {"GITHUB_REF":"refs/heads/feature"},
+                            {"GITHUB_REF":"refs/tags/ffmpeg-9.1"},
+                            {"GITHUB_EVENT_NAME":"pull_request"},
+                            {"GITHUB_SHA":"b"*40,"FFBUILD_AUTOMATIC":"b"*40},
+                        ):
+                            with self.subTest(change=change), patch.dict(os.environ,change):
+                                with self.assertRaisesRegex(ValueError,"Publication differs"):
+                                    publish(artifacts_dir=out,data_dir=data,expected_plan=plan)
+                                alloc.assert_not_called()
+                                create.assert_not_called()
+                                upload.assert_not_called()
+                                push_data.assert_not_called()
+                    actions.clear()
+                    with patch.object(release_trigger,"automatic_publication_allowed",return_value=False) as allowed:
+                        self.assertEqual([],publish(artifacts_dir=out,data_dir=data,expected_plan=plan))
+                        allowed.assert_called_once_with("9.1",commit)
+                        alloc.assert_not_called()
+                        create.assert_not_called()
+                        upload.assert_not_called()
+                        push_data.assert_not_called()
+                        self.assertEqual([],catalog.manifest(data)["releases"])
                 actions.clear()
-                with (patch.dict(os.environ,{"FFBUILD_AUTOMATIC":commit}),
-                      patch.object(release_trigger,"automatic_publication_allowed",return_value=False) as allowed):
-                    self.assertEqual([],publish(artifacts_dir=out,data_dir=data,expected_plan=plan))
-                    allowed.assert_called_once_with("9.1",commit)
-                    alloc.assert_not_called()
-                    create.assert_not_called()
-                    self.assertEqual([],catalog.manifest(data)["releases"])
-                actions.clear()
-                self.assertEqual(["ffmpeg-9.1-261125R2"],
-                    publish(artifacts_dir=out,data_dir=data,expected_plan=plan))
+                with patch.object(release_trigger,"automatic_publication_allowed",return_value=True) as allowed:
+                    self.assertEqual(["ffmpeg-9.1-261125R2"],
+                        publish(artifacts_dir=out,data_dir=data,expected_plan=plan))
+                    allowed.assert_called_once_with("9.1",env["FFBUILD_AUTOMATIC"])
+                upload.assert_called_once()
+                push_data.assert_called_once()
                 create.assert_called_once()
                 self.assertEqual(["allocate","tag","release"],actions[-3:])
                 shard = catalog.load_shard(data,"releases","9.1")

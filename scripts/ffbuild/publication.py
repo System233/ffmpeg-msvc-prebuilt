@@ -508,8 +508,14 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
         from .release_trigger import snapshot
         from .identity import public_version
         request = plan.get("request") if expected_plan is not None else None
+        event_name = os.environ.get("GITHUB_EVENT_NAME")
+        # Reusable version workflows inherit the Build All caller's event.
+        # Only its source-bound automatic mode may publish a main push.
+        automatic_push = (event_name == "push" and
+                          os.environ.get("GITHUB_WORKFLOW") == "Build All" and
+                          os.environ.get("FFBUILD_AUTOMATIC", "") == os.environ.get("GITHUB_SHA"))
         if (os.environ.get("GITHUB_REF") != "refs/heads/main" or
-                os.environ.get("GITHUB_EVENT_NAME") not in ("workflow_dispatch", "schedule") or
+                (event_name not in ("workflow_dispatch", "schedule") and not automatic_push) or
                 not request or request.get("production") is not True or
                 request.get("yaml") != os.environ.get("FFBUILD_PUBLISH_VERSION") or
                 request.get("date") != os.environ.get("FFBUILD_PUBLISH_DATE") or
