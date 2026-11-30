@@ -16,7 +16,6 @@ jobs:
     runs-on: windows-2022
     outputs:
       version: ${{ steps.scope.outputs.version }}
-      master: ${{ steps.master.outputs.changed }}
     steps:
       # The guard must be loaded from the trusted base, never the PR.
       - uses: actions/checkout@v6
@@ -45,10 +44,6 @@ jobs:
       - uses: ./.github/actions/setup-python
       - run: python -m ffbuild validate
       - run: python -m unittest discover -s tests
-      - name: Check Master recipe change
-        id: master
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        run: python -m ffbuild.release_trigger master-recipe
 
   build:
     needs: validate
@@ -62,17 +57,6 @@ jobs:
       dry_run: true
       force: true
       skip_publish: true
-
-  master:
-    needs: validate
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.validate.outputs.master == 'true' }}
-    uses: ./.github/workflows/build-release.yml
-    permissions:
-      contents: read
-      actions: read
-    with:
-      yaml: master
-    secrets: inherit
 
   dispatch:
     needs: validate
@@ -88,13 +72,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-python
-      - name: Dispatch maintained stable versions
+      - name: Dispatch maintained versions
         env:
           GH_TOKEN: ${{ github.token }}
         run: python -m ffbuild.release_trigger dispatch-maintained
 
   all-checks-passed:
-    needs: [validate, build, dispatch, master]
+    needs: [validate, build, dispatch]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -104,19 +88,12 @@ jobs:
           BUILD_RESULT: ${{ needs.build.result }}
           VERSION: ${{ needs.validate.outputs.version }}
           DISPATCH_RESULT: ${{ needs.dispatch.result }}
-          MASTER_RESULT: ${{ needs.master.result }}
-          MASTER_CHANGED: ${{ needs.validate.outputs.master }}
         run: |
           test "$VALIDATE_RESULT" = success
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             test "$DISPATCH_RESULT" = success
           else
             test "$DISPATCH_RESULT" = skipped
-          fi
-          if [[ "$MASTER_CHANGED" == true ]]; then
-            test "$MASTER_RESULT" = success
-          else
-            test "$MASTER_RESULT" = skipped
           fi
           if [[ -n "$VERSION" ]]; then
             test "$BUILD_RESULT" = success

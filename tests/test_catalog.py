@@ -186,6 +186,29 @@ class CatalogTests(unittest.TestCase):
             self.assertIsNone(state.find_abi(old["version"], old["triplet"], old["abi_hash"],
                                              channel="master", source_commit="b" * 40))
 
+    def test_master_recipe_abi_tracks_latest_successful_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            old=record("9.2-dev-42-gabcdef","2026-12-30",channel="master",commit="a"*40)
+            slot=(old["triplet"],old["linkage"],old["license"])
+            wanted={slot:"e"*64}
+            catalog.register_release(root,[old])
+            state=PublishedState(directory=root)
+            self.assertFalse(state.master_recipe_matches(wanted))
+            new=dict(old,publication_date="2026-12-31",recipe_abi="e"*64)
+            catalog.register_release(root,[new])
+            state.refresh()
+            self.assertTrue(state.master_recipe_matches(wanted))
+            self.assertFalse(state.master_recipe_matches({slot:"f"*64}))
+            self.assertFalse(state.master_recipe_matches(dict(wanted,invalid="a"*64)))
+            latest=state.latest_release({"yaml":"master","version":old["version"]})
+            self.assertEqual("e"*64,latest["variants"][0]["recipe_abi"])
+            self.assertEqual(old["abi_hash"],latest["variants"][0]["abi_hash"])
+            with self.assertRaisesRegex(ValueError,"Master recipe ABI"):
+                catalog.release_from_records([dict(record(),recipe_abi="e"*64)])
+            with self.assertRaisesRegex(ValueError,"Master recipe ABI"):
+                catalog.release_from_records([dict(new,recipe_abi="invalid")])
+
     def test_old_yaml_layout_is_rejected_without_conversion(self):
         with tempfile.TemporaryDirectory() as tmp:
             source=Path(tmp)

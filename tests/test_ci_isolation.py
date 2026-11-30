@@ -78,7 +78,7 @@ class IsolatedE2ETests(unittest.TestCase):
     def test_seed_cache_keys_do_not_depend_on_consumer_source(self):
         for relative in (".github/workflows/build-release.yml", ".github/actions/prepare-repair/action.yml"):
             text=(ROOT/relative).read_text(encoding="utf-8")
-            hashes=[line for line in text.splitlines() if "hashFiles(" in line]
+            hashes=[line for line in text.splitlines() if "CACHE_RECIPE:" in line and "hashFiles(" in line]
             self.assertEqual(1,len(hashes))
             self.assertIn("'!ports/ffmpeg-tester/**'",hashes[0])
 

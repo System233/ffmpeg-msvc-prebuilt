@@ -89,5 +89,15 @@ class PublishedState:
         self._catalog_lookup(name)
         return self._latest[name]
 
+    def master_recipe_matches(self, current: dict[tuple[str, str, str], str]) -> bool:
+        """Compare the complete normalized native ABI matrix of the latest publication."""
+        self._catalog_lookup("master")
+        latest = self._latest["master"]
+        if not latest or not current:
+            return False
+        previous = {(r["triplet"], r["linkage"], r["license"]): r.get("recipe_abi")
+                    for r in latest["variants"] if r.get("package_format") == PACKAGE_FORMAT_VERSION}
+        return previous == current
+
     def abi_exists(self, version: str, triplet: str, abi_hash: str) -> bool:
         return self.find_abi(version, triplet, abi_hash) is not None

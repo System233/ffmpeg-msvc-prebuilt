@@ -122,31 +122,34 @@ class TriggerTests(unittest.TestCase):
               patch.object(trigger,"main_head",return_value=SHA),
               patch.object(subprocess,"run") as dispatch):
             result=trigger.dispatch_maintained(payload,env)
-            self.assertEqual(["3.4.14","4.4.8","5.1.10","6.1.6","7.1.5","8.1.3","9.1"],result)
+            self.assertEqual(["3.4.14","4.4.8","5.1.10","6.1.6","7.1.5","8.1.3","9.1","master"],result)
             self.assertEqual(len(result),dispatch.call_count)
             for call, version in zip(dispatch.call_args_list,result):
                 self.assertEqual(["gh","workflow","run","build-release.yml","--ref","main","-f",f"yaml={version}","-f",f"automatic={SHA}"],call.args[0])
         with self.assertRaises(ValueError):
             trigger.dispatch_maintained(payload,dict(env,GITHUB_REF="refs/heads/feature"))
 
-    def test_master_recipe_push_pins_validated_checkout(self):
-        env={"GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"push",
-             "GITHUB_WORKFLOW":"Build All FFmpeg Versions","TARGET_VERSION":"master","GITHUB_SHA":SHA}
-        payload={"before":"b"*40,"after":SHA}
-        pin={"ref":"n9.1-123-gabcdef0","commit":"b"*40,"sha512":"c"*128}
+    def test_automatic_master_defers_source_lookup_until_native_abi_scan(self):
+        env={"GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch",
+             "TARGET_VERSION":"master","GITHUB_SHA":SHA,"AUTOMATIC":SHA}
+        payload={"inputs":{"yaml":"master","automatic":SHA}}
+        pin={"version":"master","date":"2026-11-25","production":"true",
+             "ref":"n9.1-123-gabcdef0","commit":"b"*40,"sha512":"c"*128}
         with (patch.object(trigger,"git",return_value=SHA),patch.object(subprocess,"run"),
-              patch.object(trigger,"master_recipe_changed",return_value=True),
-              patch("ffbuild.master.master_metadata",return_value=pin) as upstream):
-            self.assertEqual("true",trigger.build_gate(payload,env)["production"])
-            upstream.assert_called_once()
+              patch.object(trigger,"main_head",return_value=SHA),
+              patch("ffbuild.master.master_metadata") as upstream,
+              patch.object(trigger,"prior_source_pin",return_value=None) as prior):
+            selected=trigger.build_gate(payload,env)
+            self.assertEqual("true",selected["production"])
+            self.assertEqual(("","",""),tuple(selected[k] for k in ("ref","commit","sha512")))
+            upstream.assert_not_called()
+            prior.return_value=pin
+            self.assertEqual(pin,trigger.build_gate(payload,env))
+            upstream.assert_not_called()
             with self.assertRaises(ValueError):
-                trigger.build_gate(payload,dict(env,GITHUB_WORKFLOW="Unrelated"))
-            with self.assertRaises(ValueError):
-                trigger.build_gate({"inputs":{"yaml":"master","automatic":SHA}},
-                                   dict(env,GITHUB_EVENT_NAME="workflow_dispatch",AUTOMATIC=SHA))
-        with patch.object(trigger,"master_recipe_changed",return_value=False):
-            with self.assertRaises(ValueError):
-                trigger.build_gate(payload,env)
+                trigger.build_gate({},dict(env,GITHUB_EVENT_NAME="push",AUTOMATIC=""))
+            with patch.object(trigger,"main_head",return_value="b"*40):
+                self.assertEqual("",trigger.build_gate(payload,env)["version"])
 
     def test_automatic_publication_skips_superseded_only(self):
         with (patch.object(trigger,"main_head",return_value=SHA),
@@ -326,22 +329,10 @@ class ScopeGitTests(unittest.TestCase):
         shared=self.commit()
         self.assertTrue(version_recipe_changed("8.1.3",master_head,shared,self.root))
 
-    def test_master_trigger_uses_effective_recipe_in_real_git(self):
+    def test_maintained_release_selection_reads_exact_git_tree(self):
         import contextlib
         self.write("ffmpeg/8.1.2.yaml",self.config("8.1.2",build={"options":"stable fix"}))
         stable=self.commit()
-        self.write("ffmpeg/master.yaml",{"extends":"base","source":self.MASTER_SOURCE,"build":{"options":"master fix"}})
-        master=self.commit()
-        def changed(before,after):
-            self.git("checkout","--detach",after)
-            env={"GITHUB_EVENT_NAME":"push","GITHUB_REF":"refs/heads/main","GITHUB_SHA":after}
-            with contextlib.chdir(self.root):
-                return trigger.master_recipe_changed({"before":before,"after":after},env)
-        self.assertFalse(changed(self.base,stable))
-        self.assertTrue(changed(stable,master))
-        self.write("ports/lame/portfile.cmake", "# dependency recipe change")
-        dependency=self.commit()
-        self.assertTrue(changed(master,dependency))
         with contextlib.chdir(self.root):
             self.assertEqual(["8.1.3"],trigger.maintained_stable_versions(stable))
 

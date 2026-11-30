@@ -454,6 +454,8 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
             for field in ("triplet", "features", "license", "linkage"):
                 if field in job and job[field] != record.get(field):
                     raise ValueError(f"Build Plan and artifact disagree on {field}: {job['id']}")
+            if job.get("recipe_abi") != record.get("recipe_abi"):
+                raise ValueError("Build Plan and artifact disagree on Master recipe ABI")
             if job.get("package") and job["package"] != record.get("package_spec"):
                 raise ValueError(f"Build Plan and artifact disagree on package spec: {job['id']}")
             if job.get("release_date"):
@@ -470,8 +472,11 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
             job, source = entry["job"], entry["record"]
             _check_reuse(job, source)
             # Original archive name/date and SHA remain unchanged.
-            reused.append((source, dict(release_index(source), publication_date=job["release_date"],
-                                        expected_variants=job.get("expected_variants", 0))))
+            target = dict(release_index(source), publication_date=job["release_date"],
+                          expected_variants=job.get("expected_variants", 0))
+            if "recipe_abi" in job:
+                target["recipe_abi"] = job["recipe_abi"]
+            reused.append((source, target))
 
     groups: dict[str, list[dict]] = {}
     for record in [*records.values(), *(target for _, target in reused)]:
@@ -504,15 +509,13 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
         from .identity import public_version
         request = plan.get("request") if expected_plan is not None else None
         if (os.environ.get("GITHUB_REF") != "refs/heads/main" or
-                os.environ.get("GITHUB_EVENT_NAME") not in ("workflow_dispatch", "schedule", "push") or
+                os.environ.get("GITHUB_EVENT_NAME") not in ("workflow_dispatch", "schedule") or
                 not request or request.get("production") is not True or
                 request.get("yaml") != os.environ.get("FFBUILD_PUBLISH_VERSION") or
                 request.get("date") != os.environ.get("FFBUILD_PUBLISH_DATE") or
                 commit_sha(request.get("repository_commit")) != commit_sha(os.environ.get("GITHUB_SHA")) or
                 len(groups) != 1):
             raise ValueError("Publication differs from verified production request")
-        if os.environ.get("GITHUB_EVENT_NAME") == "push" and (request["yaml"] != "master" or os.environ.get("GITHUB_WORKFLOW") != "Build All FFmpeg Versions"):
-            raise ValueError("Only validated Master recipe pushes may publish")
         group = next(iter(groups.values()))
         from .native_abi import build_requests
         expected_rows, blocked = build_requests(version=request["yaml"],

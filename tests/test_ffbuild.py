@@ -243,11 +243,113 @@ class PackageCliTests(unittest.TestCase):
         from ffbuild.cli import build_parser
 
         commands = next(action for action in build_parser()._actions if action.dest == "command")
-        self.assertEqual({"scan", "generate", "prepare", "plan", "package", "publish", "validate", "autoheal", "recover-index", "refresh-lts"},
+        self.assertEqual({"scan", "generate", "gen", "prepare", "plan", "package", "publish", "validate", "autoheal", "recover-index", "refresh-lts"},
                          set(commands.choices))
         plan_options = commands.choices["plan"].format_help()
         self.assertNotIn("--licenses", plan_options)
         self.assertNotIn("--linkages", plan_options)
+
+    def test_generate_cli_defaults_and_alias(self):
+        from ffbuild.cli import main, build_parser
+        from ffbuild.versions import versions, has_source
+        with tempfile.TemporaryDirectory() as temp, mock.patch("ffbuild.master.master_metadata") as metadata:
+            output = Path(temp) / "ports"
+            main(["generate", "--output", str(output)])
+            expected = {"ffmpeg-" + v.replace(".", "-") for v in versions() if has_source(v)} | {"ffmpeg-master"}
+            self.assertEqual(expected, {p.name for p in output.iterdir()})
+            metadata.assert_not_called()
+            self.assertNotIn("--all", build_parser()._subparsers._group_actions[0].choices["generate"].format_help())
+
+    def test_generate_cli_selected_versions_preserve_others(self):
+        from ffbuild.cli import main
+        with tempfile.TemporaryDirectory() as temp, mock.patch("ffbuild.master.master_metadata") as metadata:
+            output = Path(temp) / "ports"
+            main(["gen", "4.4.8", "--output", str(output)])
+            main(["generate", "8.1.3", "9.1", "8.1.3", "--output", str(output)])
+            self.assertEqual({"ffmpeg-4-4-8", "ffmpeg-8-1-3", "ffmpeg-9-1"},
+                             {p.name for p in output.iterdir()})
+            metadata.assert_not_called()
+
+    def test_generate_cli_master_recipe_only(self):
+        from ffbuild.cli import main
+        from ffbuild.master import recipe_snapshot
+        with tempfile.TemporaryDirectory() as temp, mock.patch("ffbuild.master.master_metadata") as metadata:
+            output = Path(temp) / "ports"
+            main(["gen", "master", "9.1", "--output", str(output)])
+            metadata.assert_not_called()
+            self.assertEqual({"ffmpeg-master", "ffmpeg-9-1"}, {p.name for p in output.iterdir()})
+            port = output / "ffmpeg-master"
+            body = (port / "portfile.cmake").read_text(encoding="utf-8")
+            self.assertTrue(body.startswith('message(FATAL_ERROR "Recipe-only Master Port:'))
+            self.assertIn(recipe_snapshot()["commit"], body)
+            self.assertIn(recipe_snapshot()["sha512"], body)
+            before = {p.relative_to(port): p.read_bytes() for p in port.rglob("*") if p.is_file()}
+            main(["generate", "master", "--output", str(output)])
+            self.assertEqual(before, {p.relative_to(port): p.read_bytes() for p in port.rglob("*") if p.is_file()})
+
+    def test_removed_master_cli_options(self):
+        from ffbuild.cli import build_parser
+        parser = build_parser()
+        commands = next(action for action in parser._actions if action.dest == "command")
+        for command in ("generate", "gen", "scan"):
+            for flag in ("--include-master", "--describe", "--commit", "--sha512", "--master-snapshot-file"):
+                self.assertNotIn(flag, commands.choices[command].format_help())
+
+    def test_generate_cli_rejects_unknown_version(self):
+        from ffbuild.cli import main
+        with mock.patch("ffbuild.master.master_metadata") as metadata:
+            with self.assertRaises(ValueError):
+                main(["gen", "999.999"])
+            metadata.assert_not_called()
+
+    def test_scan_cli_default_history_and_explicit_versions(self):
+        from ffbuild.cli import main
+        from ffbuild.versions import versions, has_source, maintained_versions
+        available = [name for name in versions() if has_source(name)]
+        with tempfile.TemporaryDirectory() as temp, \
+             mock.patch("ffbuild.cli.select_targets", return_value=LGPL_STATIC), \
+             mock.patch("ffbuild.master.master_metadata") as master, \
+             mock.patch("ffbuild.native_abi.scan_native_abis", side_effect=lambda rows, **kw: rows):
+            output = Path(temp) / "scan.json"
+            for args, expected in (([], set(maintained_versions(available))),
+                                   (["--history"], set(available)),
+                                   (["8.1.3", "9.1", "8.1.3"], {"8.1.3", "9.1"})):
+                with self.subTest(args=args):
+                    main(["scan", *args, "--output", str(output), "--generated-root", str(Path(temp) / "ports")])
+                    result = json.loads(output.read_text(encoding="utf-8"))
+                    self.assertEqual(expected, {job["yaml"] for job in result["jobs"]})
+                    self.assertEqual(len(expected), len(result["jobs"]))
+            master.assert_not_called()
+
+    def test_scan_cli_master_recipe_is_not_buildable(self):
+        from ffbuild.cli import main
+        from ffbuild.master import recipe_snapshot
+        from ffbuild.planner import plan_native
+        pin = recipe_snapshot()
+        with tempfile.TemporaryDirectory() as temp, \
+             mock.patch("ffbuild.cli.select_targets", return_value=LGPL_STATIC), \
+             mock.patch("ffbuild.master.master_metadata") as master, \
+             mock.patch("ffbuild.native_abi.scan_native_abis",
+                        side_effect=lambda rows, **kw: [dict(row, id="fixture", abi_hash="a"*64) for row in rows]):
+            output = Path(temp) / "scan.json"
+            ports = Path(temp) / "ports"
+            main(["scan", "master", "9.1", "--generated-root", str(ports), "--output", str(output)])
+            scan = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual({"master", "9.1"}, {job["yaml"] for job in scan["jobs"]})
+            self.assertEqual(pin["commit"], next(job["source_ref"] for job in scan["jobs"] if job["yaml"] == "master"))
+            self.assertIn("Recipe-only Master Port", (ports / "ffmpeg-master/portfile.cmake").read_text())
+            with self.assertRaisesRegex(ValueError, "Recipe-only Master ABI"):
+                plan_native(scan, force=True)
+            master.assert_not_called()
+
+    def test_scan_cli_rejects_conflicting_scope(self):
+        from ffbuild.cli import main
+        with mock.patch("ffbuild.native_abi.scan_native_abis") as scan:
+            for argv in (["8.1.3", "--history"], ["9.1", "--upstream"],
+                         ["9.1", "--local"], ["9.1", "--job-env", "JOB"]):
+                with self.subTest(argv=argv), self.assertRaises(ValueError):
+                    main(["scan", *argv])
+            scan.assert_not_called()
 
     def test_package_cli_rejects_unplanned_feature_changes(self):
         from ffbuild.package import package_job

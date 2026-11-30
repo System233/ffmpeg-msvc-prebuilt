@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from ffbuild.versions import ROOT, generate_all
+from ffbuild.versions import ROOT, generate_ports
 
 
 def digest(path):
@@ -17,7 +17,7 @@ class PortBaseline(unittest.TestCase):
         fixture = json.loads((ROOT / "tests/fixtures/port-baseline.json").read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary)
-            generate_all(output=output, master=fixture["master_fixture"])
+            generate_ports(output=output, master=fixture["master_fixture"])
             unchanged = 0
             for name, row in fixture["versions"].items():
                 if "inputs" not in row:
