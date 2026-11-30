@@ -234,8 +234,11 @@ def deliver(report: dict, yaml: str, output: Path, audit_output: Path | None = N
     approved = read_approved_audit(identity, audit_output or Path("audit-output"))
     if report["source"].get("event") not in ("workflow_dispatch", "schedule", "push", "pull_request"):
         raise ValueError("Unsupported repair source event")
-    if report["source"].get("event") == "push" and (yaml != "master" or report["source"].get("run_name") != "Build All FFmpeg Versions"):
-        raise ValueError("Only Master recipe production pushes may be repaired")
+    if report["source"].get("event") == "push" and (
+            report["source"].get("run_name") not in ("Build All", "Build All FFmpeg Versions")
+            or (report["source"].get("run_name") == "Build All FFmpeg Versions" and yaml != "master")
+            or (report["source"].get("request") or {}).get("yaml") != yaml):
+        raise ValueError("Push repair does not match its production version")
     base = identity["base_sha"]
     verified_tree = identity["candidate_tree"]
     audit_report = AuditReport(int(os.environ.get("GITHUB_RUN_ID", "0")),

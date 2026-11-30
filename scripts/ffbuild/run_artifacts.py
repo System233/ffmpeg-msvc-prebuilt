@@ -26,17 +26,23 @@ def attempts(run_id: int, current: int, first: int = 1):
 
 
 def plan_artifact(run_id: int, current: int, artifacts: list[dict],
-                  *, expected: int | None = None) -> tuple[int, dict, list] | None:
-    """A newer plan job invalidates every artifact from its predecessor."""
+                  *, expected: int | None = None, version: str | None = None) -> tuple[int, dict, list] | None:
+    """Only a newer plan for the same version invalidates its predecessor."""
+    from .autoheal.models import version_name
+    if version is not None:
+        version = version_name(version)
+    leaf = "plan-" + version if version else "plan"
     history = list(attempts(run_id, current))
     producers = [(n, j) for n, _, jobs in history for j in jobs
-                 if j.get("name", "").split(" / ")[-1] == "plan"]
+                 if j.get("name", "").split(" / ")[-1] == leaf]
     if not producers:
         return None
     number, producer = producers[-1]
+    if sum(n == number for n, _ in producers) != 1:
+        raise ValueError("Ambiguous version plan producer")
     if producer.get("conclusion") != "success" or (expected is not None and expected != number):
         return None
-    matches = [a for a in artifacts if a.get("name") == f"ffbuild-plan-a{number}" and not a.get("expired")]
+    matches = [a for a in artifacts if a.get("name") == (f"ffbuild-plan-{version}-a{number}" if version else f"ffbuild-plan-a{number}") and not a.get("expired")]
     if len(matches) != 1:
         return None
     if str(matches[0].get("created_at", "")) < str(producer.get("started_at", "")):
@@ -83,13 +89,13 @@ def select_artifacts(rows: list[dict], history: list, first: int,
     return selected
 
 
-def collect_release(plan_attempt: int, dest: Path, plan_path: Path) -> None:
+def collect_release(plan_attempt: int, dest: Path, plan_path: Path, version: str) -> None:
     run_id = int(os.environ["GITHUB_RUN_ID"])
     current = int(os.environ["GITHUB_RUN_ATTEMPT"])
     sha = commit_sha(os.environ["GITHUB_SHA"])
     repo = github.repository()
     listing = github.collection(f"repos/{repo}/actions/runs/{run_id}/artifacts", "artifacts")
-    selected = plan_artifact(run_id, current, listing, expected=plan_attempt)
+    selected = plan_artifact(run_id, current, listing, expected=plan_attempt, version=version)
     if selected is None:
         raise ValueError("No successful plan for this build generation")
     number, artifact, history = selected
@@ -102,9 +108,11 @@ def collect_release(plan_attempt: int, dest: Path, plan_path: Path) -> None:
         plan = json.loads(file.read_text(encoding="utf-8-sig"))
         request = plan.get("request") or {}
         if (plan.get("schema") != 3 or request.get("plan_attempt") != number
-                or request.get("repository_commit") != sha or request.get("production") is not True):
+                or request.get("yaml") != version or request.get("repository_commit") != sha or request.get("production") is not True):
             raise ValueError("Plan differs from this production source and attempt")
         rows = plan["jobs"]
+        if any(row.get("yaml") != version for row in rows):
+            raise ValueError("Plan contains a different version")
         names = select_artifacts(rows, history, number, listing)
         if dest.exists() and any(dest.iterdir()):
             raise ValueError("Artifact destination must be empty")
@@ -127,11 +135,12 @@ def collect_release(plan_attempt: int, dest: Path, plan_path: Path) -> None:
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--yaml", required=True)
     parser.add_argument("--plan-attempt", required=True, type=int)
     parser.add_argument("--artifacts", type=Path, default=Path("artifacts"))
     parser.add_argument("--plan", type=Path, default=Path("ffbuild-plan.json"))
     args = parser.parse_args()
-    collect_release(args.plan_attempt, args.artifacts, args.plan)
+    collect_release(args.plan_attempt, args.artifacts, args.plan, args.yaml)
 
 
 if __name__ == "__main__":

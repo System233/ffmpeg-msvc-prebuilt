@@ -109,7 +109,7 @@ def prior_source_pin(environ: dict[str, str], version: str) -> dict | None:
     artifacts = github.collection(f"repos/{github.repository()}/actions/runs/{run_id}/artifacts", "artifacts")
     matching = []
     for artifact in artifacts:
-        match = re.fullmatch(r"ffbuild-source-a([1-9]\d*)", artifact.get("name", ""))
+        match = re.fullmatch(r"ffbuild-source-" + re.escape(version) + r"-a([1-9]\d*)", artifact.get("name", ""))
         if match and int(match[1]) < attempt:
             matching.append((int(match[1]), artifact))
     if not matching:
@@ -169,18 +169,16 @@ def automatic_publication_allowed(version: str, automatic: str) -> bool:
     return version in maintained_stable_versions(head)
 
 
-def dispatch_maintained(payload: dict, environ: dict[str, str]) -> list[str]:
-    """Dispatch isolated single-version production runs after main validation."""
-    if environ.get("GITHUB_EVENT_NAME") != "push" or environ.get("GITHUB_REF") != "refs/heads/main":
-        raise ValueError("Automatic production dispatch requires a main push")
+def maintained_targets(payload: dict, environ: dict[str, str]) -> list[str]:
+    """Enumerate the exact main checkout for the native caller matrix."""
+    if (environ.get("GITHUB_EVENT_NAME") not in ("push", "workflow_dispatch")
+            or environ.get("GITHUB_REF") != "refs/heads/main"):
+        raise ValueError("Maintenance requires main")
     head = commit_sha(environ["GITHUB_SHA"])
-    if commit_sha(payload["after"]) != head or git("rev-parse", "HEAD") != head:
-        raise ValueError("Dispatch checkout differs from the validated main push")
-    candidates = [*maintained_stable_versions(), "master"] if main_head() == head else []
-    for version in candidates:
-        subprocess.run(["gh", "workflow", "run", "build-release.yml", "--ref", "main",
-                        "-f", f"yaml={version}", "-f", f"automatic={head}"], check=True)
-    return candidates
+    if ((environ["GITHUB_EVENT_NAME"] == "push" and commit_sha(payload["after"]) != head)
+            or git("rev-parse", "HEAD") != head):
+        raise ValueError("Maintenance checkout differs from source commit")
+    return [*maintained_stable_versions(), "master"] if main_head() == head else []
 
 
 def build_gate(payload: dict, environ: dict[str, str]) -> dict:
@@ -189,6 +187,7 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
     validation = environ.get("VALIDATION_ONLY", "").lower() == "true"
     skip = environ.get("SKIP_PUBLISH", "").lower() == "true"
     event_name = environ.get("GITHUB_EVENT_NAME")
+    caller = environ.get("GITHUB_WORKFLOW", "Build Release")
     automatic = environ.get("AUTOMATIC", "")
     if automatic:
         automatic = commit_sha(automatic)
@@ -200,12 +199,17 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
         raise ValueError("Unknown validation target architecture")
     if target_license and target_license not in axes["LICENSES"]:
         raise ValueError("Unknown validation target license")
-    manual_validation = (event_name == "workflow_dispatch" and ref == "refs/heads/main"
+    manual_validation = (caller == "Build Release" and event_name == "workflow_dispatch" and ref == "refs/heads/main"
                          and validation and skip)
-    production = (event_name in ("workflow_dispatch", "schedule")
-                  and ref == "refs/heads/main" and not manual_validation)
-    if automatic and (not production or event_name != "workflow_dispatch" or environ.get("REQUESTED_FORCE", "").lower() == "true"):
-        raise ValueError("Automatic dispatch requires an ordinary production build")
+    maintenance = caller == "Build All" and event_name in ("push", "workflow_dispatch")
+    master_entry = caller == "Build Master" and event_name in ("workflow_dispatch", "schedule")
+    release_entry = caller == "Build Release" and event_name == "workflow_dispatch"
+    production = (ref == "refs/heads/main" and (maintenance or master_entry or release_entry)
+                  and not manual_validation)
+    if maintenance and automatic != commit_sha(environ.get("GITHUB_SHA")):
+        raise ValueError("Maintenance source identity differs")
+    if automatic and (not maintenance or not production or environ.get("REQUESTED_FORCE", "").lower() == "true"):
+        raise ValueError("Automatic mode requires an ordinary Build All production build")
     if (target_arch or target_license) and not manual_validation:
         raise ValueError("Selective targets are allowed only for explicit manual validation")
     if production or manual_validation:
@@ -213,14 +217,12 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
                 environ.get("SKIP_RELEASE", "").lower() == "true"):
             raise ValueError("Production requires the complete single-version publication scope")
         version = version_name(requested)
-        if event_name == "schedule" and version != "master":
+        if master_entry and version != "master":
             raise ValueError("Only Master may build on a schedule")
-        if event_name == "workflow_dispatch":
+        if release_entry:
             inputs = payload.get("inputs", {})
             if inputs.get("yaml") != version:
                 raise ValueError("Dispatch target differs from requested version")
-            if automatic != (inputs.get("automatic") or ""):
-                raise ValueError("Automatic dispatch mode differs from request")
             if manual_validation and (str(inputs.get("dry_run", "")).lower() != "true"
                     or (inputs.get("target_arch") or "") != target_arch
                     or (inputs.get("target_license") or "") != target_license):
@@ -371,22 +373,23 @@ def master_pr_pin(pr: dict) -> dict:
     attempts = re.findall(r"(?m)^Autoheal-Source-Attempt: ([1-9]\d*)$", text)
     if len(ids) != 1 or len(attempts) != 1:
         raise ValueError("Master repair must reference its original failed build attempt")
-    from .autoheal.triage import _plan_from_artifact, production_request
+    from .autoheal.triage import _plan_from_artifact, production_request, _matching_job
     run_id, attempt = int(ids[0]), int(attempts[0])
-    run, _, jobs, artifacts = github.run_data(run_id, attempt)
-    info = github.api(f"repos/{github.repository()}/actions/runs/{run_id}/attempts/{attempt}")
-    plan = _plan_from_artifact(run_id, attempt, artifacts, info["run_started_at"])
-    if plan is None and attempt > 1:
-        from .run_artifacts import plan_artifact
-        selected = plan_artifact(run_id, attempt, artifacts)
-        if selected and selected[0] < attempt:
-            generation, _, history = selected
-            start = next(a["run_started_at"] for n, a, _ in history if n == generation)
-            plan = _plan_from_artifact(run_id, generation, artifacts, start)
-            if ((plan or {}).get("request") or {}).get("plan_attempt") != generation:
-                plan = None
+    run, _, jobs, artifacts = github.run_data(run_id, attempt, allow_active=True)
+    # Old completed runs had one unprefixed plan; new runs share their
+    # namespace with other versions and must use the exact Master prefix.
+    from .run_artifacts import plan_artifact
+    version = "master" if run.get("name") in ("Build All", "Build Master", "Build Release") else None
+    selected = plan_artifact(run_id, attempt, artifacts, version=version)
+    plan = None
+    if selected:
+        generation, artifact, _ = selected
+        plan = _plan_from_artifact(run_id, generation, artifacts, artifact["created_at"], version=version)
+        if ((plan or {}).get("request") or {}).get("plan_attempt") != generation:
+            plan = None
     request = production_request(run, plan)
-    if info.get("conclusion") != "failure" or not request or request["yaml"] != "master":
+    if not request or request["yaml"] != "master" or not any(
+            j.get("conclusion") == "failure" and _matching_job(j, plan["jobs"]) for j in jobs):
         raise ValueError("Master repair source is not the original failed Master build")
     return snapshot({k: request[k] for k in ("ref", "commit", "sha512")})
 
@@ -394,12 +397,12 @@ def master_pr_pin(pr: dict) -> dict:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("dispatch-maintained")
+    sub.add_parser("maintained").add_argument("--github-output", action="store_true")
     for command in ("pr-gate", "build-gate"):
         sub.add_parser(command).add_argument("--github-output", action="store_true")
     args = parser.parse_args(argv)
-    if args.command == "dispatch-maintained":
-        print(json.dumps(dispatch_maintained(event(), os.environ)))
+    if args.command == "maintained":
+        output({"versions": json.dumps(maintained_targets(event(), os.environ), separators=(",", ":"))}, args.github_output)
     elif args.command == "pr-gate":
         output(pr_gate(event(), os.environ["GITHUB_REPOSITORY"]), args.github_output)
     else:

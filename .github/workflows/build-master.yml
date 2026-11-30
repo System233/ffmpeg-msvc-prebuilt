@@ -1,15 +1,18 @@
-name: Build FFmpeg Master
+name: Build Master
 
 on:
+  workflow_dispatch:
   schedule:
     - cron: '0 6 * * 5'
 
 permissions:
   contents: read
   actions: read
+  pull-requests: read
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     uses: ./.github/workflows/build-release.yml
     with:
       yaml: master

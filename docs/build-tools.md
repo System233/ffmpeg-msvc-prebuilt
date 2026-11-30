@@ -60,13 +60,14 @@ reflected in every generated Port without silently dropping its behavior.
 
 ## CI completeness and recovery contracts
 
-- Main Push runs Windows validation and unit tests, then dispatches isolated
-  production runs for the latest release of each Major and LTS line (deduplicated)
-  and Master.
-  Stable automatic requests are bound to the validated main commit. Superseded
+- Main push and the parameterless **Build All** manual dispatch on main
+  validate recipes and enumerate the latest release of each Major and LTS line
+  (deduplicated) and Master. Each matrix entry calls the full single-version
+  Build Release workflow, including publication and version-local Auto-Heal.
+  Stable maintenance requests are bound to the exact main commit. Superseded
   targets and stale requests skip before Windows planning. Automatic stable
   releases are checked again before tag creation to exclude superseded versions.
-  Ordinary PRs only validate.
+  The separate Validate workflow runs unit tests; ordinary PRs only validate.
 - Only same-repository PRs created by the authorized GitHub App Bot with
   matching `version:<version>` labels and version-specific branches can
   compile. Their cumulative diff must preserve every other version's
@@ -75,9 +76,9 @@ reflected in every generated Port without silently dropping its behavior.
 - The single daily workflow discovers new maintained Latest/LTS releases and
   creates missing labeled PRs without backfilling superseded versions. Weekly
   Friday (06:00 UTC) directly requests a Master build. There is no stable-version daily rotation.
-- Production builds are requested on main through `Build FFmpeg Release`
-  workflow_dispatch with one required YAML version (including automatic main
-  dispatches), or the weekly Master caller. Automatic Master dispatch compares
+- Production builds are requested on main through `Build Release`
+  workflow_dispatch with one required YAML version, the Build All native matrix,
+  or the manual/weekly Build Master caller. Build All Master compares
   the complete native recipe ABI matrix with the latest successful Master
   publication before resolving upstream HEAD. Each published Master variant
   records its real ABI and its normalized recipe ABI separately. Missing
@@ -100,7 +101,7 @@ reflected in every generated Port without silently dropping its behavior.
   selected nonfree aggregate. Target policy errors are fatal to CI planning:
   no successful matrix may quietly omit a declared preset.
 - The native ABI plan is one immutable artifact for a single production
-  version. The expected target set is generated from the declared matrix
+  version, scoped by version and plan attempt even within a shared run. The expected target set is generated from the declared matrix
   dimensions and validated by identity, not a fixed number. Only missing
   native ABIs are built on a production request unless explicit force publication
   is requested; authorized Bot PRs force verification of the complete target matrix. CI rejects duplicate targets,

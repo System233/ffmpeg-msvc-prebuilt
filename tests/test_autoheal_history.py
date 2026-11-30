@@ -216,7 +216,7 @@ class HistoryRenderingTests(unittest.TestCase):
         self.assertIn("Round 1 (previous candidate)", body)
         self.assertIn("Round 2 (current candidate)", body)
         self.assertIn("actions/runs/702/attempts/2", body)
-        self.assertIn(f"autoheal-audit-a2-8.1.1-{INCIDENT}", body)
+        self.assertIn("autoheal-audit-8.1.1-a2", body)
         self.assertEqual(2, body.count("**Decision:** Approved"))
         body = pr_history.render_history([rounds()[0], history[1]], events())
         self.assertIn("No persisted audit report is available for this round.", body)

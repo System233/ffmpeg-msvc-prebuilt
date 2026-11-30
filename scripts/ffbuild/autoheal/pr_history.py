@@ -336,7 +336,7 @@ def render_history(rounds: list[RepairRound], events: list[RepairEvent],
         if audit is None:
             audit_text = "No persisted audit report is available for this round."
         else:
-            artifact = f"autoheal-audit-a{audit.attempt}-{target_yaml}-{item.incident}"
+            artifact = f"autoheal-audit-{target_yaml}-a{audit.attempt}"
             summary = public_text(audit.summary, 8000)
             if len(summary) > 6000:
                 summary = re.sub(r"&(?:#\d*)?$", "", summary[:6000]) + "… (see full report)"

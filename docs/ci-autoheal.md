@@ -13,16 +13,19 @@ build script, third-party Port, data branch content, or another version YAML.
 
 ## Trigger and lifecycle
 
-1. The independently triggered FFmpeg Auto-Heal workflow observes completed
-   Build All FFmpeg Versions automatic version PRs, explicit main Build FFmpeg
-   Release dispatches (including automatic maintained-version builds), scheduled
-   Build FFmpeg Master runs, or accepts an explicitly supplied completed
-   run ID/attempt. Other main pushes and human/fork PRs cannot become source-repair inputs.
-2. A read-only Triage job combines the GitHub run/attempt, job/step conclusions,
-   native ffbuild-plan, exact matrix identity, vcpkg ABI, and build log artifacts.
-   Artifacts include their exact run attempt in the names (e.g. `ffbuild-plan-a2`
-   and `build-logs-a2-8.1.1-<variant-id>`) to prevent cross-attempt confusion.
-   It produces autoheal-triage.json and at most one eligible repair target.
+1. Build Release calls Auto-Heal directly after its own production build
+   fails. Build All and Build Master use the same workflow; no parent-level
+   repair dispatcher or repair matrix exists. Auto-Heal receives the exact
+   version, run ID, attempt and plan generation without waiting for other
+   versions. Only automatic version PRs use the separate, trusted post-Validate
+   workflow_run path; ordinary/fork PRs cannot become source-repair inputs.
+   Manual Auto-Heal requires the completed run ID and version.
+2. A read-only Triage job authenticates that exact version's plan, jobs,
+   step conclusions, vcpkg ABI and build logs. Artifact names carry the
+   version and attempt (e.g. `ffbuild-plan-8.1.1-a2` and
+   `build-logs-a2-8.1.1-<variant-id>`). A different version's plan or logs
+   are never used. The parent run may still be in progress; the version's
+   build workers must be finished before source repair.
 3. Triage does not guess missing plan or artifact identities. Shared Plan,
    Download, Prepare/Seed, ABI, Runner, Package, and Publish failures are
    diagnosed, not sent to the source repair agent.
@@ -57,14 +60,14 @@ build script, third-party Port, data branch content, or another version YAML.
 9. The bot pushes without force, creates or updates only its own repair PR,
    synchronizes the PR description and comments. Only verified complete
    single-version CI success permits GitHub native squash Auto-merge.
-   The main push after merge dispatches maintained releases and Master through
+   The main push after merge calls maintained releases and Master through
    the same incremental production workflow. Master resolves upstream HEAD only
    when its normalized native recipe ABI matrix differs from the latest published
    matrix. Only verified production builds publish tags and assets.
 
 Read-only CLI commands:
 
-- python -m ffbuild autoheal triage --run-id <RUN> [--attempt N]
+- python -m ffbuild autoheal triage --run-id <RUN> --yaml <VERSION> [--attempt N]
 - python -m ffbuild autoheal inspect --triage autoheal-triage.json
 - python -m ffbuild autoheal check-worktree (inside the active Agent session;
   returns structured violations without restarting or changing the candidate)
@@ -93,8 +96,8 @@ job is assigned merely by finding an architecture string in its display name.
 Only the authorized same-repository Bot, matching version label and branch
 (auto/ffmpeg-<version> or autoheal/<version>/<incident>) may enter native
 validation. The full 16-variant matrix for that single version is forced.
-Ordinary PRs never compile or scan native ABIs; Main Push dispatches separate
-production runs after validation. Master repair
+Ordinary PRs never compile or scan native ABIs; Build All calls separate
+version pipelines within its native matrix. Master repair
 PRs retain the exact upstream snapshot of the original failed Master run/attempt. The exact source pin comes from the verified Build Plan, not a tag.
 
 ## File and patch policy

@@ -114,24 +114,57 @@ class TriggerTests(unittest.TestCase):
         self.assertEqual(["4.4.8","7.1.5","7.2","9.1.2","9.2"],
             maintained_versions(["4.4.7","4.4.8","7.0.2","7.1.5","7.2","9.0.2","9.1","9.1.2","9.2","master"]))
 
-    def test_automatic_dispatch_uses_independent_runs(self):
+    def test_maintenance_enumerates_without_dispatch(self):
         env = {"GITHUB_EVENT_NAME":"push","GITHUB_REF":"refs/heads/main",
                "GITHUB_SHA":SHA,"GITHUB_REPOSITORY":REPO}
         payload = {"before":"b"*40,"after":SHA}
         with (patch.object(trigger,"git",return_value=SHA),
               patch.object(trigger,"main_head",return_value=SHA),
               patch.object(subprocess,"run") as dispatch):
-            result=trigger.dispatch_maintained(payload,env)
+            result=trigger.maintained_targets(payload,env)
             self.assertEqual(["3.4.14","4.4.8","5.1.10","6.1.6","7.1.5","8.1.3","9.1","master"],result)
-            self.assertEqual(len(result),dispatch.call_count)
-            for call, version in zip(dispatch.call_args_list,result):
-                self.assertEqual(["gh","workflow","run","build-release.yml","--ref","main","-f",f"yaml={version}","-f",f"automatic={SHA}"],call.args[0])
+            dispatch.assert_not_called()
         with self.assertRaises(ValueError):
-            trigger.dispatch_maintained(payload,dict(env,GITHUB_REF="refs/heads/feature"))
+            trigger.maintained_targets(payload,dict(env,GITHUB_REF="refs/heads/feature"))
+
+    def test_manual_build_all_reuses_push_selection(self):
+        env = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
+               "GITHUB_SHA": SHA, "GITHUB_REPOSITORY": REPO}
+        payload = {"ref": "main", "inputs": {}}
+        with (patch.object(trigger, "git", return_value=SHA),
+              patch.object(trigger, "main_head", return_value=SHA),
+              patch.object(subprocess, "run") as dispatch):
+            versions = trigger.maintained_targets(payload, env)
+            manual_calls = list(dispatch.call_args_list)
+            dispatch.reset_mock()
+            self.assertEqual(versions, trigger.maintained_targets(
+                {"after": SHA}, dict(env, GITHUB_EVENT_NAME="push")))
+            self.assertEqual(manual_calls, dispatch.call_args_list)
+            self.assertEqual([], manual_calls)
+            self.assertIn("master", versions)
+
+    def test_build_all_dispatch_rejects_wrong_event_or_checkout_and_skips_stale_main(self):
+        env = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
+               "GITHUB_SHA": SHA}
+        with (patch.object(trigger, "git", return_value=SHA) as checkout,
+              patch.object(trigger, "main_head", return_value="b"*40),
+              patch.object(subprocess, "run") as dispatch):
+            self.assertEqual([], trigger.maintained_targets({}, env))
+            for change in ({"GITHUB_EVENT_NAME": "pull_request"},
+                           {"GITHUB_REF": "refs/heads/feature"},
+                           {"GITHUB_REF": "refs/tags/example"}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    trigger.maintained_targets({}, dict(env, **change))
+            with self.assertRaises(ValueError):
+                trigger.maintained_targets({"after": "c"*40}, dict(env, GITHUB_EVENT_NAME="push"))
+            checkout.return_value = "c"*40
+            with self.assertRaises(ValueError):
+                trigger.maintained_targets({}, env)
+            dispatch.assert_not_called()
 
     def test_automatic_master_defers_source_lookup_until_native_abi_scan(self):
         env={"GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch",
-             "TARGET_VERSION":"master","GITHUB_SHA":SHA,"AUTOMATIC":SHA}
+             "TARGET_VERSION":"master","GITHUB_SHA":SHA,"AUTOMATIC":SHA,"GITHUB_WORKFLOW":"Build All"}
         payload={"inputs":{"yaml":"master","automatic":SHA}}
         pin={"version":"master","date":"2026-11-25","production":"true",
              "ref":"n9.1-123-gabcdef0","commit":"b"*40,"sha512":"c"*128}
@@ -163,13 +196,13 @@ class TriggerTests(unittest.TestCase):
 
     def test_queued_superseded_automatic_target_skips_only_automatic_build(self):
         env={"GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch",
-             "TARGET_VERSION":"8.0.1","GITHUB_SHA":SHA,"GITHUB_RUN_ATTEMPT":"1","AUTOMATIC":SHA}
+             "TARGET_VERSION":"8.0.1","GITHUB_SHA":SHA,"GITHUB_RUN_ATTEMPT":"1","AUTOMATIC":SHA,"GITHUB_WORKFLOW":"Build All"}
         with (patch.object(trigger,"git",return_value=SHA),patch.object(subprocess,"run"),
              patch.object(trigger,"main_head",return_value=SHA),
              patch.object(trigger,"maintained_stable_versions",return_value=["8.1.3"]),
              patch("ffbuild.master.master_metadata") as upstream):
             self.assertEqual("",trigger.build_gate({"inputs":{"yaml":"8.0.1","automatic":SHA}},env)["version"])
-            self.assertEqual("8.0.1",trigger.build_gate({"inputs":{"yaml":"8.0.1"}},dict(env,AUTOMATIC=""))["version"])
+            self.assertEqual("8.0.1",trigger.build_gate({"inputs":{"yaml":"8.0.1"}},dict(env,AUTOMATIC="",GITHUB_WORKFLOW="Build Release"))["version"])
             upstream.assert_not_called()
         with (patch.object(trigger,"git",return_value=SHA), patch.object(subprocess,"run"),
               patch.object(trigger,"main_head",return_value="b"*40),
@@ -178,7 +211,7 @@ class TriggerTests(unittest.TestCase):
                 dict(env,TARGET_VERSION="8.1.3"))["version"])
 
     def test_weekly_master_pins_source_without_tag(self):
-        env = {"GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"schedule",
+        env = {"GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"schedule","GITHUB_WORKFLOW":"Build Master",
                "TARGET_VERSION":"master","GITHUB_SHA":SHA,"GITHUB_RUN_ATTEMPT":"1"}
         pin = {"ref":"n9.1-123-gabcdef0","commit":"b"*40,"sha512":"c"*128}
         with patch.object(trigger,"git",return_value=SHA), patch.object(subprocess,"run"), patch("ffbuild.master.master_metadata",return_value=pin), patch.object(trigger,"write_publication_tag") as write:
@@ -188,7 +221,7 @@ class TriggerTests(unittest.TestCase):
             write.assert_not_called()
 
     def test_production_run_uses_exact_prior_master_pin(self):
-        env={"GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"schedule",
+        env={"GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"schedule","GITHUB_WORKFLOW":"Build Master",
              "TARGET_VERSION":"master","GITHUB_SHA":SHA,"GITHUB_RUN_ATTEMPT":"2"}
         prior={"version":"master","date":"2026-11-25","production":"true",
                "ref":"n9.1-123-gabcdef0","commit":"b"*40,"sha512":"c"*128}

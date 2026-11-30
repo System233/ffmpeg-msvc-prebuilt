@@ -19,6 +19,8 @@ def build_parser() -> argparse.ArgumentParser:
     read = commands.add_parser("triage", help="Read a completed CI run and classify failures")
     read.add_argument("--run-id", type=int, required=True)
     read.add_argument("--attempt", type=int)
+    read.add_argument("--yaml")
+    read.add_argument("--plan-attempt", type=int)
     read.add_argument("--output", type=Path, default=Path("autoheal-triage.json"))
     read.add_argument("--github-output", action="store_true")
     inspect = commands.add_parser("inspect", help="Inspect a saved triage report")
@@ -73,7 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     if args.action == "triage":
-        report = triage.triage_run(args.run_id, args.attempt)
+        report = triage.triage_run(args.run_id, args.attempt, version=args.yaml, plan_attempt=args.plan_attempt)
         triage.write_json(args.output, report)
         if args.github_output:
             path = os.environ.get("GITHUB_OUTPUT")

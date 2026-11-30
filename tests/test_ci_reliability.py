@@ -91,9 +91,12 @@ class MatrixAndPolicyTests(unittest.TestCase):
             for name, job in workflow["jobs"].items():
                 with self.subTest(workflow=filename, job=name):
                     self.assertNotIn("timeout-minutes", job)
-                    self.assertNotIn("max-parallel", job.get("strategy", {}))
+                    if filename == "build-all.yml" and name == "build":
+                        self.assertEqual("1", job["strategy"]["max-parallel"])
+                    else:
+                        self.assertNotIn("max-parallel", job.get("strategy", {}))
             if filename == "build-release.yml":
-                self.assertEqual("ffbuild-native-production", workflow["concurrency"]["group"])
+                self.assertIn("inputs.yaml", workflow["concurrency"]["group"])
                 self.assertEqual("false", workflow["concurrency"]["cancel-in-progress"])
                 self.assertEqual("max", workflow["concurrency"]["queue"])
             elif filename in ("build-all.yml", "build-triplet.yml"):
@@ -116,7 +119,7 @@ class MatrixAndPolicyTests(unittest.TestCase):
 
     def test_pr_security_checks_are_fail_closed(self):
         workflow = yaml.load(
-            (ROOT / ".github/workflows/build-all.yml").read_text(encoding="utf-8"),
+            (ROOT / ".github/workflows/validate.yml").read_text(encoding="utf-8"),
             Loader=yaml.BaseLoader)
         run = workflow["jobs"]["all-checks-passed"]["steps"][0]["run"]
         self.assertIn('test "$VALIDATE_RESULT" = success', run)

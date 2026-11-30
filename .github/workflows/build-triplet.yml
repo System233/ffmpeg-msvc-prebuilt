@@ -1,8 +1,11 @@
-name: Build FFmpeg Triplet
+name: Build Triplet
 
 on:
   workflow_call:
     inputs:
+      yaml:
+        type: string
+        required: true
       triplet:
         type: string
         required: true
@@ -40,7 +43,7 @@ jobs:
         id: config
       - uses: actions/download-artifact@v8
         with:
-          name: ffbuild-generated-ports-a${{ inputs.plan_attempt }}
+          name: ffbuild-generated-ports-${{ inputs.yaml }}-a${{ inputs.plan_attempt }}
           path: _work/ffbuild/generated-ports
       - name: Restore shared dependency source downloads
         uses: actions/cache/restore@v5
@@ -78,7 +81,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: native-abi-seed-a${{ github.run_attempt }}-${{ inputs.triplet }}
+          name: native-abi-seed-${{ inputs.yaml }}-a${{ github.run_attempt }}-${{ inputs.triplet }}
           path: abi-evidence/
           retention-days: 7
           if-no-files-found: ignore
@@ -87,7 +90,7 @@ jobs:
       - name: Upload verified dependency Seed for this plan
         uses: actions/upload-artifact@v6
         with:
-          name: ffbuild-seed-a${{ inputs.plan_attempt }}-${{ inputs.triplet }}
+          name: ffbuild-seed-${{ inputs.yaml }}-a${{ inputs.plan_attempt }}-${{ inputs.triplet }}
           path: ${{ runner.temp }}/ffbuild/seed-export/
           if-no-files-found: error
           compression-level: 0
@@ -102,7 +105,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: failure()
         with:
-          name: build-logs-seed-a${{ github.run_attempt }}-${{ inputs.triplet }}
+          name: build-logs-seed-${{ inputs.yaml }}-a${{ github.run_attempt }}-${{ inputs.triplet }}
           path: |
             ${{ steps.config.outputs.vcpkg_root }}/buildtrees/**/*.log
             ${{ steps.config.outputs.vcpkg_root }}/buildtrees/**/*.err
@@ -127,7 +130,7 @@ jobs:
         id: config
       - uses: actions/download-artifact@v8
         with:
-          name: ffbuild-generated-ports-a${{ inputs.plan_attempt }}
+          name: ffbuild-generated-ports-${{ inputs.yaml }}-a${{ inputs.plan_attempt }}
           path: _work/ffbuild/generated-ports
       - name: Restore shared dependency source downloads
         uses: actions/cache/restore@v5
@@ -137,7 +140,7 @@ jobs:
       - name: Restore centrally prebuilt dependencies
         uses: actions/download-artifact@v8
         with:
-          name: ffbuild-seed-a${{ inputs.plan_attempt }}-${{ inputs.triplet }}
+          name: ffbuild-seed-${{ inputs.yaml }}-a${{ inputs.plan_attempt }}-${{ inputs.triplet }}
           path: ${{ steps.config.outputs.cache_dir }}
       - name: Prepare architecture-specific MSVC host
         run: python -m ffbuild.ci prepare-host --triplet "${{ matrix.triplet }}"

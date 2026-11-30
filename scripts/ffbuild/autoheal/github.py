@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -43,7 +44,7 @@ def collection(endpoint: str, key: str, *, limit: int = 2000) -> list[dict]:
     raise ValueError(f"GitHub {key} pagination exhausted")
 
 
-def run_data(run_id: int, attempt: int | None = None) -> tuple[dict, int, list[dict], list[dict]]:
+def run_data(run_id: int, attempt: int | None = None, *, allow_active: bool = False) -> tuple[dict, int, list[dict], list[dict]]:
     repo = repository()
     run = api(f"repos/{repo}/actions/runs/{run_id}")
     if run.get("repository", {}).get("full_name", repo).lower() != repo.lower():
@@ -52,7 +53,7 @@ def run_data(run_id: int, attempt: int | None = None) -> tuple[dict, int, list[d
     attempt = actual_attempt if attempt is None else attempt
     if attempt < 1 or attempt > actual_attempt:
         raise ValueError("Unrecognized run attempt")
-    if run.get("status") != "completed":
+    if run.get("status") != "completed" and not (allow_active and run.get("status") == "in_progress" and attempt == actual_attempt):
         raise ValueError("Build has not completed")
     jobs = collection(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
     artifacts = collection(f"repos/{repo}/actions/runs/{run_id}/artifacts", "artifacts")
@@ -60,7 +61,7 @@ def run_data(run_id: int, attempt: int | None = None) -> tuple[dict, int, list[d
 
 
 def download_artifact(run_id: int, name: str, directory: Path) -> None:
-    if not name or "/" in name or "\\" in name or ".." in name:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", name or "") or ".." in name:
         raise ValueError("Invalid artifact name")
     directory.mkdir(parents=True, exist_ok=True)
     result = subprocess.run(

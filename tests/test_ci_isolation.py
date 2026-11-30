@@ -25,16 +25,16 @@ class IsolatedE2ETests(unittest.TestCase):
         dispatch = nested["on"]["workflow_dispatch"]["inputs"]
         # Manual validation is explicit, non-publishing, and defaults off.
         # It must not expose the reusable workflow's publication bypasses.
-        self.assertEqual({"yaml", "dry_run", "target_arch", "target_license", "force", "automatic"}, set(dispatch))
+        self.assertEqual({"yaml", "dry_run", "target_arch", "target_license", "force"}, set(dispatch))
         self.assertEqual("false", dispatch["dry_run"]["default"])
         self.assertNotIn("skip_release", dispatch)
         self.assertNotIn("skip_publish", dispatch)
         self.assertEqual("false", dispatch["force"]["default"])
-        self.assertEqual("", dispatch["automatic"]["default"])
         self.assertNotIn("!inputs.force", nested["jobs"]["publish"]["if"])
         self.assertIn("!inputs.dry_run", nested["jobs"]["publish"]["if"])
-        self.assertNotIn("workflow_dispatch", primary["on"])
-        self.assertEqual("true", primary["jobs"]["build"]["with"]["skip_publish"])
+        self.assertEqual("", primary["on"]["workflow_dispatch"])
+        self.assertNotIn("skip_publish", primary["jobs"]["build"]["with"])
+        self.assertEqual("true", workflow("validate.yml")["jobs"]["build"]["with"]["skip_publish"])
 
     def test_skip_release_disables_packaging_in_worker(self):
         ci = workflow("build-triplet.yml")
@@ -111,7 +111,7 @@ class IsolatedE2ETests(unittest.TestCase):
     def test_no_temporary_smoke_workflow_or_branch_push_bypass(self):
         self.assertFalse((ROOT / ".github/workflows/ci-e2e.yml").exists())
         nested = workflow("build-release.yml")
-        self.assertEqual("ffbuild-native-production", nested["concurrency"]["group"])
+        self.assertIn("inputs.yaml", nested["concurrency"]["group"])
         self.assertEqual({"yaml", "dry_run", "skip_release", "skip_publish", "force", "target_arch", "target_license"},
                          set(nested["on"]["workflow_call"]["inputs"]))
         self.assertNotIn("push", nested["on"])

@@ -1,102 +1,40 @@
-name: Build All FFmpeg Versions
+name: Build All
 
 on:
   push:
     branches: [main]
-  pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+  workflow_dispatch:
 
 permissions:
   contents: read
-  pull-requests: read
   actions: read
+  pull-requests: read
 
 jobs:
-  validate:
-    runs-on: windows-2022
+  scan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.scope.outputs.version }}
+      versions: ${{ steps.scan.outputs.versions }}
     steps:
-      # The guard must be loaded from the trusted base, never the PR.
-      - uses: actions/checkout@v6
-        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login == 'ffmpeg-dev[bot]' && github.event.pull_request.head.repo.full_name == github.repository }}
-        with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: ./.github/actions/setup-python
-        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login == 'ffmpeg-dev[bot]' && github.event.pull_request.head.repo.full_name == github.repository }}
-      - name: Authenticate and scope automatic version PR
-        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login == 'ffmpeg-dev[bot]' && github.event.pull_request.head.repo.full_name == github.repository }}
-        id: scope
-        shell: bash
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          git fetch --no-tags origin "refs/pull/$PR_NUMBER/head"
-          test "$(git rev-parse FETCH_HEAD)" = "$PR_HEAD"
-          python -m ffbuild.release_trigger pr-gate --github-output
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-python
       - run: python -m ffbuild validate
-      - run: python -m unittest discover -s tests
+      - id: scan
+        run: python -m ffbuild.release_trigger maintained --github-output
 
   build:
-    needs: validate
-    if: ${{ needs.validate.outputs.version != '' }}
+    needs: scan
+    if: needs.scan.outputs.versions != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        version: ${{ fromJSON(needs.scan.outputs.versions) }}
     uses: ./.github/workflows/build-release.yml
-    permissions:
-      contents: read
-      actions: read
     with:
-      yaml: ${{ needs.validate.outputs.version }}
-      dry_run: true
-      force: true
-      skip_publish: true
-
-  dispatch:
-    needs: validate
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
-      actions: write
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: ./.github/actions/setup-python
-      - name: Dispatch maintained versions
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python -m ffbuild.release_trigger dispatch-maintained
-
-  all-checks-passed:
-    needs: [validate, build, dispatch]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - name: Require correct event-specific checks
-        env:
-          VALIDATE_RESULT: ${{ needs.validate.result }}
-          BUILD_RESULT: ${{ needs.build.result }}
-          VERSION: ${{ needs.validate.outputs.version }}
-          DISPATCH_RESULT: ${{ needs.dispatch.result }}
-        run: |
-          test "$VALIDATE_RESULT" = success
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            test "$DISPATCH_RESULT" = success
-          else
-            test "$DISPATCH_RESULT" = skipped
-          fi
-          if [[ -n "$VERSION" ]]; then
-            test "$BUILD_RESULT" = success
-          else
-            test "$BUILD_RESULT" = skipped
-          fi
+      yaml: ${{ matrix.version }}
+    secrets: inherit

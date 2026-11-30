@@ -157,6 +157,74 @@ class TriageTests(unittest.TestCase):
         self.assertEqual(("abi", "abi_mismatch", False), policy.classify(abi, SOURCE_LOG))
 
 
+class VersionLocalTriageTests(unittest.TestCase):
+    def test_active_parent_run_repairs_only_its_version_and_reads_exact_prefix(self):
+        from ffbuild import run_artifacts
+        started = "2026-11-30T01:00:00Z"
+        uploaded = "2026-11-30T01:05:00Z"
+        left = dict(plan_row("8.1.1", "left"), release_date="2026-11-30")
+        right = dict(plan_row("7.1", "right"), release_date="2026-11-30")
+        rows = [left, right]
+        run = dict(run_data(None), name="Build All", event="push",
+                   status="in_progress", run_attempt=1)
+        plans = {r["yaml"]: {"schema": 3, "jobs": [r], "request": {
+            "yaml": r["yaml"], "date": r["release_date"], "production": True,
+            "repository_commit": SHA, "plan_attempt": 1}} for r in rows}
+        jobs = [dict(job(r), name=f"build ({r['yaml']}) / {r['triplet']} / ffbuild-{r['id']}",
+                     status="completed", id=101+i) for i, r in enumerate(rows)]
+        producers = [{"name": f"build ({r['yaml']}) / plan-{r['yaml']}",
+                      "conclusion": "success", "started_at": started} for r in rows]
+        artifacts = [dict(artifact(r), created_at=uploaded) for r in rows] + [
+            {"name": f"ffbuild-plan-{r['yaml']}-a1", "created_at": uploaded} for r in rows]
+        def download(run_id, name, folder):
+            target = name.removeprefix("ffbuild-plan-").removesuffix("-a1")
+            (folder / "ffbuild-plan.json").write_text(json.dumps(plans[target]), encoding="utf-8")
+        env = {"GITHUB_RUN_ID": "12345", "GITHUB_RUN_ATTEMPT": "1",
+               "GITHUB_REF": "refs/heads/main", "GITHUB_WORKFLOW": "Build All",
+               "GITHUB_SHA": SHA, "GITHUB_REPOSITORY": "System233/ffmpeg-msvc-prebuilt"}
+        def api(path):
+            return {"run_started_at": started} if "/attempts/" in path else []
+        with (mock.patch.dict(os.environ, env),
+              mock.patch.object(github, "run_data", return_value=(run, 1, jobs, artifacts)) as read,
+              mock.patch.object(github, "api", side_effect=api),
+              mock.patch.object(github, "download_artifact", side_effect=download) as fetch,
+              mock.patch.object(triage, "_sample_log", return_value=SOURCE_LOG) as logs,
+              mock.patch("ffbuild.autoheal.duplicates.open_repairs", return_value=[]),
+              mock.patch.object(run_artifacts, "attempts", side_effect=lambda *a: iter([(1, {}, producers+jobs)]))):
+            jobs[1]["status"] = "in_progress"
+            jobs[1]["conclusion"] = None
+            report = triage.triage_run(12345, 1, version="8.1.1", plan_attempt=1)
+            self.assertTrue(report["trusted_repair_source"])
+            self.assertIsNone(report["source"]["run_conclusion"])
+            self.assertEqual("failure", report["source"]["build_conclusion"])
+            self.assertEqual("8.1.1", report["repair_target"])
+            self.assertEqual(["8.1.1"], [g["yaml"] for g in report["groups"]])
+            self.assertEqual("ffbuild-plan-8.1.1-a1", fetch.call_args.args[1])
+            logs.assert_called_once_with(12345, artifact(left)["name"])
+            read.assert_called_once_with(12345, 1, allow_active=True)
+            with self.assertRaisesRegex(ValueError, "workers have not completed"):
+                triage.triage_run(12345, 1, version="7.1", plan_attempt=1)
+            jobs[1].update(status="completed", conclusion="failure")
+            logs.reset_mock()
+            report = triage.triage_run(12345, 1, version="7.1", plan_attempt=1)
+            self.assertEqual("7.1", report["repair_target"])
+            self.assertEqual("ffbuild-plan-7.1-a1", fetch.call_args.args[1])
+            logs.assert_called_once_with(12345, artifact(right)["name"])
+            with self.assertRaisesRegex(ValueError, "Invalid version-local"):
+                triage.triage_run(12345, 1, version="7.1", plan_attempt=2)
+            # A prefix collision or corrupt plan must never select a sibling.
+            plans["7.1"]["jobs"] = [left]
+            with self.assertRaisesRegex(ValueError, "Plan differs from requested version"):
+                triage.triage_run(12345, 1, version="7.1", plan_attempt=1)
+
+    def test_active_run_is_not_a_manual_repair_source(self):
+        env = {"GITHUB_REPOSITORY": "example/repo"}
+        run = {"run_attempt": 1, "status": "in_progress"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(github, "api", return_value=run):
+            with self.assertRaisesRegex(ValueError, "Build has not completed"):
+                github.run_data(1, 1)
+
+
 class ScopeTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -375,21 +443,38 @@ class TrustAndContractTests(unittest.TestCase):
 
 
 class WorkflowWiringTests(unittest.TestCase):
-    def test_workflow_uses_post_run_triage_and_separate_writer(self):
+    def test_workflow_calls_repair_inside_the_production_version(self):
         root = Path(__file__).resolve().parents[1]
-        wf = yaml.load((root / ".github/workflows/auto-heal.yml").read_text(encoding="utf-8"),
-                       Loader=yaml.BaseLoader)
-        self.assertIn("workflow_run", wf["on"])
+        def workflow(name):
+            return yaml.load((root / ".github/workflows" / name).read_text(encoding="utf-8"),
+                             Loader=yaml.BaseLoader)
+        wf = workflow("auto-heal.yml")
+        self.assertEqual(["Validate"], wf["on"]["workflow_run"]["workflows"])
+        self.assertEqual({"yaml", "run_id", "attempt", "plan_attempt"},
+                         set(wf["on"]["workflow_call"]["inputs"]))
         self.assertIn("workflow_dispatch", wf["on"])
-        self.assertIn("triage", wf["jobs"])
-        self.assertIn("repair", wf["jobs"])
-        self.assertIn("deliver", wf["jobs"])
-        self.assertIn("sync-pr", wf["jobs"])
-        agent_steps = str(wf["jobs"]["repair"]["steps"])
-        self.assertNotIn("permission-contents: write", agent_steps)
+        for name in ("triage", "repair", "static-audit", "verify", "audit", "deliver", "sync-pr"):
+            self.assertIn(name, wf["jobs"])
+        self.assertNotIn("permission-contents: write", str(wf["jobs"]["repair"]["steps"]))
         self.assertIn("permission-contents", str(wf["jobs"]["deliver"]["steps"]))
-        self.assertNotIn("trigger-auto-heal",
-                         (root / ".github/workflows/build-release.yml").read_text(encoding="utf-8"))
+        call = workflow("build-release.yml")["jobs"]["auto-heal"]
+        self.assertEqual("./.github/workflows/auto-heal.yml", call["uses"])
+        self.assertEqual(["select", "plan", "build"], call["needs"])
+        self.assertIn("needs.build.result == 'failure'", call["if"])
+        self.assertIn("needs.select.outputs.production == 'true'", call["if"])
+        self.assertEqual("${{ inputs.yaml }}", call["with"]["yaml"])
+        self.assertEqual("${{ needs.plan.outputs.plan_attempt }}", call["with"]["plan_attempt"])
+        self.assertNotIn("strategy", call)
+        self.assertNotIn("auto-heal", workflow("build-all.yml")["jobs"])
+        validation_call = workflow("validate.yml")["jobs"]["build"]
+        self.assertNotIn("secrets", validation_call)
+        self.assertEqual(call["permissions"], validation_call["permissions"])
+        for name in ("repair", "static-audit", "verify", "audit", "deliver", "sync-pr"):
+            downloads = [step["with"]["name"] for step in wf["jobs"][name]["steps"]
+                         if step.get("uses", "").startswith("actions/download-artifact@")]
+            self.assertIn("${{ needs.triage.outputs.artifact }}", downloads)
+            self.assertTrue(all("repair_target" in value or "triage.outputs.artifact" in value
+                                for value in downloads))
 
 
 class BotContinuationTests(unittest.TestCase):

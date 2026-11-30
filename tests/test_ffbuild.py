@@ -139,8 +139,11 @@ class UpdateTests(unittest.TestCase):
                     mock.Mock(returncode=0, stdout="main\n"),  # current branch
                     mock.Mock(returncode=2, stdout=""),  # absent upstream tag
                 ]
-                with self.assertRaisesRegex(ValueError, "Upstream FFmpeg tag"):
+                from contextlib import redirect_stdout
+                from io import StringIO
+                with redirect_stdout(StringIO()) as stdout, self.assertRaisesRegex(ValueError, "Upstream FFmpeg tag"):
                     updates.apply_versions(["999.999"])
+                self.assertIn("::error::999.999:", stdout.getvalue())
                 self.assertEqual(3, execute.call_count)
 
 
@@ -201,7 +204,7 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertIn("workflow_call", workflow["on"])
         self.assertEqual(
-            {"select", "plan", "download", "build", "publish"},
+            {"select", "plan", "download", "build", "publish", "auto-heal"},
             set(workflow["jobs"]),
         )
         self.assertTrue(any("python -m ffbuild.ci plan" in step.get("run", "")
@@ -217,12 +220,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(any("ffbuild.ci worker-build" in x.get("run", "") for x in build_steps))
         self.assertTrue(any("ffbuild.ci worker-package" in x.get("run", "") for x in build_steps))
 
-    def test_main_build_owns_pr_trigger(self):
-        workflow = yaml.load(
-            (ROOT / ".github/workflows/build-all.yml").read_text(encoding="utf-8"),
-            Loader=yaml.BaseLoader,
-        )
-        self.assertIn("pull_request", workflow["on"])
+    def test_pr_validation_is_separate_from_production_build_all(self):
+        def workflow(name):
+            return yaml.load((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"),
+                             Loader=yaml.BaseLoader)
+        self.assertNotIn("pull_request", workflow("build-all.yml")["on"])
+        validate = workflow("validate.yml")
+        self.assertIn("pull_request", validate["on"])
+        self.assertEqual("true", validate["jobs"]["build"]["with"]["dry_run"])
         self.assertFalse((ROOT / ".github/workflows/pr-build.yml").exists())
 
 

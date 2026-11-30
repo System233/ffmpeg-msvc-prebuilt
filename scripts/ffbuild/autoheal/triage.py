@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import tempfile
 from collections import defaultdict
@@ -14,7 +15,8 @@ from .ledger import branch_name, branch_matches
 from .models import commit_sha, version_name
 from .policy import classify, patch_failure_key
 
-BUILD_WORKFLOWS = {"Build All FFmpeg Versions", "Build FFmpeg Release", "Build FFmpeg Master"}
+BUILD_WORKFLOWS = {"Build All", "Build Release", "Build Master", "Validate",
+                   "Build All FFmpeg Versions", "Build FFmpeg Release", "Build FFmpeg Master"}
 
 # Diagnostic projection of the matched native plan row, not a new trust input.
 # Never copy arbitrary fields or synthesize absent stable source pins.
@@ -34,10 +36,8 @@ def _artifact_names(artifacts: list[dict]) -> set[str]:
 
 def _matching_job(job: dict, planned: list[dict]) -> dict | None:
     """Match a deliberately explicit matrix job name; never guess by triplet."""
-    name = str(job.get("name", ""))
-    matches = [row for row in planned
-               if re.search(r"(?<![A-Za-z0-9_-])ffbuild-" + re.escape(row["id"])
-                            + r"(?![A-Za-z0-9_-])", name)]
+    name = str(job.get("name", "")).split(" / ")[-1]
+    matches = [row for row in planned if name == "ffbuild-" + row["id"]]
     if len(matches) > 1:
         raise ValueError("Ambiguous FFmpeg matrix job identity")
     return matches[0] if matches else None
@@ -86,8 +86,8 @@ def _signature(phase: str, classification: str, log: str, step: str) -> str:
 
 
 def _plan_from_artifact(run_id: int, attempt: int,
-                        artifacts: list[dict], attempt_started: str) -> dict | None:
-    plan_name = f"ffbuild-plan-a{attempt}"
+                        artifacts: list[dict], attempt_started: str, *, version: str | None = None) -> dict | None:
+    plan_name = f"ffbuild-plan-{version_name(version)}-a{attempt}" if version else f"ffbuild-plan-a{attempt}"
     plans = [a for a in artifacts if a.get("name") == plan_name and not a.get("expired")]
     # Old attempt's plan can accidentally be mistaken for a current attempt's.
     plans = [p for p in plans if str(p.get("created_at", "")) >= attempt_started]
@@ -108,6 +108,9 @@ def _plan_from_artifact(run_id: int, attempt: int,
             version_name(row.get("yaml"))
             if not all(row.get(k) for k in ("id", "abi_hash", "triplet", "package", "port")):
                 raise ValueError("Incomplete planned ABI identity")
+        if version and ((data.get("request") or {}).get("yaml") != version or
+                        any(row["yaml"] != version for row in data["jobs"])):
+            raise ValueError("Plan differs from requested version")
         return data
 
 
@@ -196,6 +199,11 @@ def production_request(run: dict, plan: dict | None) -> dict | None:
     event = run.get("event")
     if (run.get("head_branch") != "main" or
             (run.get("name"), event) not in {
+                ("Build Release", "workflow_dispatch"),
+                ("Build Master", "workflow_dispatch"),
+                ("Build Master", "schedule"),
+                ("Build All", "push"),
+                ("Build All", "workflow_dispatch"),
                 ("Build FFmpeg Release", "workflow_dispatch"),
                 ("Build FFmpeg Master", "schedule"),
                 ("Build All FFmpeg Versions", "push")} or not plan):
@@ -205,7 +213,8 @@ def production_request(run: dict, plan: dict | None) -> dict | None:
         return None
     try:
         version = version_name(request["yaml"])
-        if event in ("schedule", "push") and version != "master":
+        if (run.get("name") in ("Build Master", "Build FFmpeg Master") or
+                (run.get("name") == "Build All FFmpeg Versions" and event == "push")) and version != "master":
             return None
         if commit_sha(request["repository_commit"]) != commit_sha(run["head_sha"]):
             return None
@@ -237,25 +246,87 @@ def retry_plan_bound_to_run(request: dict, run: dict, generation: int) -> bool:
         return False
 
 
-def triage_run(run_id: int, attempt: int | None = None) -> dict:
-    run, attempt, jobs, artifacts = github.run_data(run_id, attempt)
+def triage_run(run_id: int, attempt: int | None = None, *,
+               version: str | None = None, plan_attempt: int | None = None) -> dict:
+    # A reusable workflow runs inside the caller's run. Only the exact
+    # current main production call may consume a still-active run.
+    if version is not None:
+        version = version_name(version)
+    direct = plan_attempt is not None
+    if direct and (not version or attempt is None
+                   or not 1 <= plan_attempt <= attempt
+                   or os.environ.get("GITHUB_RUN_ID") != str(run_id)
+                   or os.environ.get("GITHUB_RUN_ATTEMPT") != str(attempt)
+                   or os.environ.get("GITHUB_REF") != "refs/heads/main"
+                   or os.environ.get("GITHUB_WORKFLOW") not in ("Build All", "Build Release", "Build Master")):
+        raise ValueError("Invalid version-local Auto-Heal caller")
+    run, attempt, jobs, artifacts = (github.run_data(run_id, attempt, allow_active=True)
+                                     if direct else github.run_data(run_id, attempt))
     repo = github.repository()
+    pr = github.pr_for_run(run) if run.get("event") == "pull_request" else None
+    if not version and pr:
+        from ..release_trigger import automatic_pr
+        try:
+            target = automatic_pr(pr, repo)
+            if target:
+                version = target[0]
+        except ValueError:
+            pass  # existing PR authorization below reports the failure
+    modern = run.get("name") in ("Build All", "Build Release", "Build Master", "Validate")
+    if modern and run.get("event") != "pull_request" and not version:
+        raise ValueError("An explicit build version is required")
+    artifact_version = version if modern else None
+    if direct and (not modern or run.get("head_branch") != "main" or
+                   run.get("head_sha") != os.environ.get("GITHUB_SHA")):
+        raise ValueError("Direct repair source differs from current production run")
     current = github.api(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}")
     started = current.get("run_started_at")
     if not isinstance(started, str) or not started:
         raise ValueError("Cannot establish run attempt artifact provenance")
-    plan = _plan_from_artifact(run_id, attempt, artifacts, started)
     attempt_history = None
-    if plan is None and attempt > 1 and run.get("event") in ("workflow_dispatch", "schedule", "push", "pull_request"):
-        from ..run_artifacts import plan_artifact
-        selected = plan_artifact(run_id, attempt, artifacts)
-        if selected and selected[0] < attempt:
-            generation, _, attempt_history = selected
-            start = next(info["run_started_at"] for n, info, _ in attempt_history if n == generation)
-            prior = _plan_from_artifact(run_id, generation, artifacts, start)
-            request = (prior or {}).get("request") or {}
-            if retry_plan_bound_to_run(request, run, generation):
-                plan = prior
+    plan = None
+    if modern and artifact_version:
+        from ..run_artifacts import plan_artifact, effective_workers
+        selected = plan_artifact(run_id, attempt, artifacts, expected=plan_attempt, version=version)
+        if selected:
+            generation, producer_artifact, attempt_history = selected
+            plan = _plan_from_artifact(run_id, generation, artifacts, producer_artifact["created_at"], version=version)
+            if not plan or not retry_plan_bound_to_run(plan.get("request") or {}, run, generation):
+                raise ValueError("Version plan differs from caller source")
+            # Use the actual nested job prefix, not another version's name,
+            # and retain this version's own non-worker diagnostics as well.
+            producer = next(j for n, _, history_jobs in attempt_history if n == generation
+                            for j in history_jobs if j.get("name", "").split(" / ")[-1] == f"plan-{version}")
+            prefix = producer["name"].removesuffix(f"plan-{version}")
+            if run.get("name") == "Build All" and not prefix:
+                raise ValueError("Missing version-local reusable workflow prefix")
+            jobs = [job for n, _, history_jobs in attempt_history if n == attempt
+                    for job in history_jobs if job.get("name", "").startswith(prefix)]
+            if direct:
+                effective = effective_workers(attempt_history, generation, plan["jobs"])
+                if any(job.get("status") != "completed" for _, job in effective.values()):
+                    raise ValueError("Version build workers have not completed")
+        elif direct:
+            raise ValueError("No successful plan for this version and generation")
+        else:
+            jobs = []  # no sibling evidence when the requested plan is absent
+    elif not modern:
+        # Legacy completed runs used one unprefixed plan per run.
+        plan = _plan_from_artifact(run_id, attempt, artifacts, started)
+        if plan is None and attempt > 1 and run.get("event") in ("workflow_dispatch", "schedule", "push", "pull_request"):
+            from ..run_artifacts import plan_artifact
+            selected = plan_artifact(run_id, attempt, artifacts)
+            if selected and selected[0] < attempt:
+                generation, _, attempt_history = selected
+                start = next(info["run_started_at"] for n, info, _ in attempt_history if n == generation)
+                prior = _plan_from_artifact(run_id, generation, artifacts, start)
+                request = (prior or {}).get("request") or {}
+                if retry_plan_bound_to_run(request, run, generation):
+                    plan = prior
+        if version and plan is not None:
+            if any(row.get("yaml") != version for row in plan["jobs"]):
+                raise ValueError("Cross-version plan rejected")
+            jobs = [job for job in jobs if _matching_job(job, plan["jobs"]) is not None]
     samples: dict[str, str] = {}
     if plan is not None:
         available = _artifact_names(artifacts)
@@ -269,7 +340,6 @@ def triage_run(run_id: int, attempt: int | None = None) -> dict:
             if artifact in available and artifact not in samples:
                 samples[artifact] = _sample_log(run_id, artifact)
     result = analyze(run, attempt, jobs, artifacts, plan, logs=samples)
-    pr = github.pr_for_run(run) if run.get("event") == "pull_request" else None
     result["pr"] = ({"number": pr["number"], "head": pr["head"]["ref"],
                      "head_sha": pr["head"]["sha"], "author": pr["user"]["login"]}
                     if pr else None)
@@ -359,7 +429,12 @@ def triage_run(run_id: int, attempt: int | None = None) -> dict:
         plan is not None and complete_pr_build(selected[0], plan["jobs"], verification_jobs) and
         run.get("conclusion") == "success" and attempt == int(run["run_attempt"]))
     result["automatic_version_pr"] = bool(pr and selected)
-    if run.get("conclusion") != "failure":
+    if modern and not pr and run.get("event") != "pull_request":
+        failed_worker = bool(plan) and any(job.get("conclusion") == "failure" and _matching_job(job, plan["jobs"])
+                            for job in jobs)
+        trusted = trusted and failed_worker
+        result["source"]["build_conclusion"] = "failure" if failed_worker else "unknown"
+    elif run.get("conclusion") != "failure":
         trusted = False
     if attempt != int(run["run_attempt"]):
         trusted = False  # never repair stale attempts

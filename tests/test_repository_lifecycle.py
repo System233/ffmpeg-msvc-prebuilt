@@ -199,6 +199,25 @@ class RetryLifecycle(unittest.TestCase):
             run_artifacts.select_artifacts(rows,history[:2]+[(3,{},[job("ffbuild-ffmpeg-a","failure")])],1,artifacts)
 
 
+    def test_sibling_plan_retry_never_invalidates_this_version(self):
+        def plan(version, status="success"):
+            return {"name": f"build ({version}) / plan-{version}", "conclusion": status,
+                    "started_at": "2026-11-30T00:00:00Z"}
+        history = [(1, {}, [plan("9.1"), plan("master")]),
+                   (2, {}, [plan("master")])]
+        artifacts = [{"name": name, "created_at": "2026-11-30T01:00:00Z"} for name in
+                     ("ffbuild-plan-9.1-a1", "ffbuild-plan-master-a1", "ffbuild-plan-master-a2")]
+        with patch.object(run_artifacts, "attempts", side_effect=lambda *a: iter(history)):
+            self.assertEqual("ffbuild-plan-9.1-a1",
+                run_artifacts.plan_artifact(1, 2, artifacts, expected=1, version="9.1")[1]["name"])
+            self.assertEqual("ffbuild-plan-master-a2",
+                run_artifacts.plan_artifact(1, 2, artifacts, expected=2, version="master")[1]["name"])
+            self.assertIsNone(run_artifacts.plan_artifact(1, 2, artifacts, expected=1, version="master"))
+            self.assertIsNone(run_artifacts.plan_artifact(1, 2, artifacts, expected=1, version="8.1.3"))
+            history.append((3, {}, [plan("9.1", "failure")]))
+            self.assertIsNone(run_artifacts.plan_artifact(1, 3, artifacts, version="9.1"))
+
+
 class DuplicateLifecycle(unittest.TestCase):
     def test_all_occurrences_filter_human_prs(self):
         first, second, human = pr(1,SHA),pr(2,"c"*40),pr(3,"d"*40,author="human")
@@ -277,8 +296,11 @@ class ScannerLifecycle(unittest.TestCase):
                 return subprocess.CompletedProcess([],0,SHA if args[0]=="rev-parse" else SHA+"\t"+args[-1],"")
             result=subprocess.CompletedProcess([],0,"exists","")
             with patch.dict(os.environ,{"GH_TOKEN":"mock","GITHUB_REPOSITORY":REPO}),patch.object(updates,"ROOT",root),patch.object(updates,"_git",side_effect=fake_git),patch.object(updates.subprocess,"run",return_value=result),patch.object(github,"api",return_value=[]),patch.object(updates,"_recover_proposal",side_effect=[ValueError("untrusted orphan"),{"9.1.1":{"extends":"9.1"}}]) as recover,patch.object(updates,"_create_proposal") as create,patch("ffbuild.release_trigger.ensure_label",return_value="version:9.1.1"):
-                with self.assertRaisesRegex(ValueError,"untrusted orphan"):
+                from contextlib import redirect_stdout
+                from io import StringIO
+                with redirect_stdout(StringIO()) as stdout, self.assertRaisesRegex(ValueError,"untrusted orphan"):
                     updates.apply_versions(["8.1.4","9.1.1"],sha512="c"*128)
+                self.assertIn("::error::8.1.4: untrusted orphan", stdout.getvalue())
                 self.assertEqual(2,recover.call_count)
                 self.assertEqual("9.1.1",create.call_args.args[0])
 

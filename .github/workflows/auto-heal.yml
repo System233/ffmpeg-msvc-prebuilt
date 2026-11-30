@@ -2,18 +2,33 @@ name: FFmpeg Auto-Heal
 
 on:
   workflow_run:
-    workflows: [Build All FFmpeg Versions, Build FFmpeg Release, Build FFmpeg Master]
+    workflows: [Validate]
     types: [completed]
+  workflow_call:
+    inputs:
+      yaml:
+        type: string
+        required: true
+      run_id:
+        type: string
+        required: true
+      attempt:
+        type: string
+        required: true
+      plan_attempt:
+        type: string
+        required: true
   workflow_dispatch:
     inputs:
       run_id:
         type: string
         required: true
-        description: Completed FFmpeg build run ID
+      yaml:
+        type: string
+        required: true
       attempt:
         type: string
         required: false
-        description: Optional run attempt (default latest)
 
 permissions:
   contents: read
@@ -21,17 +36,18 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: autoheal-run-${{ github.event.workflow_run.id || inputs.run_id }}-${{ github.event.workflow_run.run_attempt || inputs.attempt || 'latest' }}
+  group: autoheal-run-${{ inputs.yaml || 'pr' }}-${{ github.event.workflow_run.id || inputs.run_id }}-${{ github.event.workflow_run.run_attempt || inputs.attempt || 'latest' }}
   cancel-in-progress: false
 
 jobs:
   triage:
-    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'pull_request' || ((github.event.workflow_run.event == 'workflow_dispatch' || github.event.workflow_run.event == 'schedule' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.name == 'Build All FFmpeg Versions')) && github.event.workflow_run.head_branch == 'main')) }}
+    if: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request') }}
     runs-on: ubuntu-latest
     outputs:
       repair_target: ${{ steps.analyze.outputs.repair_target }}
       bot_pr: ${{ steps.analyze.outputs.bot_pr }}
       bot_target: ${{ steps.analyze.outputs.bot_target }}
+      artifact: autoheal-triage-${{ inputs.yaml || steps.analyze.outputs.bot_target || 'pr' }}-a${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -44,14 +60,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt || inputs.attempt }}
+          TARGET_YAML: ${{ inputs.yaml }}
+          PLAN_ATTEMPT: ${{ inputs.plan_attempt }}
         shell: bash
         run: |
           args=(--run-id "$RUN_ID" --output autoheal-triage.json --github-output)
           if [[ -n "$ATTEMPT" ]]; then args+=(--attempt "$ATTEMPT"); fi
+          if [[ -n "$TARGET_YAML" ]]; then args+=(--yaml "$TARGET_YAML"); fi
+          if [[ -n "$PLAN_ATTEMPT" ]]; then args+=(--plan-attempt "$PLAN_ATTEMPT"); fi
           python -m ffbuild autoheal triage "${args[@]}"
       - uses: actions/upload-artifact@v6
         with:
-          name: autoheal-triage-a${{ github.run_attempt }}
+          name: autoheal-triage-${{ inputs.yaml || steps.analyze.outputs.bot_target || 'pr' }}-a${{ github.run_attempt }}
           path: autoheal-triage.json
           retention-days: 7
 
@@ -70,7 +90,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: autoheal-triage-a${{ github.run_attempt }}
+          name: ${{ needs.triage.outputs.artifact }}
       - uses: ./.github/actions/setup-vcpkg
         id: config
       - uses: ./.github/actions/prepare-repair
@@ -102,14 +122,14 @@ jobs:
           python -m ffbuild autoheal repair --triage autoheal-triage.json --yaml $env:FFBUILD_REPAIR_TARGET --output repair-output
       - uses: actions/upload-artifact@v6
         with:
-          name: autoheal-proposal-a${{ github.run_attempt }}
+          name: autoheal-proposal-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
           path: repair-output/
           retention-days: 7
           if-no-files-found: error
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: native-abi-repair-proposal-a${{ github.run_attempt }}
+          name: native-abi-repair-proposal-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
           path: ${{ steps.config.outputs.repair_dir }}/abi-evidence/
           retention-days: 7
           if-no-files-found: ignore
@@ -132,10 +152,10 @@ jobs:
       - uses: ./.github/actions/setup-python
       - uses: actions/download-artifact@v8
         with:
-          name: autoheal-triage-a${{ github.run_attempt }}
+          name: ${{ needs.triage.outputs.artifact }}
       - uses: actions/download-artifact@v8
         with:
-          name: autoheal-proposal-a${{ github.run_attempt }}
+          name: autoheal-proposal-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
           path: proposal-input
       - name: Reject unauthorized candidate before native execution
         id: check
@@ -160,14 +180,14 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: autoheal-triage-a${{ github.run_attempt }}
+          name: ${{ needs.triage.outputs.artifact }}
       - uses: ./.github/actions/setup-vcpkg
         id: config
         with:
           bootstrap: 'false'
       - uses: actions/download-artifact@v8
         with:
-          name: autoheal-proposal-a${{ github.run_attempt }}
+          name: autoheal-proposal-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
           path: ${{ steps.config.outputs.repair_dir }}-proposal
       - name: Validate proposal identity and decline status
         id: proposal
@@ -204,14 +224,14 @@ jobs:
           python -m ffbuild autoheal verify --triage autoheal-triage.json --yaml $env:FFBUILD_REPAIR_TARGET --proposal $env:PROPOSAL --output $env:VERIFIED
       - uses: actions/upload-artifact@v6
         with:
-          name: autoheal-patch-a${{ github.run_attempt }}
+          name: autoheal-patch-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
           path: ${{ steps.config.outputs.repair_dir }}-verified/
           retention-days: 7
           if-no-files-found: error
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: native-abi-repair-patch-a${{ github.run_attempt }}
+          name: native-abi-repair-patch-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
           path: ${{ steps.config.outputs.repair_dir }}/abi-evidence/
           retention-days: 7
           if-no-files-found: ignore
@@ -233,16 +253,16 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: autoheal-triage-a${{ github.run_attempt }}
+          name: ${{ needs.triage.outputs.artifact }}
       - uses: actions/download-artifact@v8
         id: candidate
         with:
-          name: autoheal-patch-a${{ github.run_attempt }}
+          name: autoheal-patch-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
           path: repair-output
       - uses: ./.github/actions/setup-python
       - uses: actions/download-artifact@v8
         with:
-          name: autoheal-proposal-a${{ github.run_attempt }}
+          name: autoheal-proposal-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
           path: proposal-input
       - name: Review exact candidate without executing it
         env:
@@ -256,7 +276,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: ${{ always() && steps.candidate.outcome == 'success' }}
         with:
-          name: autoheal-audit-a${{ github.run_attempt }}
+          name: autoheal-audit-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
           path: audit-output/
           retention-days: 7
           if-no-files-found: error
@@ -283,21 +303,21 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: autoheal-triage-a${{ github.run_attempt }}
+          name: ${{ needs.triage.outputs.artifact }}
       - uses: actions/download-artifact@v8
         id: candidate
         with:
-          name: autoheal-patch-a${{ github.run_attempt }}
+          name: autoheal-patch-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
           path: repair-output
       - uses: ./.github/actions/setup-python
       - uses: actions/download-artifact@v8
         id: audit
         with:
-          name: autoheal-audit-a${{ github.run_attempt }}
+          name: autoheal-audit-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
           path: audit-output
       - uses: actions/download-artifact@v8
         with:
-          name: autoheal-proposal-a${{ github.run_attempt }}
+          name: autoheal-proposal-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
           path: proposal-input
       - name: Require exact independent approval before write credentials
         id: gate
@@ -341,7 +361,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: autoheal-triage-a${{ github.run_attempt }}
+          name: ${{ needs.triage.outputs.artifact }}
       - uses: ./.github/actions/setup-python
       - uses: actions/create-github-app-token@v3
         id: bot

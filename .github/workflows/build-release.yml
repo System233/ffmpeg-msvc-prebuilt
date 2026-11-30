@@ -1,4 +1,4 @@
-name: Build FFmpeg Release
+name: Build Release
 
 on:
   workflow_dispatch:
@@ -15,10 +15,6 @@ on:
         description: Rebuild and publish regardless of existing ABI
         type: boolean
         default: false
-      automatic:
-        description: Internal validated main commit for automatic maintenance dispatch
-        type: string
-        default: ''
       target_arch:
         description: 'Optional validation Triplet (blank means all)'
         type: string
@@ -56,7 +52,7 @@ on:
         default: false
 
 concurrency:
-  group: ffbuild-native-production
+  group: ffbuild-${{ inputs.dry_run && format('validation-{0}-{1}', github.run_id, inputs.yaml) || inputs.yaml }}
   cancel-in-progress: false
   queue: max
 
@@ -84,7 +80,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_VERSION: ${{ inputs.yaml }}
-          AUTOMATIC: ${{ inputs.automatic || '' }}
+          AUTOMATIC: ${{ github.workflow == 'Build All' && github.sha || '' }}
           REQUESTED_FORCE: ${{ inputs.force }}
           SKIP_RELEASE: ${{ inputs.skip_release }}
           VALIDATION_ONLY: ${{ inputs.dry_run }}
@@ -95,12 +91,13 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: ${{ steps.target.outputs.production == 'true' && (steps.target.outputs.version != 'master' || steps.target.outputs.commit != '') }}
         with:
-          name: ffbuild-source-a${{ github.run_attempt }}
+          name: ffbuild-source-${{ inputs.yaml }}-a${{ github.run_attempt }}
           path: ffbuild-source.json
           retention-days: 30
           if-no-files-found: error
 
   plan:
+    name: plan-${{ inputs.yaml }}
     needs: select
     if: ${{ needs.select.outputs.version != '' }}
     runs-on: windows-2022
@@ -133,7 +130,7 @@ jobs:
           FFBUILD_DATE: ${{ needs.select.outputs.date }}
           FFBUILD_PRODUCTION: ${{ needs.select.outputs.production }}
           FFBUILD_FORCE: ${{ inputs.force || inputs.dry_run || false }}
-          FFBUILD_AUTOMATIC: ${{ inputs.automatic || '' }}
+          FFBUILD_AUTOMATIC: ${{ github.workflow == 'Build All' && github.sha || '' }}
           FFBUILD_REF: ${{ needs.select.outputs.ref }}
           FFBUILD_COMMIT: ${{ needs.select.outputs.commit }}
           FFBUILD_SHA512: ${{ needs.select.outputs.sha512 }}
@@ -146,25 +143,25 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: ${{ !cancelled() && needs.select.outputs.version == 'master' && needs.select.outputs.commit == '' && hashFiles('ffbuild-source.json') != '' }}
         with:
-          name: ffbuild-source-a${{ github.run_attempt }}
+          name: ffbuild-source-${{ inputs.yaml }}-a${{ github.run_attempt }}
           path: ffbuild-source.json
           retention-days: 30
           if-no-files-found: error
       - uses: actions/upload-artifact@v6
         with:
-          name: ffbuild-generated-ports-a${{ github.run_attempt }}
+          name: ffbuild-generated-ports-${{ inputs.yaml }}-a${{ github.run_attempt }}
           path: _work/ffbuild/generated-ports/
           retention-days: 5
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: native-abi-plan-a${{ github.run_attempt }}
+          name: native-abi-plan-${{ inputs.yaml }}-a${{ github.run_attempt }}
           path: abi-evidence/
           retention-days: 7
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v6
         with:
-          name: ffbuild-plan-a${{ github.run_attempt }}
+          name: ffbuild-plan-${{ inputs.yaml }}-a${{ github.run_attempt }}
           path: ffbuild-plan.json
           retention-days: 30
 
@@ -190,7 +187,7 @@ jobs:
       - uses: actions/download-artifact@v8
         if: steps.download-lookup.outputs.cache-hit != 'true'
         with:
-          name: ffbuild-generated-ports-a${{ needs.plan.outputs.plan_attempt }}
+          name: ffbuild-generated-ports-${{ inputs.yaml }}-a${{ needs.plan.outputs.plan_attempt }}
           path: _work/ffbuild/generated-ports
       - name: Restore dependency source downloads
         if: steps.download-lookup.outputs.cache-hit != 'true'
@@ -223,6 +220,7 @@ jobs:
       contents: read
       actions: read
     with:
+      yaml: ${{ inputs.yaml }}
       triplet: ${{ matrix.triplet }}
       seed_abi: ${{ matrix.abi }}
       seed_key: ${{ matrix.seed_key }}
@@ -266,11 +264,12 @@ jobs:
       - name: Recover successful matrix artifacts from the exact plan
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET_VERSION: ${{ inputs.yaml }}
           PLAN_ATTEMPT: ${{ needs.plan.outputs.plan_attempt }}
-        run: python -m ffbuild.run_artifacts --plan-attempt "$PLAN_ATTEMPT"
+        run: python -m ffbuild.run_artifacts --yaml "$TARGET_VERSION" --plan-attempt "$PLAN_ATTEMPT"
       - name: Publish verified single-version Release
         env:
-          FFBUILD_AUTOMATIC: ${{ inputs.automatic || '' }}
+          FFBUILD_AUTOMATIC: ${{ github.workflow == 'Build All' && github.sha || '' }}
           GH_TOKEN: ${{ steps.bot.outputs.token }}
           FFBUILD_PUBLISH: "true"
           FFBUILD_PUBLISH_VERSION: ${{ needs.select.outputs.version }}
@@ -280,3 +279,19 @@ jobs:
           GIT_COMMITTER_NAME: ffmpeg-dev
           GIT_COMMITTER_EMAIL: ffmpeg-dev@users.noreply.github.com
         run: python -m ffbuild publish --artifacts-dir artifacts --data-dir data --plan-file ffbuild-plan.json
+
+
+  auto-heal:
+    needs: [select, plan, build]
+    if: ${{ !cancelled() && needs.build.result == 'failure' && needs.select.outputs.production == 'true' }}
+    uses: ./.github/workflows/auto-heal.yml
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    with:
+      yaml: ${{ inputs.yaml }}
+      run_id: ${{ github.run_id }}
+      attempt: ${{ github.run_attempt }}
+      plan_attempt: ${{ needs.plan.outputs.plan_attempt }}
+    secrets: inherit
