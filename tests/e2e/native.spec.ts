@@ -76,7 +76,7 @@ test("native metadata inspector and legacy links", async ({ page }) => {
     .click();
   const d = page.getByRole("dialog");
   await expect(d.getByText("Package format", { exact: true })).toBeVisible();
-  await expect(d.getByText("2", { exact: true })).toBeVisible();
+  await expect(d.getByText("1", { exact: true })).toBeVisible();
   await expect(d.getByText("2026-11-25", { exact: true })).toBeVisible();
   await d.getByRole("button", { name: "Debug", exact: true }).click();
   await expect(

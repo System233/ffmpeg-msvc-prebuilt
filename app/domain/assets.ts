@@ -44,10 +44,10 @@ export function validAssetSet(variant: Variant, linkage: string): boolean {
   if (variant.debug && variant.develop) return false;
   if ((variant.abi === undefined) !== (variant.format === undefined))
     return false;
-  if (variant.format !== undefined && variant.format !== 2) return false;
+  if (variant.format !== undefined && variant.format !== 1) return false;
   if (linkage === "static") return !variant.debug && !variant.develop;
   if (linkage !== "shared") return false;
-  return variant.format === 2
+  return variant.format === 1
     ? !!variant.debug && !variant.develop
     : !variant.debug;
 }

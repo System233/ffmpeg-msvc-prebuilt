@@ -26,7 +26,8 @@ function native(
   const stem = "ffmpeg-" + version + "_" + key;
   return {
     abi: "b".repeat(64),
-    format: 2,
+    format: 1,
+    ...(version === "master" ? { recipe_abi: "c".repeat(64) } : {}),
     ...(reuse ? { date: "2026-11-24" } : {}),
     binary: asset(stem + "-" + date + ".zip"),
     ...(key.includes("-shared-")

@@ -14,8 +14,7 @@ Use CMake 3.21+ and MSVC. Create these two files in your project directory.
 cmake_minimum_required(VERSION 3.21)
 project(myapp C)
 
-list(APPEND CMAKE_MODULE_PATH "${FFMPEG_ROOT}/share/ffmpeg")
-find_package(FFmpeg MODULE REQUIRED)
+find_package(FFmpeg CONFIG REQUIRED)
 
 add_executable(myapp main.c)
 target_link_libraries(myapp PRIVATE FFmpeg::FFmpeg)
@@ -36,11 +35,13 @@ int main(void) {
 Configure, build and run in PowerShell (Visual Studio multi-config generator, x64):
 
 ```powershell
-cmake -S . -B build -A x64 "-DFFMPEG_ROOT=C:/Tools/ffmpeg"
+cmake -S . -B build -A x64 "-DCMAKE_PREFIX_PATH=C:/Tools/ffmpeg"
 cmake --build build --config Release
 $env:Path = "C:\Tools\ffmpeg\bin;$env:Path"
 .\build\Release\myapp.exe
 ```
+
+For older archives without `FFmpegConfig.cmake`, see [the original discovery method](#how-it-works).
 
 The program should print the FFmpeg version. For ARM64, x86 or ARM, select the matching generator platform (Win32 for x86). With Ninja or similar generators, use the matching MSVC toolchain environment and omit `-A`.
 
@@ -88,7 +89,14 @@ Legacy projects can use `${FFMPEG_INCLUDE_DIRS}` and `${FFMPEG_LIBRARIES}`. With
 
 ## How it works
 
-`FFMPEG_ROOT` points to the SDK root. `CMAKE_MODULE_PATH` makes the supplied `FindFFmpeg.cmake` discoverable. It finds headers, import libraries and DLLs, creates imported targets, and selects libraries per configuration. `FFmpeg::FFmpeg` aggregates available modules; `TARGET_RUNTIME_DLLS` resolves DLLs from imported targets. Reconfigure after changing SDKs; older modules may require a fresh build directory.
+`CMAKE_PREFIX_PATH` points to the SDK root; CMake locates its `FFmpegConfig.cmake`. Both discovery modes use the same imported targets and configuration-selection logic. `TARGET_RUNTIME_DLLS` resolves DLLs from those targets. Reconfigure after changing SDKs.
+
+For previously released SDKs without Config Mode, use the original interface and pass `-DFFMPEG_ROOT=C:/Tools/ffmpeg`:
+
+```cmake
+list(APPEND CMAKE_MODULE_PATH "${FFMPEG_ROOT}/share/ffmpeg")
+find_package(FFmpeg MODULE REQUIRED)
+```
 
 ## Available targets
 
@@ -109,7 +117,8 @@ Legacy names such as `FFMPEG::ffmpeg` and `FFMPEG::avcodec` remain supported. Av
 
 | Variable | Description |
 |---|---|
-| `FFMPEG_FOUND` / `FFMPEG_VERSION` | Discovery result / version |
+| `FFmpeg_FOUND` / `FFmpeg_VERSION` | Standard discovery result / version |
+| `FFMPEG_FOUND` / `FFMPEG_VERSION` | Legacy aliases when the package is loaded |
 | `FFMPEG_INCLUDE_DIRS` | Header search paths |
 | `FFMPEG_LIBRARY_DIRS` | Library search paths |
 | `FFMPEG_LIBRARIES` / `FFMPEG_LIBRARY` | Library list |

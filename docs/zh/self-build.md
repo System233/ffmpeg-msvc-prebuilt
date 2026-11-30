@@ -66,23 +66,24 @@ python -m ffvcpkg install "ffmpeg[all-gpl]" `
 | 静态库 GPL | `ffmpeg[all-gpl,static]` |
 | 静态库 LGPL | `ffmpeg[all-lgpl,static]` |
 
-支持的 triplet：`x64-windows`、`x86-windows`、`arm64-windows`、`arm-windows`。一般选择共享库；需要静态链接 SDK 或独立可执行文件时选择静态库。
+支持的 triplet：`x64-windows`、`x86-windows`、`arm64-windows`、`arm-windows`。一般选择共享库；需要独立部署可执行文件时选择静态库。
 
 如需定制组件，参见 [构建特性参考](../reference/) 及仓库中的版本配置。特性可用性随源码版本和架构变化。
 
 ## 构建快照版本
 
-项目支持固定上游提交后构建快照。以下命令发现上游 HEAD，并生成包含快照的端口集合，同时记录固定源码信息：
+`ffbuild gen` 默认生成全部具有源码配置的端口，包括 Master。其中 Master 端口仅用于离线配方 ABI 分析，不能直接编译。若要在本地构建上游 HEAD，先解析并保存真实源码快照，再通过项目的 Python API 生成可编译的端口：
 
 ```powershell
-python -m ffbuild generate --all --include-master --master-snapshot-file snapshot.json
+python -m ffbuild.master | Set-Content -Encoding utf8 snapshot.json
+python -c "import json; from ffbuild.versions import generate_ports; generate_ports(['master'], master=json.load(open('snapshot.json', encoding='utf-8-sig')))"
 python -m ffvcpkg install "ffmpeg[all-gpl]" `
   --triplet=x64-windows `
   --overlay-ports=_work/ffbuild/generated-ports/ffmpeg-master `
   --overlay-ports=ports
 ```
 
-若要复现某次快照，可使用 `--describe`、`--commit`、`--sha512` 指定该构建的源码标识、完整提交及源归档校验值。
+保留 `snapshot.json` 及对应的项目提交。复现构建时，直接使用已保存的快照重新生成端口，无需再次解析上游 HEAD。
 
 ## 使用构建结果
 
@@ -92,6 +93,6 @@ python -m ffvcpkg install "ffmpeg[all-gpl]" `
 & "$env:VCPKG_ROOT/installed/x64-windows/tools/ffmpeg/ffmpeg.exe" -version
 ```
 
-对于共享库 构建，将对应安装前缀传给 CMake 的 `FFMPEG_ROOT` 即可使用 SDK，见 [开发集成](../integration/)。
+对于共享库构建，将对应安装前缀传给 CMake 的 `CMAKE_PREFIX_PATH` 即可使用 SDK，见 [开发集成](../integration/)。
 
 上述命令用于本地构建与安装，不会生成 GitHub Release 或自动上传任何产物。公开 ZIP 的差分打包、验证和发布是独立流程，详细实现见 [项目构建工具文档](https://github.com/System233/ffmpeg-msvc-prebuilt/blob/main/docs/build-tools.md)。

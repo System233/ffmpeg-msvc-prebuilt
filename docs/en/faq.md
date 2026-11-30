@@ -48,15 +48,14 @@ These commands verify installation, inspect a media file and transcode it. Keep 
 
 ## How do I use FFmpeg in my application?
 
-Link your application against the import libraries and headers from Shared Binary. Choose the matching target architecture and set `FFMPEG_ROOT` to the extracted directory and use its supplied CMake module:
+Link your application against the import libraries and headers from Shared Binary. Choose the matching target architecture and use the supplied CMake Config Package:
 
 ```cmake
-list(APPEND CMAKE_MODULE_PATH "${FFMPEG_ROOT}/share/ffmpeg")
-find_package(FFmpeg MODULE REQUIRED)
+find_package(FFmpeg CONFIG REQUIRED)
 target_link_libraries(myapp PRIVATE FFmpeg::FFmpeg)
 ```
 
-Here myapp is an existing CMake target. Configure with `-DFFMPEG_ROOT=C:/Tools/ffmpeg` and make the matching DLLs available at runtime. Without CMake, configure include, lib and runtime DLL paths manually. See the [complete CMake example](/integration/#minimal-version) and [automatic DLL deployment](/integration/#with-dll-deployment-windows-shared-builds).
+Here myapp is an existing CMake target. Configure with `-DCMAKE_PREFIX_PATH=C:/Tools/ffmpeg` and make the matching DLLs available at runtime. Without CMake, configure include, lib and runtime DLL paths manually. See the [complete CMake example](/integration/#minimal-version) and [automatic DLL deployment](/integration/#with-dll-deployment-windows-shared-builds).
 
 ## How do I use debug libraries?
 

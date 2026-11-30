@@ -14,8 +14,7 @@
 cmake_minimum_required(VERSION 3.21)
 project(myapp C)
 
-list(APPEND CMAKE_MODULE_PATH "${FFMPEG_ROOT}/share/ffmpeg")
-find_package(FFmpeg MODULE REQUIRED)
+find_package(FFmpeg CONFIG REQUIRED)
 
 add_executable(myapp main.c)
 target_link_libraries(myapp PRIVATE FFmpeg::FFmpeg)
@@ -36,11 +35,13 @@ int main(void) {
 在 PowerShell 中配置、编译并运行（以下以 Visual Studio 多配置生成器、x64 为例）：
 
 ```powershell
-cmake -S . -B build -A x64 "-DFFMPEG_ROOT=C:/Tools/ffmpeg"
+cmake -S . -B build -A x64 "-DCMAKE_PREFIX_PATH=C:/Tools/ffmpeg"
 cmake --build build --config Release
 $env:Path = "C:\Tools\ffmpeg\bin;$env:Path"
 .\build\Release\myapp.exe
 ```
+
+历史压缩包如果没有 `FFmpegConfig.cmake`，请参见[原有查找方式](#工作原理)。
 
 程序应输出 FFmpeg 版本。ARM64、x86、ARM 需选择对应生成器平台（x86 使用 Win32）；Ninja 等生成器需要在相应 MSVC 工具链环境中配置，不传 `-A`。
 
@@ -88,7 +89,14 @@ target_link_libraries(myapp PRIVATE
 
 ## 工作原理
 
-`FFMPEG_ROOT` 指向 SDK 根目录；`CMAKE_MODULE_PATH` 使 CMake 找到随包提供的 `FindFFmpeg.cmake`。该模块查找头文件、导入库和 DLL，创建导入目标，并按配置选择库。`FFmpeg::FFmpeg` 聚合所有可用模块；`TARGET_RUNTIME_DLLS` 根据导入目标解析运行时 DLL。更换 SDK 后重新配置，旧版模块必要时使用新的构建目录。
+`CMAKE_PREFIX_PATH` 指向 SDK 根目录，CMake 自动查找 `FFmpegConfig.cmake`。两种查找方式共用导入目标与配置选择逻辑。`TARGET_RUNTIME_DLLS` 根据导入目标解析运行时 DLL。更换 SDK 后重新配置。
+
+如果使用尚未包含 Config 接口的历史 SDK，请继续使用原有方式，并传入 `-DFFMPEG_ROOT=C:/Tools/ffmpeg`：
+
+```cmake
+list(APPEND CMAKE_MODULE_PATH "${FFMPEG_ROOT}/share/ffmpeg")
+find_package(FFmpeg MODULE REQUIRED)
+```
 
 ## 可用目标
 
@@ -109,7 +117,8 @@ target_link_libraries(myapp PRIVATE
 
 | 变量 | 说明 |
 |---|---|
-| `FFMPEG_FOUND` / `FFMPEG_VERSION` | 查找结果 / 版本 |
+| `FFmpeg_FOUND` / `FFmpeg_VERSION` | 标准查找结果 / 版本 |
+| `FFMPEG_FOUND` / `FFMPEG_VERSION` | 加载包后的兼容变量 |
 | `FFMPEG_INCLUDE_DIRS` | 头文件搜索路径 |
 | `FFMPEG_LIBRARY_DIRS` | 库搜索路径 |
 | `FFMPEG_LIBRARIES` / `FFMPEG_LIBRARY` | 库列表 |

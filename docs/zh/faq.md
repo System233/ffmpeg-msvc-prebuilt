@@ -48,15 +48,14 @@ ffmpeg -i input.mp4 output.mkv
 
 ## 如何在自己的程序中使用 FFmpeg？
 
-使用共享库二进制包中的头文件和导入库即可集成 FFmpeg。选择与目标程序架构一致的构建，将解压目录设为 `FFMPEG_ROOT`，使用随包提供的 CMake 模块：
+使用共享库二进制包中的头文件和导入库即可集成 FFmpeg。选择与目标程序架构一致的构建，使用随包提供的 CMake Config 接口：
 
 ```cmake
-list(APPEND CMAKE_MODULE_PATH "${FFMPEG_ROOT}/share/ffmpeg")
-find_package(FFmpeg MODULE REQUIRED)
+find_package(FFmpeg CONFIG REQUIRED)
 target_link_libraries(myapp PRIVATE FFmpeg::FFmpeg)
 ```
 
-其中 myapp 是已有的 CMake 目标。配置时传入 `-DFFMPEG_ROOT=C:/Tools/ffmpeg`；运行时确保匹配的 DLL 可加载。如果不使用 CMake，则手动设置 include、lib 和运行时 DLL 路径。参见 [完整 CMake 示例](/integration/#最小版本) 及 [DLL 自动部署](/integration/#带-dll-自动部署windows-共享构建)。
+其中 myapp 是已有的 CMake 目标。配置时传入 `-DCMAKE_PREFIX_PATH=C:/Tools/ffmpeg`；运行时确保匹配的 DLL 可加载。如果不使用 CMake，则手动设置 include、lib 和运行时 DLL 路径。参见 [完整 CMake 示例](/integration/#最小版本) 及 [DLL 自动部署](/integration/#带-dll-自动部署windows-共享构建)。
 
 ## 如何使用调试库？
 

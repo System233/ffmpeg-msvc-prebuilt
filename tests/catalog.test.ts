@@ -35,7 +35,7 @@ describe("catalog domain", () => {
         {
           binary,
           debug: { ...binary, file: "debug.zip" },
-          format: 2,
+          format: 1,
           abi: "b".repeat(64),
         },
         "shared",
@@ -128,17 +128,17 @@ describe("asset set validation", () => {
   const native = { binary, abi: "b".repeat(64) };
   it("requires exactly the expected artifacts for the native format", () => {
     expect(validAssetSet({ binary, develop }, "shared")).toBe(true);
-    expect(validAssetSet({ ...native, format: 2, debug }, "shared")).toBe(true);
-    expect(validAssetSet({ ...native, format: 2 }, "static")).toBe(true);
+    expect(validAssetSet({ ...native, format: 1, debug }, "shared")).toBe(true);
+    expect(validAssetSet({ ...native, format: 1 }, "static")).toBe(true);
     for (const v of [
-      { ...native, format: 2 as const, develop },
-      { ...native, format: 2 as const },
+      { ...native, format: 1 as const, develop },
+      { ...native, format: 1 as const },
       { ...native, debug },
-      { ...native, format: 2 as const, debug, develop },
+      { ...native, format: 1 as const, debug, develop },
       { binary, debug },
     ])
       expect(validAssetSet(v, "shared")).toBe(false);
-    for (const format of [1, 3, 4, 99]) {
+    for (const format of [0, 2, 3, 4, 99]) {
       expect(
         validAssetSet(
           { ...native, format, debug } as unknown as Variant,
@@ -146,13 +146,13 @@ describe("asset set validation", () => {
         ),
       ).toBe(false);
     }
-    expect(validAssetSet({ ...native, format: 2, debug }, "static")).toBe(
+    expect(validAssetSet({ ...native, format: 1, debug }, "static")).toBe(
       false,
     );
   });
   it("identifies primary package purpose without altering its identity", () => {
     expect(
-      describeAssets({ ...native, format: 2, debug }, "shared").map(
+      describeAssets({ ...native, format: 1, debug }, "shared").map(
         (a) => a.role,
       ),
     ).toEqual(["release-sdk", "debug-addon"]);
