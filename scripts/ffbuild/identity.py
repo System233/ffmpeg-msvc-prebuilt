@@ -73,7 +73,7 @@ def public_version(record: dict) -> str:
 
 
 ASSET_KINDS = ("binary", "develop", "debug")
-PACKAGE_FORMAT_VERSION = 2
+PACKAGE_FORMAT_VERSION = 1
 
 
 def expected_asset_kinds(linkage: str, package_format: int) -> set[str]:

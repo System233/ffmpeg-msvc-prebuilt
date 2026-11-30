@@ -1,4 +1,4 @@
-name: OpenCode Auto-Heal
+name: FFmpeg Auto-Heal
 
 on:
   workflow_run:
@@ -26,22 +26,18 @@ concurrency:
 
 jobs:
   triage:
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'pull_request' || ((github.event.workflow_run.event == 'workflow_dispatch' || github.event.workflow_run.event == 'schedule') && github.event.workflow_run.head_branch == 'main') }}
+    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'pull_request' || ((github.event.workflow_run.event == 'workflow_dispatch' || github.event.workflow_run.event == 'schedule' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.name == 'Build All FFmpeg Versions')) && github.event.workflow_run.head_branch == 'main')) }}
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.analyze.outputs.matrix }}
-      has_repairs: ${{ steps.analyze.outputs.has_repairs }}
+      repair_target: ${{ steps.analyze.outputs.repair_target }}
       bot_pr: ${{ steps.analyze.outputs.bot_pr }}
-      bot_branch: ${{ steps.analyze.outputs.bot_branch }}
       bot_target: ${{ steps.analyze.outputs.bot_target }}
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: main
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
       - uses: ./.github/actions/setup-python
-        with:
-          requirements: requirements.txt
       - name: Fetch failed run, native ABI plan, jobs and build logs
         id: analyze
         env:
@@ -55,79 +51,225 @@ jobs:
           python -m ffbuild autoheal triage "${args[@]}"
       - uses: actions/upload-artifact@v6
         with:
-          name: autoheal-triage
+          name: autoheal-triage-a${{ github.run_attempt }}
           path: autoheal-triage.json
           retention-days: 7
 
   repair:
     needs: [triage, sync-pr]
-    if: ${{ always() && needs.triage.outputs.has_repairs == 'true' && (needs.sync-pr.result == 'success' || needs.sync-pr.result == 'skipped') }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        include: ${{ fromJSON(needs.triage.outputs.matrix) }}
-    concurrency:
-      group: autoheal-repair-${{ matrix.yaml }}
-      cancel-in-progress: false
-      queue: max
+    if: ${{ always() && needs.triage.outputs.repair_target != '' && (needs.sync-pr.result == 'success' || needs.sync-pr.result == 'skipped') }}
+    runs-on: windows-2022
     permissions:
       contents: read
       actions: read
-    env:
-      OPENCODE_VERSION: '1.17.9'
-      OPENCODE_SHA256: '85aeac95258d409d16ca34f1cfcd74c78d9d1a70b0a4154128b588e1405384f9'
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: main
+          ref: ${{ github.workflow_sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: autoheal-triage
-      - uses: ./.github/actions/setup-python
+          name: autoheal-triage-a${{ github.run_attempt }}
+      - uses: ./.github/actions/setup-vcpkg
+        id: config
+      - uses: ./.github/actions/prepare-repair
+        id: source
         with:
-          requirements: requirements.txt
-      - name: Install pinned OpenCode
+          target: ${{ needs.triage.outputs.repair_target }}
+          cache-dir: ${{ steps.config.outputs.cache_dir }}
+          downloads-dir: ${{ steps.config.outputs.downloads_dir }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install pinned Pi
+        shell: pwsh
         run: |
-          curl -fsSL -o /tmp/opencode.tar.gz \
-            "https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/opencode-linux-x64.tar.gz"
-          echo "$OPENCODE_SHA256  /tmp/opencode.tar.gz" | sha256sum -c -
-          tar -xzf /tmp/opencode.tar.gz -C /tmp
-          mkdir -p "$HOME/.opencode/bin"
-          mv /tmp/opencode "$HOME/.opencode/bin/opencode"
-          chmod 755 "$HOME/.opencode/bin/opencode"
-          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
-      - name: Produce version-scoped repair patch
+          npm install --prefix "$env:RUNNER_TEMP/ffbuild/pi" --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@1.0.0
+      - name: Repair and validate candidate for feedback
         env:
-          GH_TOKEN: ${{ github.token }}
-          TARGET_YAML: ${{ matrix.yaml }}
-          OPCODE_MODEL: ${{ secrets.OPCODE_MODEL || 'opencode/deepseek-v4-flash-free' }}
-          OPCODE_API_KEY: ${{ secrets.OPCODE_API_KEY }}
+          FFBUILD_REPAIR_TARGET: ${{ needs.triage.outputs.repair_target }}
+          FFBUILD_REPAIR_BASE: ${{ steps.source.outputs.base }}
+          FFBUILD_REPAIR_CONTEXT_SHA256: ${{ steps.source.outputs.context_sha256 }}
+          FFBUILD_REPAIR_CONTRACT_SHA256: ${{ steps.source.outputs.contract_sha256 }}
+          FFBUILD_PI_PACKAGE: ${{ runner.temp }}/ffbuild/pi/node_modules/@earendil-works/pi-coding-agent
+          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+        shell: pwsh
         run: |
-          python -m ffbuild autoheal repair \
-            --triage autoheal-triage.json --yaml "$TARGET_YAML" \
-            --output repair-output
+          python -m ffbuild autoheal repair --triage autoheal-triage.json --yaml $env:FFBUILD_REPAIR_TARGET --output repair-output
       - uses: actions/upload-artifact@v6
         with:
-          name: autoheal-patch-${{ matrix.yaml }}-${{ matrix.signature }}
+          name: autoheal-proposal-a${{ github.run_attempt }}
           path: repair-output/
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: native-abi-repair-proposal-a${{ github.run_attempt }}
+          path: ${{ steps.config.outputs.repair_dir }}/abi-evidence/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  static-audit:
+    needs: [triage, repair]
+    if: ${{ !cancelled() && needs.repair.result == 'success' && needs.triage.outputs.repair_target != '' }}
+    runs-on: ubuntu-latest
+    outputs:
+      binding: ${{ steps.check.outputs.binding }}
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python
+      - uses: actions/download-artifact@v8
+        with:
+          name: autoheal-triage-a${{ github.run_attempt }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: autoheal-proposal-a${{ github.run_attempt }}
+          path: proposal-input
+      - name: Reject unauthorized candidate before native execution
+        id: check
+        env:
+          TARGET_YAML: ${{ needs.triage.outputs.repair_target }}
+        run: python -m ffbuild autoheal static-audit --triage autoheal-triage.json --yaml "$TARGET_YAML" --output proposal-input --github-output
+
+  verify:
+    needs: [triage, static-audit]
+    env:
+      FFBUILD_STATIC_BINDING: ${{ needs.static-audit.outputs.binding }}
+    if: ${{ !cancelled() && needs.static-audit.result == 'success' && needs.triage.outputs.repair_target != '' }}
+    runs-on: windows-2022
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: autoheal-triage-a${{ github.run_attempt }}
+      - uses: ./.github/actions/setup-vcpkg
+        id: config
+        with:
+          bootstrap: 'false'
+      - uses: actions/download-artifact@v8
+        with:
+          name: autoheal-proposal-a${{ github.run_attempt }}
+          path: ${{ steps.config.outputs.repair_dir }}-proposal
+      - name: Validate proposal identity and decline status
+        id: proposal
+        shell: pwsh
+        env:
+          TARGET_YAML: ${{ needs.triage.outputs.repair_target }}
+          PROPOSAL: ${{ steps.config.outputs.repair_dir }}-proposal
+          VERIFIED: ${{ steps.config.outputs.repair_dir }}-verified
+        run: |
+          python -m ffbuild autoheal verify --triage autoheal-triage.json --yaml $env:TARGET_YAML --proposal $env:PROPOSAL --output $env:VERIFIED --inspect --github-output
+      - uses: ./.github/actions/vcpkg-bootstrap
+        if: steps.proposal.outputs.has_candidate == 'true'
+        with:
+          tag: ${{ steps.config.outputs.vcpkg_tag }}
+          vcpkg-root: ${{ steps.config.outputs.vcpkg_root }}
+      - uses: ./.github/actions/prepare-repair
+        id: source
+        if: steps.proposal.outputs.has_candidate == 'true'
+        with:
+          target: ${{ needs.triage.outputs.repair_target }}
+          cache-dir: ${{ steps.config.outputs.cache_dir }}
+          downloads-dir: ${{ steps.config.outputs.downloads_dir }}
+      - name: Clean-build exact candidate on fresh Runner
+        if: steps.proposal.outputs.has_candidate == 'true'
+        shell: pwsh
+        env:
+          FFBUILD_REPAIR_TARGET: ${{ needs.triage.outputs.repair_target }}
+          FFBUILD_REPAIR_BASE: ${{ steps.source.outputs.base }}
+          FFBUILD_REPAIR_CONTEXT_SHA256: ${{ steps.source.outputs.context_sha256 }}
+          FFBUILD_REPAIR_CONTRACT_SHA256: ${{ steps.source.outputs.contract_sha256 }}
+          PROPOSAL: ${{ steps.config.outputs.repair_dir }}-proposal
+          VERIFIED: ${{ steps.config.outputs.repair_dir }}-verified
+        run: |
+          python -m ffbuild autoheal verify --triage autoheal-triage.json --yaml $env:FFBUILD_REPAIR_TARGET --proposal $env:PROPOSAL --output $env:VERIFIED
+      - uses: actions/upload-artifact@v6
+        with:
+          name: autoheal-patch-a${{ github.run_attempt }}
+          path: ${{ steps.config.outputs.repair_dir }}-verified/
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: native-abi-repair-patch-a${{ github.run_attempt }}
+          path: ${{ steps.config.outputs.repair_dir }}/abi-evidence/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  audit:
+    needs: [triage, static-audit, verify]
+    env:
+      FFBUILD_STATIC_BINDING: ${{ needs.static-audit.outputs.binding }}
+    if: ${{ !cancelled() && needs.verify.result == 'success' && needs.triage.outputs.repair_target != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: autoheal-triage-a${{ github.run_attempt }}
+      - uses: actions/download-artifact@v8
+        id: candidate
+        with:
+          name: autoheal-patch-a${{ github.run_attempt }}
+          path: repair-output
+      - uses: ./.github/actions/setup-python
+      - uses: actions/download-artifact@v8
+        with:
+          name: autoheal-proposal-a${{ github.run_attempt }}
+          path: proposal-input
+      - name: Review exact candidate without executing it
+        env:
+          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+          OPENAI_AUDIT_MODEL: ${{ vars.OPENAI_AUDIT_MODEL }}
+          TARGET_YAML: ${{ needs.triage.outputs.repair_target }}
+        run: |
+          python -m ffbuild autoheal audit --triage autoheal-triage.json --yaml "$TARGET_YAML" --output repair-output --audit-output audit-output --proposal proposal-input
+      - uses: actions/upload-artifact@v6
+        if: ${{ always() && steps.candidate.outcome == 'success' }}
+        with:
+          name: autoheal-audit-a${{ github.run_attempt }}
+          path: audit-output/
           retention-days: 7
           if-no-files-found: error
 
   deliver:
-    needs: [triage, repair]
-    if: ${{ always() && needs.triage.outputs.has_repairs == 'true' }}
+    needs: [triage, static-audit, verify, audit]
+    env:
+      FFBUILD_STATIC_BINDING: ${{ needs.static-audit.outputs.binding }}
+    # A failed audit job (including duplicate artifact upload) must never authorize delivery.
+    if: ${{ !cancelled() && needs.verify.result == 'success' && needs.audit.result == 'success' && needs.triage.outputs.repair_target != '' }}
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        include: ${{ fromJSON(needs.triage.outputs.matrix) }}
     concurrency:
-      group: autoheal-pr-state-${{ matrix.yaml }}
+      group: autoheal-pr-state-${{ needs.triage.outputs.repair_target }}
       cancel-in-progress: false
       queue: max
     permissions:
@@ -136,20 +278,35 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: main
+          ref: ${{ github.workflow_sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: autoheal-triage
+          name: autoheal-triage-a${{ github.run_attempt }}
       - uses: actions/download-artifact@v8
+        id: candidate
         with:
-          name: autoheal-patch-${{ matrix.yaml }}-${{ matrix.signature }}
+          name: autoheal-patch-a${{ github.run_attempt }}
           path: repair-output
       - uses: ./.github/actions/setup-python
+      - uses: actions/download-artifact@v8
+        id: audit
         with:
-          requirements: requirements.txt
+          name: autoheal-audit-a${{ github.run_attempt }}
+          path: audit-output
+      - uses: actions/download-artifact@v8
+        with:
+          name: autoheal-proposal-a${{ github.run_attempt }}
+          path: proposal-input
+      - name: Require exact independent approval before write credentials
+        id: gate
+        env:
+          TARGET_YAML: ${{ needs.triage.outputs.repair_target }}
+        run: |
+          python -m ffbuild autoheal audit-gate --triage autoheal-triage.json --yaml "$TARGET_YAML" --output repair-output --audit-output audit-output --proposal proposal-input --github-output
       - uses: actions/create-github-app-token@v3
+        if: ${{ steps.gate.outputs.approved == 'true' }}
         id: bot
         with:
           client-id: ${{ secrets.CI_BOT_CLIENT_ID }}
@@ -157,13 +314,14 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
       - name: Validate patch and synchronize bot PR
+        if: ${{ steps.gate.outputs.approved == 'true' }}
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
-          TARGET_YAML: ${{ matrix.yaml }}
+          TARGET_YAML: ${{ needs.triage.outputs.repair_target }}
         run: |
           python -m ffbuild autoheal deliver \
             --triage autoheal-triage.json --yaml "$TARGET_YAML" \
-            --output repair-output
+            --output repair-output --audit-output audit-output
 
   sync-pr:
     needs: triage
@@ -179,14 +337,12 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: main
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: autoheal-triage
+          name: autoheal-triage-a${{ github.run_attempt }}
       - uses: ./.github/actions/setup-python
-        with:
-          requirements: requirements.txt
       - uses: actions/create-github-app-token@v3
         id: bot
         with:

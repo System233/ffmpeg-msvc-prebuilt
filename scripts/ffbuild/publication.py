@@ -90,22 +90,16 @@ def _download_urls(assets: dict[str, dict], expected: set[str]) -> dict[str, str
     return urls
 
 
-def _confirm_asset(tag: str, file: Path, existing: dict) -> None:
+def _confirm_asset(tag: str, file: Path, existing: dict, *, verified: dict | None = None) -> None:
     """Never trust an existing same-name release archive without equality."""
-    if file.stat().st_size != existing.get("size"):
+    size = file.stat().st_size if verified is None else verified["size"]
+    if size != existing.get("size"):
         raise ValueError(f"Immutable Release asset has different size: {file.name}")
     digest = existing.get("digest")
-    if not isinstance(digest, str) or not digest.startswith("sha256:"):
-        # Old GitHub assets may have no digest. Download only for this fallback.
-        with tempfile.TemporaryDirectory(prefix="ffbuild-release-verify-") as scratch:
-            _run("gh", "release", "download", tag, "--repo",
-                 os.environ["GITHUB_REPOSITORY"], "--pattern", file.name,
-                 "--dir", scratch)
-            fetched = Path(scratch) / file.name
-            if not fetched.is_file():
-                raise ValueError("Release download omitted existing archive")
-            digest = "sha256:" + _digest(fetched)
-    if digest != "sha256:" + _digest(file):
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ValueError(f"Missing or invalid Release asset digest: {file.name}")
+    expected = "sha256:" + _digest(file) if verified is None else verified["digest"]
+    if digest != expected:
         raise ValueError(f"Immutable Release asset content differs: {file.name}")
 
 
@@ -121,6 +115,12 @@ def _release_assets(tag: str, files: list[Path], *, upstream_version: str,
     for file in files:
         if not file.is_file() or file.name in {".", ".."} or "/" in file.name or "\\" in file.name:
             raise ValueError("Invalid Release asset")
+    # Callers with records have already checked these exact local archives.
+    verified = ({asset["file"]: asset for record in records for asset in record["assets"].values()}
+                if records is not None else
+                {file.name: {"size": file.stat().st_size, "digest": "sha256:" + _digest(file)} for file in files})
+    if set(verified) != {file.name for file in files}:
+        raise ValueError("Verified release asset set differs from local files")
     release = _release_api(tag)
     if release is None:
         # A partly successful upload must not make the next attempt fail 422.
@@ -144,7 +144,7 @@ def _release_assets(tag: str, files: list[Path], *, upstream_version: str,
             raise ValueError(f"Immutable dated Release already exists with different assets: {tag}")
     for file in files:
         if file.name in existing:
-            _confirm_asset(tag, file, existing[file.name])
+            _confirm_asset(tag, file, existing[file.name], verified=verified[file.name])
     for file in files:
         if file.name not in existing:
             _run("gh", "release", "upload", tag, str(file))
@@ -154,7 +154,7 @@ def _release_assets(tag: str, files: list[Path], *, upstream_version: str,
         if set(final) != {file.name for file in files}:
             raise ValueError(f"Release upload is incomplete: {tag}")
         for file in files:
-            _confirm_asset(tag, file, final[file.name])
+            _confirm_asset(tag, file, final[file.name], verified=verified[file.name])
         _run("gh", "release", "edit", tag, "--draft=false", *flags)
     elif snapshot:
         _run("gh", "release", "edit", tag, *flags)
@@ -166,26 +166,13 @@ def _release_assets(tag: str, files: list[Path], *, upstream_version: str,
         final = _release_asset_list(public["id"])
         urls = _download_urls(final, {file.name for file in files})
         for file in files:
-            _confirm_asset(tag, file, final[file.name])
+            _confirm_asset(tag, file, final[file.name], verified=verified[file.name])
         return urls
 
 
 def _push_data(checkout: Path) -> None:
-    catalog.stage_index(checkout)
-    has_staged = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=checkout)
-    if has_staged.returncode == 0:
-        return
-    if has_staged.returncode != 1:
-        raise RuntimeError("Could not inspect staged data branch changes")
-    _run("git", "commit", "-m", "ffbuild: index content-addressed releases", cwd=checkout)
-    for attempt in range(3):
-        try:
-            _run("git", "pull", "--rebase", "origin", "data", cwd=checkout)
-            _run("git", "push", "origin", "HEAD:data", cwd=checkout)
-            return
-        except subprocess.CalledProcessError:
-            if attempt == 2:
-                raise
+    from .data_git import commit_catalog
+    commit_catalog(checkout, "ffbuild: index content-addressed releases")
 
 
 def _digest(path: Path) -> str:
@@ -193,49 +180,63 @@ def _digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _verify_compliance_archive(path: Path, record: dict, audit_file: Path, *, kind: str = "binary") -> None:
+def _verify_public_members(public: zipfile.ZipFile, record: dict, *, kind: str) -> set[str]:
+    path = Path(public.filename)
+    summary = record["compliance"]
+    public_names = set(public.namelist())
+    if len(public_names) != len(public.namelist()):
+        raise ValueError(f"Duplicate ZIP members: {path.name}")
+    if len({name.casefold() for name in public_names}) != len(public_names):
+        raise ValueError("Case-insensitive ZIP member collision")
+    static_members = {"ffmpeg.exe", "ffprobe.exe", "ffplay.exe", "LICENSE.txt", PUBLIC_COPYRIGHT, PUBLIC_SPDX}
+    allowed_roots = {"bin", "lib", "include", "share"} | ({"debug"} if kind == "debug" else set())
+    for name in public_names:
+        parts = name.lower().split("/")
+        if record["linkage"] == "static":
+            if name not in static_members:
+                raise ValueError(f"Unexpected public archive member: {name}")
+        elif name != "LICENSE.txt" and parts[0] not in allowed_roots:
+            raise ValueError(f"Unexpected public archive member: {name}")
+        if (name.startswith("/") or "\\" in name or ":" in name or any(part in ("", ".", "..") for part in parts) or
+                parts[0] in ("licenses", "metadata") or
+                (parts[0] == "share" and (len(parts) < 3 or parts[1] != "ffmpeg")) or
+                parts[-1] in ("control", "build_info", "vcpkg_abi_info.txt", "vcpkg.spdx.json")):
+            raise ValueError(f"Unexpected public archive member: {name}")
+    for name in public_names - {"LICENSE.txt", PUBLIC_COPYRIGHT, PUBLIC_SPDX}:
+        lower = name.lower()
+        if kind == "binary" and (lower.endswith(".pdb") or lower.startswith("debug/")):
+            raise ValueError(f"Debug payload in Binary: {name}")
+        if kind == "debug" and not (
+            (lower.startswith("bin/") and lower.endswith(".pdb")) or
+            (lower.startswith("debug/bin/") and lower.endswith((".dll", ".pdb", ".exe"))) or
+            (lower.startswith("debug/lib/") and lower.endswith((".lib", ".def", ".pc")))
+        ):
+            raise ValueError(f"Unexpected Debug add-on payload: {name}")
+    for name in ("LICENSE.txt", PUBLIC_COPYRIGHT, PUBLIC_SPDX):
+        if name not in public_names:
+            raise ValueError(f"Missing distribution license file {name}: {path.name}")
+    for name, field in ((PUBLIC_SPDX, "spdx_sha256"), (PUBLIC_COPYRIGHT, "copyright_sha256")):
+        if hashlib.sha256(public.read(name)).hexdigest() != summary.get(field):
+            raise ValueError(f"Compliance metadata hash differs for {name}: {path.name}")
+    return public_names
+
+
+def _verify_compliance_archive(path: Path, record: dict, audit_file: Path) -> bool:
     """Revalidate original installed evidence and reproduce public license files."""
     summary = record["compliance"]
     if not audit_file.is_file() or _digest(audit_file) != summary.get("audit_sha256"):
         raise ValueError("Missing or invalid internal license audit archive")
     with zipfile.ZipFile(path) as public, zipfile.ZipFile(audit_file) as archive:
         names = set(archive.namelist())
-        public_names = set(public.namelist())
-        if len(names) != len(archive.namelist()) or len(public_names) != len(public.namelist()):
-            raise ValueError(f"Duplicate ZIP members: {path.name}")
-        if len({name.casefold() for name in public_names}) != len(public_names):
-            raise ValueError("Case-insensitive ZIP member collision")
-        static_members = {"ffmpeg.exe", "ffprobe.exe", "ffplay.exe", "LICENSE.txt", PUBLIC_COPYRIGHT, PUBLIC_SPDX}
-        allowed_roots = {"bin", "lib", "include", "share"} | ({"debug"} if kind == "debug" else set())
-        for name in public_names:
-            parts = name.lower().split("/")
-            if record["linkage"] == "static":
-                if name not in static_members:
-                    raise ValueError(f"Unexpected public archive member: {name}")
-            elif name != "LICENSE.txt" and parts[0] not in allowed_roots:
-                raise ValueError(f"Unexpected public archive member: {name}")
-            if (name.startswith("/") or "\\" in name or ":" in name or any(part in ("", ".", "..") for part in parts) or
-                    parts[0] in ("licenses", "metadata") or
-                    (parts[0] == "share" and (len(parts) < 3 or parts[1] != "ffmpeg")) or
-                    parts[-1] in ("control", "build_info", "vcpkg_abi_info.txt", "vcpkg.spdx.json")):
-                raise ValueError(f"Unexpected public archive member: {name}")
-        for name in public_names - {"LICENSE.txt", PUBLIC_COPYRIGHT, PUBLIC_SPDX}:
-            lower = name.lower()
-            if kind == "binary" and (lower.endswith(".pdb") or lower.startswith("debug/")):
-                raise ValueError(f"Debug payload in Binary: {name}")
-            if kind == "debug" and not (
-                (lower.startswith("bin/") and lower.endswith(".pdb")) or
-                (lower.startswith("debug/bin/") and lower.endswith((".dll", ".pdb", ".exe"))) or
-                (lower.startswith("debug/lib/") and lower.endswith((".lib", ".def", ".pc")))
-            ):
-                raise ValueError(f"Unexpected Debug add-on payload: {name}")
-        for name in ("LICENSE.txt", PUBLIC_COPYRIGHT, PUBLIC_SPDX):
-            if name not in public_names:
-                raise ValueError(f"Missing distribution license file {name}: {path.name}")
-        for name, field in ((PUBLIC_SPDX, "spdx_sha256"), (PUBLIC_COPYRIGHT, "copyright_sha256")):
-            if hashlib.sha256(public.read(name)).hexdigest() != summary.get(field):
-                raise ValueError(f"Compliance metadata hash differs for {name}: {path.name}")
+        if len(names) != len(archive.namelist()):
+            raise ValueError(f"Duplicate ZIP members: {audit_file.name}")
+        public_names = _verify_public_members(public, record, kind="binary")
         provenance = json.loads(archive.read("metadata/BUILD_PROVENANCE.json"))
+        if os.environ.get("FFBUILD_PUBLISH") == "true" and (
+                provenance.get("ci_commit") != os.environ.get("GITHUB_SHA") or
+                provenance.get("ci_repository") != os.environ.get("GITHUB_REPOSITORY") or
+                not re.fullmatch(r"[0-9a-f]{40}", str(provenance.get("ci_commit", "")))):
+            raise ValueError("Fresh artifact source recipes differ from the production build commit")
         if provenance.get("assets") != record["assets"]:
             raise ValueError("Audit evidence does not bind the distribution assets")
         if record.get("abi_hash") and hashlib.sha256(archive.read("native/share/ffmpeg/vcpkg_abi_info.txt")).hexdigest() != record["abi_hash"]:
@@ -303,7 +304,6 @@ def _verify_compliance_archive(path: Path, record: dict, audit_file: Path, *, ki
             scope = "system-dependency" if source == "external-system" else scopes[key]
             if package["scope"] != scope:
                 raise ValueError("Dependency scope differs from archived graph")
-            verify_system_archive_members(public_names, system_dependency=scope == "system-dependency")
             if declaration != package.get("license_declaration"):
                 raise ValueError("Supplemental license declaration differs")
             if (expression, source) != (package["license_expression"], package["license_source"]):
@@ -314,9 +314,13 @@ def _verify_compliance_archive(path: Path, record: dict, audit_file: Path, *, ki
                 build_only=scope == "build-only", system_dependency=scope == "system-dependency")
             if decision != package["compatibility"]:
                 raise ValueError("License compatibility result differs")
+        system_dependency = any(package["scope"] == "system-dependency" for package in installed)
+        verify_system_archive_members(public_names, system_dependency=system_dependency)
         for name, expected in distribution_evidence(archive.read, provenance).items():
             if public.read(name) != expected:
                 raise ValueError(f"Public license evidence differs from original audit: {name}")
+
+        return system_dependency
 
 
 
@@ -351,7 +355,7 @@ def _validate_dated_record(record: dict) -> None:
 def _verify_distribution(record: dict, directory: Path, *, reused: bool = False) -> None:
     # Fresh artifacts always need the full CI evidence. Previously published
     # assets are trusted only by the current-format Data index and exact bytes.
-    if int(record.get("package_format", 1)) != PACKAGE_FORMAT_VERSION or (not reused and not record.get("compliance")):
+    if int(record.get("package_format", 0)) != PACKAGE_FORMAT_VERSION or (not reused and not record.get("compliance")):
         raise ValueError("Missing required license evidence")
     if record.get("release_date"):
         _validate_dated_record(record)
@@ -366,12 +370,15 @@ def _verify_distribution(record: dict, directory: Path, *, reused: bool = False)
         path = directory / asset["file"]
         if not path.is_file() or path.stat().st_size != asset["size"] or "sha256:" + _digest(path) != asset["digest"]:
             raise ValueError(f"Distribution asset digest or size mismatch: {asset['file']}")
-        if not reused:
-            _verify_compliance_archive(path, record, directory / audit_name(record), kind=kind)
-
-    if not reused and record["linkage"] == "shared":
+    if reused:
+        return
+    system_dependency = _verify_compliance_archive(directory / record["assets"]["binary"]["file"],
+                                                  record, directory / audit_name(record))
+    if record["linkage"] == "shared":
         with zipfile.ZipFile(directory / record["assets"]["binary"]["file"]) as binary, \
                 zipfile.ZipFile(directory / record["assets"]["debug"]["file"]) as debug:
+            debug_names = _verify_public_members(debug, record, kind="debug")
+            verify_system_archive_members(debug_names, system_dependency=system_dependency)
             shared = {n.casefold() for n in binary.namelist()}.intersection(n.casefold() for n in debug.namelist())
             evidence = {"LICENSE.txt", PUBLIC_COPYRIGHT, PUBLIC_SPDX}
             if shared != {n.casefold() for n in evidence} or any(binary.read(n) != debug.read(n) for n in evidence):
@@ -426,16 +433,6 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
                 raise ValueError(f"Invalid native vcpkg ABI: {metadata}")
         if record["variant_id"] in records:
             raise ValueError(f"Duplicate FFmpeg variant: {record['variant_id']}")
-        for asset in record.get("assets", {}).values():
-            if Path(asset["file"]).name != asset["file"]:
-                raise ValueError("Invalid asset filename")
-            path = artifacts_dir / asset["file"]
-            if not path.is_file():
-                raise FileNotFoundError(f"Missing release archive: {path}")
-            if asset.get("size") and path.stat().st_size != asset["size"]:
-                raise ValueError(f"Archive size mismatch: {path}")
-            if asset.get("digest") and asset["digest"] != "sha256:" + _digest(path):
-                raise ValueError(f"Archive digest mismatch: {path}")
         if record.get("release_date") and record.get("publication_date"):
             raise ValueError("Fresh artifact cannot claim a reuse publication date")
         _verify_distribution(record, artifacts_dir)
@@ -507,13 +504,15 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
         from .identity import public_version
         request = plan.get("request") if expected_plan is not None else None
         if (os.environ.get("GITHUB_REF") != "refs/heads/main" or
-                os.environ.get("GITHUB_EVENT_NAME") not in ("workflow_dispatch", "schedule") or
+                os.environ.get("GITHUB_EVENT_NAME") not in ("workflow_dispatch", "schedule", "push") or
                 not request or request.get("production") is not True or
                 request.get("yaml") != os.environ.get("FFBUILD_PUBLISH_VERSION") or
                 request.get("date") != os.environ.get("FFBUILD_PUBLISH_DATE") or
                 commit_sha(request.get("repository_commit")) != commit_sha(os.environ.get("GITHUB_SHA")) or
                 len(groups) != 1):
             raise ValueError("Publication differs from verified production request")
+        if os.environ.get("GITHUB_EVENT_NAME") == "push" and (request["yaml"] != "master" or os.environ.get("GITHUB_WORKFLOW") != "Build All FFmpeg Versions"):
+            raise ValueError("Only validated Master recipe pushes may publish")
         group = next(iter(groups.values()))
         from .native_abi import build_requests
         expected_rows, blocked = build_requests(version=request["yaml"],
@@ -525,7 +524,7 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
         if ({(r["triplet"], r["linkage"], r["license"]) for r in group} != expected_slots or
                 len(group) != len(expected_slots)) or any(public_version(r) != request["yaml"] or
                 r.get("publication_date", r["release_date"]) != request["date"] for r in group):
-            raise ValueError("Production requires all 16 variants of the selected version")
+            raise ValueError("Production requires the complete configured target matrix")
         if request["yaml"] == "master":
             pin = snapshot({k: request[k] for k in ("ref", "commit", "sha512")})
             if any(r.get("source_commit") != pin["commit"] for r in group):
@@ -561,7 +560,7 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
         for source, target in reused:
             _fetch_reused(source, reused_dir)
         if production:
-            from .release_trigger import publication_tag_candidate, write_publication_tag, git
+            from .release_trigger import publication_tag_candidate, write_publication_tag, git, automatic_publication_allowed
             group = next(iter(groups.values()))
             _, _, batch_record = catalog.release_from_records(group)
             # Content identity binds every published slot, SHA256, ABI and source.
@@ -570,6 +569,9 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
             commit = request["repository_commit"]
             if git("rev-parse", "HEAD") != commit:
                 raise ValueError("Publication checkout differs from verified build")
+            if not automatic_publication_allowed(request["yaml"], os.environ.get("FFBUILD_AUTOMATIC", "")):
+                print(f"Skipping publication of superseded automatic version: {request['yaml']}")
+                return []
             tag, exists = publication_tag_candidate(request["yaml"], request["date"], commit, batch)
             for record in group:
                 record["publication_tag"] = tag
@@ -626,9 +628,13 @@ def recover_index(tag: str, data_dir: Path) -> None:
     kind, key = ("master", int(day[:4])) if version == "master" else ("releases", version)
     release = dict(batch_record, tag=tag)
     rows = catalog.expanded(kind, key, release)
-    from .targets import load_targets
+    # Recover against the immutable tag's source configuration, not the
+    # current CI matrix (which may have changed since publication).
+    from .targets import load_targets, parse_ci_env
+    declared = parse_ci_env(git("show", f"{commit}:.github/ci.env"))
+    targets = load_targets(environ=declared)
     wanted = {(t.triplet, "static" if "static" in t.roots else "shared",
-               "gpl" if "all-gpl" in t.roots else "lgpl") for t in load_targets()}
+               "gpl" if "all-gpl" in t.roots else "lgpl") for t in targets}
     if len(rows) != len(wanted) or {(r["triplet"],r["linkage"],r["license"]) for r in rows} != wanted:
         raise ValueError("Incomplete recovery matrix")
     if any(r.get("package_format") != PACKAGE_FORMAT_VERSION for r in rows):

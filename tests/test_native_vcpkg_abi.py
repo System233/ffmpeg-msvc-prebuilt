@@ -48,17 +48,26 @@ class NativeABIQueries(unittest.TestCase):
             items.extend(req)
         queries = []
 
-        def native(specs, triplet, **kwargs):
-            queries.append((tuple(specs), triplet, kwargs['port_overlay'].name))
-            self.assertEqual(1, len(specs))
-            return {f"{spec.split('[', 1)[0]}_{triplet}":
-                    str(len(queries)) * 64 for spec in specs}
+        def native(packages, triplet, **kwargs):
+            queries.append((tuple(packages), triplet, kwargs['port_overlay'].name))
+            self.assertEqual(2, len(packages))
+            self.assertEqual("ffmpeg-tester", packages[1])
+            graph = {f"{spec.split('[', 1)[0]}_{triplet}":
+                     str(len(queries)) * 64 for spec in packages}
+            graph[f"zlib_{triplet}"] = "a" * 64
+            if kwargs.get("specs") is not None:
+                kwargs["specs"].update({key: key.split("_")[0]+"[core]:"+triplet for key in graph})
+            return graph
 
+        batches = {}
         with mock.patch('ffbuild.native_abi.native_abi_query', side_effect=native):
-            results = scan_native_abis(items)
+            results = scan_native_abis(items, dependency_batches=batches)
+        self.assertEqual(4, len(batches))
+        self.assertTrue(all(batch == {"abis":{"zlib_x64-windows":"a"*64},"specs":{"zlib_x64-windows":"zlib[core]:x64-windows"}} for batch in batches.values()))
         self.assertEqual(4, len(results))
         self.assertEqual(4, len(queries))
         self.assertEqual(4, len({item['id'] for item in results}))
+        self.assertEqual(4, len({item['native_graph_sha256'] for item in results}))
         self.assertEqual({'ffmpeg'}, {item['port'] for item in results})
         self.assertEqual({'ffmpeg-tester'}, {item['tester_port'] for item in results})
         self.assertEqual({'ffmpeg-8-1-3', 'ffmpeg-9-1'}, {entry[2] for entry in queries})
@@ -75,6 +84,8 @@ class NativeABIQueries(unittest.TestCase):
 
             def fake_run(args, **kwargs):
                 calls.append(args)
+                self.assertEqual(1, args.count('--x-abi-tools-use-exact-versions'))
+                self.assertEqual('1', kwargs['env']['VCPKG_FORCE_DOWNLOADED_BINARIES'])
                 output_arg = next(arg for arg in args if arg.startswith(
                     '--x-write-nuget-packages-config='))
                 output = Path(output_arg.split('=', 1)[1])
@@ -101,10 +112,25 @@ class NativeABIQueries(unittest.TestCase):
 
     def test_preflight_rejects_abi_drift(self):
         job = {'yaml': '8.1.3', 'port': 'ffmpeg', 'package': 'ffmpeg[base]',
-               'triplet': 'x64-windows', 'abi_hash': 'a' * 64}
+               'triplet': 'x64-windows', 'abi_hash': 'a' * 64,
+               'tester_port': 'ffmpeg-tester', 'native_graph_sha256': 'c'*64}
         with mock.patch('ffbuild.native_abi.native_abi_query', return_value={
                 'ffmpeg_x64-windows': 'b' * 64}):
             with self.assertRaisesRegex(ValueError, "ABI changed"):
+                verify_job_abi(job)
+
+
+    def test_preflight_rejects_tester_only_abi_drift(self):
+        from ffbuild.native_abi import graph_digest
+        planned = {"ffmpeg_x64-windows": "a"*64, "ffmpeg-tester_x64-windows": "b"*64}
+        job = {"yaml": "8.1.3", "port": "ffmpeg", "tester_port": "ffmpeg-tester",
+               "package": "ffmpeg[base]", "triplet": "x64-windows", "abi_hash": "a"*64,
+               "native_graph_sha256": graph_digest(planned)}
+        with mock.patch("ffbuild.native_abi.native_abi_query", return_value=planned):
+            self.assertEqual("a"*64, verify_job_abi(job))
+        with mock.patch("ffbuild.native_abi.native_abi_query",
+                        return_value=dict(planned, **{"ffmpeg-tester_x64-windows": "c"*64})):
+            with self.assertRaisesRegex(ValueError, "ABI graph changed"):
                 verify_job_abi(job)
 
 
@@ -121,14 +147,16 @@ class VersionedPorts(unittest.TestCase):
             self.assertIn('vcpkg_find_acquire_program(NASM)', recipe)
             self.assertIn('vcpkg_find_acquire_program(GASPREPROCESSOR)', recipe)
             self.assertIn('vcpkg_find_acquire_program(PKGCONFIG)', recipe)
-            self.assertIn('z_vcpkg_setup_pkgconfig_path(CONFIG RELEASE)', recipe)
-            self.assertIn('z_vcpkg_setup_pkgconfig_path(CONFIG DEBUG)', recipe)
+            self.assertIn('ffmpeg_setup_native_pkgconfig(RELEASE)', recipe)
+            self.assertIn('ffmpeg_setup_native_pkgconfig(DEBUG)', recipe)
+            self.assertIn('z_vcpkg_setup_pkgconfig_path(CONFIG ${_config})', recipe)
             self.assertIn('z_vcpkg_restore_pkgconfig_path()', recipe)
             self.assertIn('manual-tools/ffmpeg-bin2c', recipe)
             self.assertIn('manual-tools/ffmpeg-opstool', recipe)
             self.assertIn('vcpkg_copy_tools(', recipe)
             self.assertIn('vcpkg_fixup_pkgconfig()', recipe)
-            self.assertIn('--extra-ldflags=-libpath:', recipe)
+            self.assertIn('vcpkg_host_path_list(PREPEND ENV{LIB}', recipe)
+            self.assertIn('--extra-ldflags=-L', recipe)
             self.assertIn('"${CURRENT_PACKAGES_DIR}/debug/include"', recipe)
 
     def test_generator_compiles_all_source_backed_versions(self):
@@ -146,19 +174,6 @@ class VersionedPorts(unittest.TestCase):
                 self.assertFalse(any('ffmpeg-' in str(dep)
                                      for part in manifest['features'].values()
                                      for dep in part.get('dependencies', [])))
-
-    def test_generate_all_removes_obsolete_versioned_tester_copies(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            old = root / 'ffmpeg-tester-8-1-3'
-            old.mkdir()
-            (old / 'vcpkg.json').write_text(
-                '{"name":"ffmpeg-tester-8-1-3","version":"1.0.0"}')
-            generate_all(output=root)
-            self.assertFalse(old.exists())
-            self.assertTrue((root / 'ffmpeg-8-1-3').is_dir())
-            self.assertEqual('ffmpeg', json.loads(
-                (root / 'ffmpeg-8-1-3/vcpkg.json').read_text())['name'])
 
     def test_master_source_pinned_without_network(self):
         with tempfile.TemporaryDirectory() as tmp:

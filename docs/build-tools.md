@@ -23,7 +23,7 @@ python -m ffbuild generate --all
 
 The generated Overlay lives under `_work/ffbuild/generated-ports/`.
 It contains one directory per source-backed FFmpeg release (`ffmpeg-8-1-3`,
-`ffmpeg-9-1`, etc.) and a shared virtual `ffmpeg-deps` Seed. As of November
+`ffmpeg-9-1`, etc.) with no generated dependency aggregator Port. As of November
 2026 there are 26 source-backed releases and three YAML-only inheritance
 templates. Every generated FFmpeg directory has **`name: ffmpeg`** in its
 vcpkg manifest. The directory names select source versions; they are **not**
@@ -66,21 +66,28 @@ reflected in every generated Port without silently dropping its behavior.
 
 ## CI completeness and recovery contracts
 
-- Main Push and ordinary PRs run only Ubuntu validation and unit tests.
-  No Windows ABI scan, dependency Seed, or FFmpeg compilation runs.
+- Main Push runs Ubuntu validation and unit tests, then dispatches isolated
+  production runs for the latest release of each Major and LTS line (deduplicated).
+  Stable automatic requests are bound to the validated main commit. Superseded
+  targets and stale requests skip before Windows planning. Automatic stable
+  releases are checked again before tag creation to exclude superseded versions.
+  Ordinary PRs only validate.
 - Only same-repository PRs created by the authorized GitHub App Bot with
   matching `version:<version>` labels and version-specific branches can
   compile. Their cumulative diff must preserve every other version's
-  resolved recipe, inheritance and patch bytes. They validate all 16
+  resolved recipe, inheritance and patch bytes. They validate all configured
   targets for exactly one version, without publishing.
-- The single daily workflow discovers upstream stable versions and creates
-  missing labeled PRs. Weekly Friday (06:00 UTC) directly requests a Master
-  build. There is no stable-version daily rotation.
+- The single daily workflow discovers new maintained Latest/LTS releases and
+  creates missing labeled PRs without backfilling superseded versions. Weekly
+  Friday (06:00 UTC) directly requests a Master build. There is no stable-version daily rotation.
 - Production builds are requested on main through `Build FFmpeg Release`
-  workflow_dispatch with one required YAML version, or the weekly Master
-  caller. A source pin and exact repository commit are recorded before
-  native compilation. A complete-run retry retains the original pin/date.
-  Tag pushes never trigger builds. New-version and repair PRs end at merge.
+  workflow_dispatch with one required YAML version (including automatic main
+  dispatches), or the weekly Master caller. A change to the effective Master
+  recipe invokes the same reusable release workflow directly at the validated
+  main push commit, including merged Master repairs. A source pin and exact repository commit
+  are recorded before native compilation. A complete-run retry retains the original pin/date.
+  Tag pushes never trigger builds. New-version and repair PRs validate before merge;
+  main push then schedules the applicable production builds.
 - Only after the entire build matrix and reused ZIPs have been validated does
   the publisher allocate `ffmpeg-<version>-YYMMDD` (same-day distinct
   verified batches use `R2`, `R3`, etc.) and create an annotated tag at the
@@ -94,11 +101,13 @@ reflected in every generated Port without silently dropping its behavior.
   LGPL/GPL aggregate profiles. It is reachable only through the explicitly
   selected nonfree aggregate. Target policy errors are fatal to CI planning:
   no successful matrix may quietly omit a declared preset.
-- The native ABI plan is one immutable artifact and contains at most 16
-  standard target variants for a single production version. Only missing
-  native ABIs are built on a production request; authorized Bot PRs force verification of
-  the complete target matrix. The CI output rejects plans larger than 16
-  jobs or containing more than one version; local JSON planning remains unrestricted.
+- The native ABI plan is one immutable artifact for a single production
+  version. The expected target set is generated from the declared matrix
+  dimensions and validated by identity, not a fixed number. Only missing
+  native ABIs are built on a production request unless explicit force publication
+  is requested; authorized Bot PRs force verification of the complete target matrix. CI rejects duplicate targets,
+  multiple versions and matrices beyond GitHub Actions' 256-job limit.
+  Local JSON planning remains unrestricted.
 - Agent repair is read-only with respect to GitHub. It must run
   `python -m ffbuild autoheal check-worktree` before and after committing.
   The same version scope is independently checked during delivery and PR
@@ -116,7 +125,10 @@ reflected in every generated Port without silently dropping its behavior.
 ## Validation without publication
 
 The reusable build workflow accepts explicit validation-only controls for
-authorized Bot PRs: dry_run, force, skip_publish and skip_release. Ordinary
+authorized Bot PRs: dry_run, force, skip_publish and skip_release. Explicit
+manual dispatches on main can also select dry_run with target_arch and/or
+target_license; these runs never publish and do not narrow the production
+or Bot PR matrix. Ordinary
 branch pushes cannot use this entrypoint to run native builds. The temporary
 branch-driven E2E workflow is not part of the production tree. Any additional
 remote smoke harness belongs on an isolated, separately reviewed test branch.
@@ -129,47 +141,87 @@ FFmpeg Workers start. Dependency DLLs are **not** collected or packaged as
 Release artifacts; only FFmpeg Port outputs are packaged. Versioned FFmpeg
 Ports do not imply version-specific copies of identical dependencies.
 
-The generated `ffmpeg-deps` Port has an `all` feature containing the compatible
-external libraries, with alternative dependency names in separate features.
-Its dependencies are derived from the actual compiled feature definitions for
-every source-backed FFmpeg version, including platform expressions, version
-overrides and host tools. The original mutual-exclusion groups (`ffnvcodec`,
-`ffnvcodec-11`, `libvpl`, `mfx-dispatch`) are preserved. Individual profiles
-use separate temporary install roots so vcpkg never combines conflicting
-features into one dependency graph.
+The dependency Seed is an archive set, not a vcpkg Port. Plan scans every
+source-backed stable release and, only for a Master build, the pinned Master
+recipe against the declared CI target matrix using vcpkg's native install plan.
+Identical dependency declarations are scanned once, including linkage-only variants whose
+requested Features have no dependency edges. Each native plan records the
+complete package specs (including explicit core, Features and host Triplet)
+and ABI hashes, excluding only the two FFmpeg target packages. The Seed selects a deterministic cover of the original observed graphs.
+It never combines unrelated graphs into a synthetic install batch: different
+Ports may own the same installed files even when a dry-run reports unchanged
+ABIs. vcpkg must independently reproduce each selected exact ABI and spec
+graph without an FFmpeg overlay.
+No packages outside the declared CI matrix are intentionally prebuilt.
 
-CI's work order is:
+CI's work order is (Plan and Download are shared, then each Triplet runs independently):
 
-1. `plan` generates all versioned Ports and `ffmpeg-deps`, but only scans
-   the **one selected release version** for a production request or automatic PR;
-   it outputs only the Triplets with unpublished native ABI work. The ARM SDK
+1. `plan` generates all versioned Ports including a pinned Master. It scans
+   only the **one selected release version** for publication scheduling, but
+   derives the shared dependency plan for all versions and all configured Triplets
+   when there is work. Actual selected target graphs must be covered by that
+   dependency plan. It outputs only the Triplets with unpublished native ABI work,
+   grouping their exact Worker rows without duplicating the flat plan artifact. The ARM SDK
    selection workaround is applied **before** the ABI scan, matching Prepare
    and Build runners so the planned compiler ABI does not depend on a different
    SDK selection.
-2. `download` restores a shared vcpkg downloads cache, or runs `ffbuild prepare
-   --triplet <triplet> --only-downloads` once across all four architectures and
-   saves the consolidated downloads. Previously published download caches are
-   used as fallback sources.
-3. `prepare` runs once per **needed Triplet**, restoring a prior binary Seed
-   when possible. Otherwise it runs `ffbuild prepare --triplet <triplet>` and
-   saves a consolidated native vcpkg binary cache under a new immutable key.
-4. Each `build` Worker restores the **exact same completed Seed key, read-only
-   from GitHub Actions**. A missing cache fails the job instead of silently
-   rebuilding all dependencies independently. The worker vcpkg binary source
+2. `download` checks for an exact shared vcpkg downloads cache without transferring it.
+   On a miss it restores the previous cache, runs `ffbuild.ci download` across all configured Triplets,
+   and saves the consolidated downloads. Previously published download caches are
+   used as fallback sources. Download-only execution resolves package specs,
+   not binary ABI equality across runners.
+3. The parent matrix calls `build-triplet.yml` once per **needed Triplet**.
+   Its `prepare` job restores a prior binary Seed
+   when possible. The native preparation command verifies each batch ABI against Plan before installation.
+   A new ABI set restores the previous cache for that Triplet and lets native
+   vcpkg reuse matching archives and populate only missing packages. If the
+   current identity cannot be restored, preparation retries in readwrite mode
+   against the same directory. Before publishing a new cache, it restores each
+   batch in cache-only mode and checks installed ABIs. A failed refresh is fatal.
+   The rolling persistent cache preserves the union of ABI archives for all
+   stable and Master builds within the same vcpkg tag and Triplet. If required
+   archives are missing, an older exact-plan cache can supplement the union
+   before native vcpkg builds anything. Prepare exports only the current
+   plan's verified archives as an attempt-bound artifact (five-day retention,
+   matching generated Ports), without pruning the persistent cache.
+   The persistent binary cache is only an accelerator for future Prepare runs.
+4. As soon as that Triplet's Prepare succeeds, its Worker matrix starts;
+   other Triplets do not block it. Both matrix levels disable fail-fast.
+   Each `build` Worker downloads the exact Plan's verified Seed artifact,
+   independently of eviction of persistent caches. Source downloads are an
+   optional accelerator: vcpkg downloads missing sources and pinned tools as needed.
+   Missing Seed artifacts or external binary ABIs fail the job rather than
+   rebuilding dependencies independently. The worker vcpkg binary source
    itself is `read` rather than `readwrite`, preventing redundant FFmpeg ZIP
    writes on a space-constrained Windows Runner. **Before building, the Worker
    queries vcpkg's native ABI graph including the FFmpeg Consumer Tester and
    requires a nonempty files-provider ZIP for every third-party ABI**; missing
-   dependency packages are fatal rather than locally compiled. **After building,
-   the Worker checks buildtree logs**, failing if any third-party Port was
-   compiled despite the preflight. Only the selected FFmpeg Port and its Tester
-   may build in the Worker.
+   dependency packages are fatal rather than locally compiled. Before the target
+   install, the Worker restores exact native external feature specifications
+   using `--only-binarycaching`, compares installed ABIs and verifies the
+   remaining native plan contains only FFmpeg and Tester. The target install
+   does not allow recursive replacement. **After building, the Worker checks
+   buildtree logs** as defense in depth. Only FFmpeg and Tester may build.
+5. Publish waits for all required Triplet workflows and validates the full
+   planned variant set, including reused records. An incomplete architecture
+   cannot publish a partial release. The version pipeline is serialized;
+   all required Triplets and Workers are eligible to run concurrently,
+   subject to GitHub runner capacity. No custom Job execution deadlines or
+   native compiler worker quotas are imposed.
 
-The cache namespace is scoped by pinned vcpkg version, Triplet and the
-generated Seed plus authored Port and Triplet inputs. Old `ffbuild-seed`,
-`ffbuild-native` and `vcpkg-seed` entries can supply existing binaries when
-preparing a new Seed; only `prepare` writes the consolidated GitHub cache.
-There is no independent compilation-environment fingerprint.
+The binary cache namespace is scoped by pinned vcpkg version, Triplet and
+SHA256 of the newline-joined, lexically sorted **unique external native ABIs**.
+It excludes FFmpeg, Tester, dependency grouping labels and any virtual Port.
+Each incompatible native dependency batch is recovered independently; successful batches are not restarted. GitHub cache entries cannot be overwritten. If an existing cache for the exact
+ABI identity cannot be restored but native population succeeds, Prepare saves
+a replacement under the same ABI key with a run/attempt suffix. Restore prefers
+that generation before the canonical key. Healthy cache hits never create a new persistent generation. Workers use
+only the verified Seed artifact for their Plan and Triplet.
+The dependency plan retains package names and specs for diagnostics and
+execution, not as additional cache-key inputs. Source download cache identity
+uses the union of native external specs and dependency recipe files, not
+compiler/tool ABI hashes. Only the current `ffbuild-seed` namespace may supply existing binaries;
+only `prepare` writes the consolidated GitHub binary cache. There is no independent environment fingerprint.
 
 Seed builds use `--clean-buildtrees-after-build` and
 `--clean-packages-after-build`, **not** `--clean-after-build`: the latter also
@@ -178,20 +230,41 @@ part of local Python tests or `generate --all`.
 
 ## Scan native ABIs without compiling
 
-The CI uses pinned vcpkg 2026.06.01. Its `install --dry-run` command supports
+The version-controlled environment in `.github/ci.env` is the single
+declaration of `VCPKG_TAG`, `TRIPLETS`, `LICENSES`, `LINKAGES`,
+`VCPKG_INSTALL_OPTIONS`, and `ARM_WINDOWS_SDK`. It uses literal
+KEY=VALUE lines (no shell expansion). All workflows and local tooling read
+the same declarations; explicit environment variables may narrow local
+tests. The matrix is the Cartesian product of the declared axes.
+`setup-vcpkg` initializes the Python and vcpkg environment once per native
+Runner. The CI Plan command generates the complete immutable release plan,
+native Seed plans, and cache identities. The Download and Prepare jobs
+consume that plan. Prepare hands the verified Seed to Workers via native
+artifact upload/download. Download, Prepare and Auto-Heal use the official
+cache restore Action for persistent incremental reuse, restricted to their
+current cache namespace and matching vcpkg version.
+Auto-Heal restores only the incident Triplets with the same cache action;
+four positional restore slots cover the supported Windows architectures.
+Native ABI validation and final cache-only verification still fail closed.
+Dependency submission uses one Windows Runner, one source snapshot and
+one generated Port set across all configured Triplets.
+Local tooling requires an already bootstrapped vcpkg installation. All native install modes consume VCPKG_INSTALL_OPTIONS
+and reject configuration that omits VCPKG_FORCE_DOWNLOADED_BINARIES=1 or the mandatory
+--x-abi-tools-use-exact-versions guard.
+The setup action also preserves PYTHONIOENCODING=utf-8. Its `install --dry-run` command supports
 the experimental `--x-write-nuget-packages-config=<path>` option. The resulting
 NuGet `packages.config` gives each Port's full native ABI in its
 `<version>-vcpkg<sha256>` package version.
 
 ```powershell
-python -m ffbuild scan --version 8.1.3 --output ffbuild-abi.json
+python -m ffbuild scan --version 8.1.3 --output ffbuild-abi.json --abi-evidence abi-evidence
 python -m ffbuild plan --abi-file ffbuild-abi.json --state-dir data
 ```
 
 Use `scan --history` for every source-backed stable release; the default
-without `--version` selects the latest release in each family, while the
-generator still prepares *all* versions. `scan --targets-file <yaml>` selects
-other native Package Specs/Triplets. The target declaration lists profiles
+without `--version` selects the latest release of each Major and LTS line, while the
+generator still prepares *all* versions. The shared environment declarations select
+other native Package Specs/Triplets. The matrix generator produces native package profiles
 using `ffmpeg[...]`; the scanner selects the matching version-directory
 Overlay while the native package identity remains `ffmpeg`. **Each variant
 is queried in its own vcpkg plan**, even though all Port definitions have
@@ -204,6 +277,11 @@ is built or installed, but vcpkg can invoke CMake and compile compiler-ID
 probes when computing the triplet ABI. For each requested version/Triplet/Feature profile, the scanner reads vcpkg's actual
 dependency graph and ABI hash, not another Python dependency hash. Missing
 native ABI output is a hard error, never a reason to substitute a fake hash.
+Plan, Prepare, Worker and Auto-heal retain native ABI input files and graph.json
+as diagnostic artifacts. Each input file must match its native SHA256.
+Compare corresponding graph directories with
+python -m ffbuild.ci compare-abi BEFORE AFTER to identify per-package and
+per-component changes (including tools and transitive dependency ABIs).
 
 The scan output (`schema: 3`) contains `port`, `package`, `abi_hash`,
 `triplet`, `features`, `version`, `release_date`, and Master source information.
@@ -224,14 +302,15 @@ Each CI build runs on an isolated Windows Runner, so two different FFmpeg
 versions never install their overlapping include/library paths in one tree.
 The generated Overlay is uploaded once from CI planning and restored in each
 build Worker. Before installation the Worker repeats the read-only ABI query
-for its target; it fails if its native ABI differs from the planned ABI.
+for its target and Tester; it fails if either the target ABI or the complete
+native dependency graph differs from Plan.
 
 The centrally prebuilt native vcpkg binary cache remains active for dependency reuse; `data`
 tracks **published artifacts**, not whether a package is present in cache.
 
 ## Package, data and publish
 
-The CI executes `ffbuild package --job-env FFBUILD_JOB --port-dir <package-dir>`
+The CI executes `ffbuild.ci worker-package` (the same native packager and dry-run publication gate)
 after building `ffmpeg` from the selected version-directory Port. The
 packager checks the actual installed Feature selection, upstream source
 version, Triplet, linkage and licensing policy. The **Static Binary ZIP
@@ -241,7 +320,7 @@ vcpkg ABI input file** at `share/ffmpeg/vcpkg_abi_info.txt` and refuses to publi
 from the proposed pre-build ABI. The dry-run ABI is only the proposal, not
 independent evidence that the package was built with those inputs.
 
-Package-format v2 also requires the Worker-installed vcpkg root and unpacked
+Package-format v1 also requires the Worker-installed vcpkg root and unpacked
 FFmpeg source (`--installed-root`, `--buildtrees` or `--source-tree`).
 It enumerates dependency packages actually installed and reachable from
 FFmpeg's status records, copies reachable Port copyright and original SPDX,
@@ -304,13 +383,13 @@ their copyleft terms do not by themselves determine target linkage licensing.
 The CI audit records policy version, actual license profile, scope, and selected
 license terms. Fresh publication recomputes decisions from original evidence;
 ABI reuse requires the current publication format and original archive digest.
-Policy changes must advance the publication format; no independent policy
-record is stored in Data. See SPDX 2.3 Annex D and
+Use an explicit forced publication when existing artifacts must be regenerated
+without a native ABI change. No independent policy record is stored in Data. See SPDX 2.3 Annex D and
 the GNU license list and GPL FAQ for the rule basis. The internal
 license_reviews.yaml registry supports scoped approval of unknown atoms or
 WITH exceptions: exact installed package version/revision, copyright SHA-256,
 complete expression, GNU profile, linkage and review source/reason. Explicit
-policy denials cannot be overridden. Update POLICY_VERSION and the publication format when rules change.
+policy denials cannot be overridden. The archive format describes the public layout, not the policy revision.
 
 
 The scan pins a UTC date shared by the build plan. Public filenames use
@@ -409,3 +488,75 @@ names and hashes remain in GitHub asset metadata and the Data catalog.
   Every downloaded archive still passes the normal publisher checks.
 - Same-day R2 through R99 are compared numerically throughout the catalog,
   reuse selection, and snapshot retention.
+
+Public SPDX source information includes the pinned FFmpeg upstream identity and
+checksum, CI recipe commit when available, and public dependency resource URLs
+and checksums from native vcpkg SPDX. These durable pointers improve source
+traceability without adding new ZIP members. They are not a corresponding
+source delivery mechanism or certification of LGPL relinking obligations.
+
+## CMake regression tests
+
+The shared Port still uses FFmpeg's normalized vcpkg pkg-config metadata,
+per-module dependency graph and topological cleanup. The installed Find module
+contains only relocatable module metadata. Native MSVC package dependencies
+are pinned to the matching configuration directory; bare system-library names
+remain the linker's responsibility. A public Shared Binary may use the Release
+DLLs for Debug, while an installed complete Debug Add-on selects Debug for
+every module. A native Static Port cannot fall back between configurations.
+
+The lightweight tests invoke production CMake (no full FFmpeg build).
+Use the strict parallel runner rather than serial unittest discovery:
+
+```powershell
+$env:PYTHONPATH = "scripts"
+python tests/run_cmake_contracts.py --tier quick
+```
+
+CMake and Ninja are required for consumer configuration tests; pkgconf is
+required for the actual production dependency-pipeline tests. Set
+`FFBUILD_TEST_PKGCONF` to a host pkgconf executable if it is not on PATH.
+On a Windows host with Visual Studio 2022, opt into a small real MSVC test:
+
+```powershell
+# Set the native prerequisites described in cmake-contract-baseline.md.
+python tests/run_cmake_contracts.py --tier native
+```
+
+It builds real /MT and /MTd archives, links and executes all three consumer
+modes in both configurations, checks that a wrong CRT archive produces a
+linker error, and checks that a missing Debug dependency cannot silently
+resolve from Release. The full FFmpeg Native Tester and ZIP consumer checks
+remain separate end-to-end gates. No public Static SDK is introduced.
+The local static install retains its full third-party dependency graph.
+Independent ARM32 Visual Studio consumers require CMake 3.27 or later and
+select the exact ARM_WINDOWS_SDK through the generator platform version field.
+The generated MSBuild projects must confirm that SDK before native linking.
+All independent SDK discovery modes are eligible to run concurrently.
+CMake delegates parallelism to the native build tool without a numeric
+worker quota. Every executable is verified and its output directory released;
+there is no project-defined execution deadline.
+Shared SDK private link/package/compile flags are removed without changing
+public requirements. The paired Port checks actual feature and license
+evidence; the explicit version3 switch requires GPLv3/LGPLv3 (or nonfree
+when selected). Windows pkgconf variable-path quoting is normalized for
+FFmpeg's own .pc files and producer-side library resolution also handles
+the quoting in existing dependency .pc files.
+
+The parallel runner isolates each independent fixture group without a worker
+quota or a project-defined deadline. Worker failures and missing cases are
+unsuccessful evidence. SDK archive validation uses a space-containing
+extraction path and non-interactive subprocesses.
+Third-party packages' own pkg-config files are not rewritten: a direct
+PkgConfig consumer of a static install still depends on their metadata
+being valid. The generated CMake Config interface does not invoke pkgconf.
+
+New SDKs also support `find_package(FFmpeg CONFIG REQUIRED)` with
+`-DCMAKE_PREFIX_PATH=<sdk>`. CMake's generated version file preserves
+minimum-version matching and checks target pointer width when known.
+The Config and Module entries share the same target implementation;
+the Native Tester and extracted SDK consumer exercise both entry points.
+Previously released SDKs keep the original Find Module invocation.
+
+See [CMake black-box contract baseline](cmake-contract-baseline.md) for the
+pre-fix test matrix, native prerequisites, and deliberately failing contracts.

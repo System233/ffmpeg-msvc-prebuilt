@@ -112,9 +112,10 @@ def _policy_script(spec: FeatureSet) -> str:
 
 
 def generate_port(config_name: str, *, destination: Path, ref: str = "",
-                  sha512: str = "", source_version: str | None = None) -> Path:
-    """Compile one source configuration to a clean, standalone overlay port."""
-    config, _ = read_spec(config_name)
+                  sha512: str = "", source_version: str | None = None,
+                  source_root: Path = ROOT) -> Path:
+    """Compile recipe data; always load the build engine from the trusted root."""
+    config, _ = read_spec(config_name, directory=source_root / "ffmpeg")
     if config_name == "master":
         if not (source_version and re.fullmatch(r"n?\d+\.\d+[A-Za-z0-9.+-]*", source_version)):
             raise ValueError("Master requires an upstream describe version")
@@ -143,7 +144,7 @@ def generate_port(config_name: str, *, destination: Path, ref: str = "",
     patch_dir.mkdir()
     patch_refs: list[str] = []
     for index, name in enumerate(config.get("patches", [])):
-        file = ROOT / "patches" / name
+        file = source_root / "patches" / name
         if not file.is_file():
             raise FileNotFoundError(f"Missing FFmpeg patch: {file}")
         target = f"{index:03d}-{file.name}"
@@ -164,7 +165,7 @@ def generate_port(config_name: str, *, destination: Path, ref: str = "",
     builder_dir = port / "builder"
     builder_dir.mkdir()
     for name in ("ffmpeg-portfile.cmake", "build.sh.in", "FindFFmpeg.cmake.in",
-                 "vcpkg-cmake-wrapper.cmake"):
+                 "vcpkg-cmake-wrapper.cmake", "package-config.cmake"):
         source_file = builder_source / name
         if not source_file.is_file():
             raise FileNotFoundError(f"Original FFmpeg builder missing: {source_file}")
@@ -214,96 +215,3 @@ def generate_port(config_name: str, *, destination: Path, ref: str = "",
     # Its native dependency on ffmpeg resolves the selected version directory
     # through --overlay-ports=<generated-version-port>.
     return port
-
-
-def generate_seed_port(directory: Path | None = None) -> Path:
-    """Generate the shared dependency Seed while preserving platform constraints.
-
-    A single ``all`` feature covers compatible dependencies. Alternate ports
-    selected by different FFmpeg versions are built as separate features,
-    using isolated vcpkg install roots, as in the original CI Seed workflow.
-    The inputs are the *actual* compiled version manifests, not a guessed list
-    of dependency names; host tools and per-version overrides are retained.
-    """
-    from .versions import GENERATED_PORTS, config, has_source, versions
-
-    destination = directory if directory is not None else GENERATED_PORTS
-    target = destination / "ffmpeg-deps"
-    target.mkdir(parents=True, exist_ok=True)
-    baseline, _ = read_spec("base")
-    conflicts: set[str] = set()
-    names = [name for name in versions() if has_source(name)] + ["master"]
-    # A version override can replace a different external dependency. Both
-    # sides must not be requested together by the virtual Seed's all feature.
-    for name in names:
-        source, _ = read_spec(name)
-        for feature, override in source.get("dep_overrides", {}).items():
-            conflicts.add(str(override))
-            for entry in _items(baseline.get("features", {}).get(feature, {}).get("depends")):
-                package = _entry_name(entry)
-                if not package.startswith("@"):
-                    conflicts.add(package)
-
-    # An entry's absent platform means unconditional. Otherwise combine the
-    # conditions from all versions by OR, preserving restrictions such as !arm.
-    grouped: dict[tuple[str, bool, tuple[str, ...], bool], set[str | None]] = {}
-    for name in names:
-        source, _ = read_spec(name)
-        resolved = resolve_features(source, name)
-        dependencies = [(entry, None) for entry in resolved.host_packages]
-        for feature, packages in resolved.packages.items():
-            condition = resolved.definitions[feature].get("platform")
-            dependencies.extend((entry, condition) for entry in packages)
-        for raw, fallback_platform in dependencies:
-            entry = {"name": raw} if isinstance(raw, str) else dict(raw)
-            dep_name = entry["name"]
-            if dep_name in {"ffmpeg", "ffmpeg-deps"} or dep_name.startswith("ffmpeg-tester-"):
-                continue
-            if dep_name == ffmpeg_port_name(name):
-                continue  # Recursive FFmpeg Feature, not a third-party dep.
-            key = (dep_name, bool(entry.get("host", False)),
-                   tuple(sorted(entry.get("features", ()))),
-                   entry.get("default-features", True) is not False)
-            grouped.setdefault(key, set()).add(entry.get("platform") or fallback_platform or None)
-
-    candidates: dict[str, list[tuple[tuple, dict]]] = {}
-    for key, platforms in sorted(grouped.items()):
-        dep_name, host, features, default_features = key
-        entry: dict = {"name": dep_name}
-        if host:
-            entry["host"] = True
-        if features:
-            entry["features"] = list(features)
-        if not default_features:
-            entry["default-features"] = False
-        if None not in platforms:
-            conditions = sorted(platforms)
-            entry["platform"] = (conditions[0] if len(conditions) == 1 else
-                                 " | ".join(f"({condition})" for condition in conditions))
-        candidates.setdefault(dep_name, []).append((key, entry))
-
-    compatible: list[dict] = []
-    alternatives: dict[str, list[dict]] = {}
-    for dep_name, choices in sorted(candidates.items()):
-        # Different requested vcpkg dependency features must also be isolated
-        # instead of accidentally being merged by one all-feature install.
-        if dep_name in conflicts or len(choices) > 1:
-            for index, (_, entry) in enumerate(choices):
-                label = dep_name if len(choices) == 1 else f"{dep_name}-variant-{index + 1}"
-                alternatives[label] = [entry]
-        else:
-            compatible.append(choices[0][1])
-
-    seed_features = {"all": {"description": "Compatible dependencies for all FFmpeg versions",
-                              "dependencies": compatible}}
-    seed_features.update({name: {"description": f"Alternative dependency {name}",
-                                 "dependencies": entries}
-                          for name, entries in sorted(alternatives.items())})
-    manifest = {"name": "ffmpeg-deps", "version": "1.0.0",
-                "description": "Shared FFmpeg dependency binary-cache Seed",
-                "default-features": [], "features": seed_features}
-    (target / "vcpkg.json").write_text(
-        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    (target / "portfile.cmake").write_text(
-        'set(VCPKG_POLICY_EMPTY_PACKAGE enabled)\n', encoding="utf-8")
-    return target

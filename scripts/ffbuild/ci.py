@@ -3,44 +3,368 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import re
 from pathlib import Path
 
 from .builder import patch_arm_sdk, submit_dependencies
 
 
+
+def cache_request(kind: str, *, tag: str, triplet: str = "", abi: str = "",
+                  download_specs: str = "", recipe_hash: str = "") -> dict[str, str]:
+    """Current cache identity and incremental reuse within the same namespace."""
+    from .targets import configured_triplets
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tag):
+        raise ValueError("Invalid VCPKG_TAG for cache identity")
+    if kind == "seed":
+        if triplet not in configured_triplets() or not re.fullmatch(r"[0-9a-f]{64}", abi):
+            raise ValueError("Invalid native Seed ABI cache identity")
+        prefix = f"ffbuild-seed-{tag}-{triplet}-"
+        key = prefix + abi
+    elif kind == "downloads":
+        if not re.fullmatch(r"[0-9a-f]{64}", download_specs) or not re.fullmatch(r"[0-9a-f]{64}", recipe_hash):
+            raise ValueError("Invalid source download cache identity")
+        prefix = f"ffbuild-downloads-{tag}-"
+        key = f"{prefix}{download_specs}-{recipe_hash}"
+    else:
+        raise ValueError("Unknown cache kind")
+    return {"key": key, "prefix": prefix}
+
+
+def _cache_outputs(request: dict, path: Path | None = None) -> None:
+    with open(path or os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+        for key, value in request.items():
+            output.write(f"{key}={value}\n")
+
+
+def write_json(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def seed_plans(triplets, *, evidence: Path, output: Path,
+               target_evidence: Path | None = None,
+               dependency_batches: dict | None = None) -> tuple[dict[str, str], str]:
+    from .seed import seed_identity, verify_target_coverage
+    from .native_abi import graph_digest
+    plans = {}
+    for triplet in triplets:
+        _, plan = seed_identity(triplet=triplet, evidence=evidence / triplet,
+                                dependency_batches=dependency_batches)
+        plans[triplet] = plan
+    if target_evidence is not None:
+        verify_target_coverage(plans, target_evidence)
+    write_json(output, plans)
+    specs = sorted({spec for plan in plans.values() for batch in plan["batches"]
+                    for spec in batch["specs"].values()})
+    return {t: plan["key"] for t, plan in plans.items()}, graph_digest({"specs": specs})
+
+
+def plan_release(environ=None) -> dict:
+    """One source-bound CI plan, written once after every native check succeeds."""
+    from .targets import configured_triplets, select_targets, require_complete_targets
+    from .versions import generate, generate_all, GENERATED_PORTS
+    from .native_abi import build_requests, scan_native_abis
+    from .planner import plan_native, write_github_output
+    from .state import PublishedState
+    from .catalog import validate_catalog
+    env = os.environ if environ is None else environ
+    version = env["FFBUILD_VERSION"]
+    if env["FFBUILD_PRODUCTION"] not in ("true", "false") or env["FFBUILD_FORCE"] not in ("true", "false"):
+        raise ValueError("Invalid build mode")
+    production = env["FFBUILD_PRODUCTION"] == "true"
+    force = env["FFBUILD_FORCE"] == "true"
+    if production and (env.get("FFBUILD_TARGET_ARCH") or env.get("FFBUILD_TARGET_LICENSE")):
+        raise ValueError("Production requires the full configured matrix")
+    targets = select_targets(arch=env.get("FFBUILD_TARGET_ARCH", ""), license_=env.get("FFBUILD_TARGET_LICENSE", ""))
+    pin = {key: env["FFBUILD_" + key.upper()] for key in ("ref", "commit", "sha512")}
+    if production:
+        validate_catalog(Path("data"))
+    master = pin if version == "master" else None
+    if version == "master":
+        generate(version, source_version=pin["ref"], ref=pin["commit"], sha512=pin["sha512"])
+    else:
+        generate(version)
+    triplets = configured_triplets()
+    if "arm-windows" in triplets:
+        patch_arm_sdk()
+    requests, blocked = build_requests(version=version, targets=targets, snapshot=master,
+                                       release_date=env["FFBUILD_DATE"])
+    if blocked:
+        raise ValueError(f"Unsupported native build targets: {blocked}")
+    evidence = Path("abi-evidence")
+    dependency_batches = {}
+    jobs = scan_native_abis(requests, evidence=evidence / "targets", dependency_batches=dependency_batches)
+    require_complete_targets(jobs, version=version, targets=targets)
+    result = plan_native({"schema": 3, "jobs": jobs, "blocked": blocked},
+                         state=None if force else PublishedState(directory=Path("data")), force=force)
+    if force:
+        require_complete_targets(result["jobs"], version=version, targets=targets)
+    result["request"] = dict(yaml=version, date=env["FFBUILD_DATE"],
+                             repository_commit=env["GITHUB_SHA"], pr_head=env.get("PR_HEAD", ""),
+                             pr_base=env.get("PR_BASE", ""), production=production,
+                             plan_attempt=int(env["GITHUB_RUN_ATTEMPT"]), **pin)
+    keys, downloads = {}, ""
+    if result["jobs"]:
+        generate_all(master=master)
+        if master is not None:
+            result["request"]["seed_master"] = master
+        keys, downloads = seed_plans(triplets, evidence=evidence / "seed",
+                                    output=GENERATED_PORTS / "seed-plan.json",
+                                    target_evidence=evidence / "targets", dependency_batches=dependency_batches)
+        result["request"]["download_specs"] = downloads
+    result["request"]["vcpkg_tag"] = env["VCPKG_TAG"]
+    seed_caches = {t: cache_request("seed", tag=env["VCPKG_TAG"], triplet=t, abi=abi)
+                   for t, abi in keys.items()}
+    download = (cache_request("downloads", tag=env["VCPKG_TAG"], download_specs=downloads,
+                              recipe_hash=env["CACHE_RECIPE"]) if keys else {})
+    # Runner paths are intentionally not part of the immutable release plan.
+    write_json(Path("ffbuild-plan.json"), result)
+    matrix = [{"triplet": t, "abi": keys[t],
+               "seed_key": seed_caches[t]["key"], "prefix": seed_caches[t]["prefix"],
+               "jobs": [job for job in result["jobs"] if job["triplet"] == t]}
+              for t in sorted({job["triplet"] for job in result["jobs"]})]
+    write_github_output(result, Path(env["GITHUB_OUTPUT"]), matrix=matrix)
+    _cache_outputs({"plan_attempt": result["request"]["plan_attempt"],
+                    "download_key": download.get("key", ""),
+                    "download_prefix": download.get("prefix", "")}, Path(env["GITHUB_OUTPUT"]))
+    return result
+
+
+def download_sources() -> None:
+    from .targets import configured_triplets
+    from .seed import load_seed_plan, prepare_seed, DEFAULT_PLAN
+    triplets = configured_triplets()
+    if "arm-windows" in triplets:
+        patch_arm_sdk()
+    for triplet in triplets:
+        prepare_seed(triplet=triplet, plan=load_seed_plan(DEFAULT_PLAN, triplet), only_downloads=True)
+
+
+def seed_fallback_needed(triplet: str, expected: str, matched_key: str) -> bool:
+    """Use an older exact-plan cache only if the rolling cache lacks required archives."""
+    from .seed import load_seed_plan, require_seed_archives, CacheUnavailable, DEFAULT_PLAN
+    key = cache_request("seed", tag=os.environ["VCPKG_TAG"], triplet=triplet, abi=expected)["key"]
+    if not matched_key or matched_key == key or matched_key.startswith(key + "-"):
+        return False
+    plan = load_seed_plan(DEFAULT_PLAN, triplet, expected)
+    try:
+        require_seed_archives(plan, Path(os.environ["FFBUILD_CACHE_DIR"]))
+    except CacheUnavailable:
+        return True
+    return False
+
+
+def prepare_cache(triplet: str, expected: str, *, matched_key: str = "", merged_key: str = "") -> str:
+    from .seed import load_seed_plan, populate_cache, DEFAULT_PLAN
+    plan = load_seed_plan(DEFAULT_PLAN, triplet, expected)
+    cache = Path(os.environ["FFBUILD_CACHE_DIR"])
+    key = cache_request("seed", tag=os.environ["VCPKG_TAG"], triplet=triplet, abi=expected)["key"]
+    if triplet == "arm-windows":
+        patch_arm_sdk()
+    refreshed = populate_cache(triplet=triplet, plan=plan, cache_dir=cache,
+                               evidence=Path("abi-evidence/seed-verified"))
+    # Preserve the rolling union across stable and Master requests.
+    if refreshed or not matched_key or (merged_key and merged_key != matched_key):
+        return f"{key}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+    return ""
+
+
+def repair_cache_plan(triplets: list[str]) -> dict:
+    from .targets import configured_triplets
+    from .native_platform import PE_MACHINE
+    from .versions import GENERATED_PORTS
+    if (not triplets or len(set(triplets)) != len(triplets)
+            or not set(triplets) <= set(configured_triplets())
+            or len(triplets) > len(PE_MACHINE)):
+        raise ValueError("Invalid incident Triplets")
+    if "arm-windows" in triplets:
+        patch_arm_sdk()
+    keys, _ = seed_plans(triplets, evidence=Path(os.environ["FFBUILD_REPAIR_DIR"]) / "abi-evidence/seed",
+                         output=GENERATED_PORTS / "seed-plan.json")
+    tag = os.environ["VCPKG_TAG"]
+    seeds = [cache_request("seed", tag=tag, triplet=t, abi=keys[t]) for t in triplets]
+    return {"seeds": json.dumps(seeds, separators=(",", ":"))}
+
+
+
+def worker_build() -> None:
+    from .cache_guard import load_job, install_target
+    from .versions import GENERATED_PORTS
+    from .port import ffmpeg_port_name
+    from ffvcpkg import environment
+    job = load_job("FFBUILD_JOB")
+    cache = Path(os.environ["FFBUILD_CACHE_DIR"])
+    env = environment(dict(os.environ, VCPKG_BINARY_SOURCES=f"clear;files,{cache},read"))
+    install_target(job, port=GENERATED_PORTS / ffmpeg_port_name(job["yaml"]), paths=[], env=env)
+
+
+def worker_package() -> None:
+    from .cache_guard import load_job
+    from .package import package_job
+    from .compliance import find_ffmpeg_source
+    from .publication import publish
+    root = Path(os.environ["VCPKG_ROOT"])
+    job = load_job("FFBUILD_JOB")
+    package_job(root / "packages" / f"{job['port']}_{job['triplet']}", job, Path("Release"),
+                installed_root=root / "installed", source_tree=find_ffmpeg_source(root / "buildtrees"))
+    publish(artifacts_dir=Path("Release"), data_dir=Path("data"), dry_run=True)
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="python -m ffbuild.ci")
     command = parser.add_subparsers(dest="command", required=True)
+    command.add_parser("configure")
+    command.add_parser("plan")
+    command.add_parser("download")
+    command.add_parser("worker-build")
+    command.add_parser("worker-package")
+    repair = command.add_parser("repair-cache-plan")
+    repair.add_argument("--triplets-env", required=True)
+    seed_prepare = command.add_parser("prepare-cache")
+    seed_prepare.add_argument("--triplet", required=True)
+    seed_prepare.add_argument("--expected", required=True)
+    seed_prepare.add_argument("--matched-key", default="")
+    seed_prepare.add_argument("--merged-key", default="")
+    fallback = command.add_parser("seed-fallback")
+    fallback.add_argument("--triplet", required=True)
+    fallback.add_argument("--expected", required=True)
+    fallback.add_argument("--matched-key", default="")
+    export = command.add_parser("export-seed")
+    export.add_argument("--triplet", required=True)
+    export.add_argument("--expected", required=True)
     submission = command.add_parser("submit-dependencies")
-    submission.add_argument("--triplet", required=True)
+    submission.add_argument("--triplet")
     prepare = command.add_parser("prepare-host")
     prepare.add_argument("--triplet", required=True)
-    cache = command.add_parser("verify-cache")
-    cache.add_argument("--job-env", required=True)
-    cache.add_argument("--cache-dir", required=True, type=Path)
+    compare = command.add_parser("compare-abi")
+    compare.add_argument("before", type=Path)
+    compare.add_argument("after", type=Path)
+    compare.add_argument("--output", type=Path)
+    restore = command.add_parser("restore-dependencies")
+    restore.add_argument("--job-env", default="FFBUILD_JOB")
+    restore.add_argument("--cache-dir", type=Path)
+    restore.add_argument("--abi-evidence", type=Path)
     audit = command.add_parser("audit-worker")
-    audit.add_argument("--job-env", required=True)
-    audit.add_argument("--buildtrees", required=True, type=Path)
+    audit.add_argument("--job-env", default="FFBUILD_JOB")
+    audit.add_argument("--buildtrees", type=Path)
     sdk = command.add_parser("verify-sdk")
     sdk.add_argument("--artifacts-dir", required=True, type=Path)
     sdk.add_argument("--pkgconf", type=Path)
     sdk.add_argument("--generator", default="Visual Studio 17 2022")
+    sdk.add_argument("--report", type=Path)
+    installed = command.add_parser("verify-installed-sdk")
+    installed.add_argument("--job-env", default="FFBUILD_JOB")
+    installed.add_argument("--installed-root", type=Path)
+    installed.add_argument("--pkgconf", type=Path)
+    installed.add_argument("--report", type=Path)
+    installed.add_argument("--generator", default="Visual Studio 17 2022")
     args = parser.parse_args(argv)
-    if args.command == "submit-dependencies":
-        runtime = Path(os.environ.get("RUNNER_TEMP", str(Path(__file__).resolve().parents[2] / "_work"))) / "ffbuild"
-        submit_dependencies(vcpkg_root=runtime / "vcpkg", triplet=args.triplet)
-    elif args.command == "prepare-host" and args.triplet == "arm-windows":
-        patch_arm_sdk()
-    elif args.command == "verify-cache":
-        from .cache_guard import verify_from_environment
-        verify_from_environment(job_env=args.job_env, cache_dir=args.cache_dir)
+    if args.command == "configure":
+        from .targets import workflow_defaults, ci_setting, matrix_axes
+        matrix_axes()
+        values = {name: ci_setting(name) for name in workflow_defaults()}
+        from ffvcpkg import environment, install_options
+        environment(values)
+        install_options(values["VCPKG_INSTALL_OPTIONS"])
+        # Keep the literal paths used by actions/cache: its cache version
+        # includes the configured path and compression implementation.
+        temp = os.environ["RUNNER_TEMP"]
+        root = f"{temp}/ffbuild/vcpkg"
+        values.update(VCPKG_ROOT=root, FFBUILD_CACHE_DIR=f"{temp}/ffbuild/vcpkg-cache",
+                      FFBUILD_REPAIR_DIR=f"{temp}/ffheal")
+        with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+            for key, value in values.items():
+                if "\n" in value or "\r" in value:
+                    raise ValueError(f"Multiline CI setting: {key}")
+                output.write(f"{key}={value}\n")
+        if "GITHUB_OUTPUT" in os.environ:
+            _cache_outputs({"vcpkg_tag": values["VCPKG_TAG"], "vcpkg_root": values["VCPKG_ROOT"],
+                            "cache_dir": values["FFBUILD_CACHE_DIR"],
+                            "downloads_dir": f"{root}/downloads",
+                            "repair_dir": values["FFBUILD_REPAIR_DIR"]})
+    elif args.command == "plan":
+        plan_release()
+    elif args.command == "download":
+        download_sources()
+    elif args.command == "prepare-cache":
+        _cache_outputs({"save_key": prepare_cache(args.triplet, args.expected, matched_key=args.matched_key,
+                                                  merged_key=args.merged_key)})
+    elif args.command == "seed-fallback":
+        _cache_outputs({"required": str(seed_fallback_needed(args.triplet, args.expected, args.matched_key)).lower()})
+    elif args.command == "export-seed":
+        from .seed import load_seed_plan, export_seed_archives, DEFAULT_PLAN
+        plan = load_seed_plan(DEFAULT_PLAN, args.triplet, args.expected)
+        destination = Path(os.environ["RUNNER_TEMP"]) / "ffbuild" / "seed-export"
+        export_seed_archives(plan, Path(os.environ["FFBUILD_CACHE_DIR"]), destination)
+    elif args.command == "worker-build":
+        worker_build()
+    elif args.command == "worker-package":
+        worker_package()
+    elif args.command == "repair-cache-plan":
+        _cache_outputs(repair_cache_plan(json.loads(os.environ[args.triplets_env])))
+    elif args.command == "submit-dependencies":
+        submit_dependencies(vcpkg_root=Path(os.environ["VCPKG_ROOT"]), triplet=args.triplet)
+    elif args.command == "prepare-host":
+        if args.triplet == "arm-windows":
+            patch_arm_sdk()
+    elif args.command == "compare-abi":
+        from .native_abi import compare_abi_evidence
+        report = json.dumps(compare_abi_evidence(args.before, args.after), indent=2)
+        if args.output:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(report + "\n", encoding="utf-8")
+        print(report)
+    elif args.command == "restore-dependencies":
+        from .cache_guard import load_job, restore_dependencies
+        from .port import ffmpeg_port_name
+        from .versions import GENERATED_PORTS
+        job = load_job(args.job_env)
+        root = Path(os.environ["VCPKG_ROOT"])
+        cache = args.cache_dir or Path(os.environ["FFBUILD_CACHE_DIR"])
+        env = dict(os.environ, VCPKG_BINARY_SOURCES=f"clear;files,{cache.resolve()},read")
+        restore_dependencies(job, cache, port=GENERATED_PORTS / ffmpeg_port_name(job["yaml"]),
+                             installed=root / "installed", paths=[f"--x-install-root={root / 'installed'}"], env=env,
+                             evidence=args.abi_evidence)
     elif args.command == "audit-worker":
         from .cache_guard import load_job, verify_no_dependency_builds
-        verify_no_dependency_builds(load_job(args.job_env), args.buildtrees)
-    elif args.command == "verify-sdk":
-        from .sdk_validation import validate_directory
-        validate_directory(args.artifacts_dir, generator=args.generator, pkgconf=args.pkgconf)
+        verify_no_dependency_builds(load_job(args.job_env), args.buildtrees or Path(os.environ["VCPKG_ROOT"]) / "buildtrees")
+    elif args.command in ("verify-sdk", "verify-installed-sdk"):
+        from .sdk_validation import validate_directory, validate_installed
+        if args.report:
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            args.report.unlink(missing_ok=True)
+        try:
+            if args.command == "verify-sdk":
+                pkgconf = args.pkgconf
+                if pkgconf is None and os.environ.get("GITHUB_ACTIONS") == "true":
+                    pkgconf = Path(os.environ["VCPKG_ROOT"]) / "installed/x64-windows/tools/pkgconf/pkgconf.exe"
+                results = validate_directory(args.artifacts_dir, generator=args.generator, pkgconf=pkgconf)
+            else:
+                from .cache_guard import load_job
+                job = load_job(args.job_env)
+                installed_root = args.installed_root or Path(os.environ["VCPKG_ROOT"]) / "installed"
+                pkgconf = args.pkgconf or installed_root / "x64-windows/tools/pkgconf/pkgconf.exe"
+                results = validate_installed(installed_root / job["triplet"], triplet=job["triplet"],
+                                             linkage=job["linkage"], features=job["features"],
+                                             generator=args.generator, pkgconf=pkgconf)
+            if not results or len({row["id"] for row in results}) != len(results):
+                raise ValueError("Incomplete or duplicate SDK acceptance evidence")
+        except Exception as exc:
+            if args.report:
+                args.report.write_text(json.dumps({"schema": 1, "suite": args.command,
+                                                   "passed": False, "error": str(exc)[-8000:]},
+                                                  indent=2) + "\n", encoding="utf-8")
+            raise
+        runtime_skipped = sum(row["runtime"] == "skipped" for row in results)
+        if args.report:
+            args.report.write_text(json.dumps({"schema": 1, "suite": args.command,
+                                               "passed": True, "runtime_skipped": runtime_skipped,
+                                               "results": results}, indent=2) + "\n",
+                                   encoding="utf-8")
+        suffix = f"; {runtime_skipped} runtime skips (host architecture incompatible)" if runtime_skipped else ""
+        print(f"{args.command}: {len(results)} cases passed{suffix}", flush=True)
 
 
 if __name__ == "__main__":

@@ -110,7 +110,7 @@ Private third-party static libraries are not distributed; `pkg-config --static` 
 
 ### Debug Add-on (shared only, requires Binary)
 
-New format v2 archives are differential. Historical Develop archives remain standalone.
+New format v1 archives are differential. Historical Develop archives remain standalone.
 
 - **PDB symbol files** for FFmpeg release/debug DLLs; CLI executable PDBs are included only when available and matched.
 - **Debug build libraries** under `debug/lib/` and debug DLLs under `debug/bin/`.
@@ -136,9 +136,11 @@ Extract a shared Binary archive (optionally overlay its matching Debug Add-on), 
 
 ```bash
 # Extract first, then build
-cmake -B build -DFFMPEG_ROOT=C:/path/to/extracted_prefix
+cmake -B build -DCMAKE_PREFIX_PATH=C:/path/to/extracted_prefix
 cmake --build build
 ```
+
+For older SDKs without Config Mode, use `-DFFMPEG_ROOT=...` instead.
 
 See [`examples/README.md`](./examples/README.md) for CMake, Meson, and GNU Make instructions.
 

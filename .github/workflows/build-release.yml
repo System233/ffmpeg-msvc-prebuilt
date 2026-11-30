@@ -7,11 +7,39 @@ on:
         description: 'Exactly one source-backed FFmpeg version or master'
         type: string
         required: true
+      dry_run:
+        description: 'Validate without publishing; permits optional target filters'
+        type: boolean
+        default: false
+      force:
+        description: Rebuild and publish regardless of existing ABI
+        type: boolean
+        default: false
+      automatic:
+        description: Internal validated main commit for automatic maintenance dispatch
+        type: string
+        default: ''
+      target_arch:
+        description: 'Optional validation Triplet (blank means all)'
+        type: string
+        required: false
+      target_license:
+        description: 'Optional validation license: lgpl or gpl (blank means both)'
+        type: string
+        required: false
   workflow_call:
     inputs:
       yaml:
         type: string
         required: true
+      target_arch:
+        description: Optional validation Triplet
+        type: string
+        default: ''
+      target_license:
+        description: Optional validation license
+        type: string
+        default: ''
       dry_run:
         type: boolean
         default: false
@@ -51,17 +79,18 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-python
-        with:
-          requirements: requirements.txt
       - name: Verify explicit production request or authorized CI target
         id: target
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_VERSION: ${{ inputs.yaml }}
+          AUTOMATIC: ${{ inputs.automatic || '' }}
           REQUESTED_FORCE: ${{ inputs.force }}
           SKIP_RELEASE: ${{ inputs.skip_release }}
           VALIDATION_ONLY: ${{ inputs.dry_run }}
-          SKIP_PUBLISH: ${{ inputs.skip_publish }}
+          SKIP_PUBLISH: ${{ inputs.skip_publish || (github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+          TARGET_ARCH: ${{ inputs.target_arch }}
+          TARGET_LICENSE: ${{ inputs.target_license }}
         run: python -m ffbuild.release_trigger build-gate --github-output
       - uses: actions/upload-artifact@v6
         if: ${{ steps.target.outputs.production == 'true' }}
@@ -73,107 +102,56 @@ jobs:
 
   plan:
     needs: select
+    if: ${{ needs.select.outputs.version != '' }}
     runs-on: windows-2022
     permissions:
       contents: read
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
-      triplets: ${{ steps.plan.outputs.triplets }}
       publication_required: ${{ steps.plan.outputs.publication_required }}
       plan_attempt: ${{ steps.plan.outputs.plan_attempt }}
+      download_key: ${{ steps.plan.outputs.download_key }}
+      download_prefix: ${{ steps.plan.outputs.download_prefix }}
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - uses: ./.github/actions/setup-python
-        with:
-          requirements: requirements.txt
-      - uses: ./.github/actions/vcpkg-bootstrap
-        with:
-          tag: 2026.06.01
-          vcpkg-root: ${{ runner.temp }}/ffbuild/vcpkg
+      - uses: ./.github/actions/setup-vcpkg
+        id: config
       - name: Restore Release catalog from data branch
+        if: ${{ needs.select.outputs.production == 'true' || (!inputs.force && !inputs.dry_run) }}
         uses: actions/checkout@v6
         with:
           ref: data
           path: data
-      - name: Validate release catalog for production
-        if: ${{ needs.select.outputs.production == 'true' }}
-        run: python -c "from pathlib import Path; from ffbuild.catalog import validate_catalog; validate_catalog(Path('data'))"
-      - name: Generate all version-qualified FFmpeg ports once
-        shell: pwsh
+      - name: Generate native build plan
+        id: plan
         env:
           FFBUILD_VERSION: ${{ needs.select.outputs.version }}
+          FFBUILD_DATE: ${{ needs.select.outputs.date }}
+          FFBUILD_PRODUCTION: ${{ needs.select.outputs.production }}
+          FFBUILD_FORCE: ${{ inputs.force || inputs.dry_run || false }}
           FFBUILD_REF: ${{ needs.select.outputs.ref }}
           FFBUILD_COMMIT: ${{ needs.select.outputs.commit }}
           FFBUILD_SHA512: ${{ needs.select.outputs.sha512 }}
-        run: |
-          $arguments = @('generate', '--all')
-          if ($env:FFBUILD_VERSION -eq 'master') {
-            $arguments += @('--include-master', '--describe', $env:FFBUILD_REF,
-                            '--commit', $env:FFBUILD_COMMIT, '--sha512', $env:FFBUILD_SHA512)
-          }
-          $arguments += @('--master-snapshot-file', 'ffbuild-master-snapshot.json')
-          python -m ffbuild @arguments
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Align ARM SDK selection with Prepare and Build workers
-        shell: pwsh
-        run: |
-          python -m ffbuild.ci prepare-host --triplet=arm-windows
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Scan exact native vcpkg dependency ABIs (no build)
-        shell: pwsh
-        env:
-          VCPKG_ROOT: ${{ runner.temp }}/ffbuild/vcpkg
-          FFBUILD_VERSION: ${{ needs.select.outputs.version }}
-          FFBUILD_REF: ${{ needs.select.outputs.ref }}
-          FFBUILD_COMMIT: ${{ needs.select.outputs.commit }}
-          FFBUILD_SHA512: ${{ needs.select.outputs.sha512 }}
-        run: |
-          $arguments = @('scan', '--output', 'ffbuild-abi.json',
-                         '--master-snapshot-file', 'ffbuild-master-snapshot.json', '--release-date', '${{ needs.select.outputs.date }}')
-          $arguments += @('--version', $env:FFBUILD_VERSION)
-          if ($env:FFBUILD_VERSION -eq 'master') {
-            $arguments += @('--describe', $env:FFBUILD_REF,
-                            '--commit', $env:FFBUILD_COMMIT, '--sha512', $env:FFBUILD_SHA512)
-          }
-          python -m ffbuild @arguments
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          FFBUILD_TARGET_ARCH: ${{ inputs.target_arch }}
+          FFBUILD_TARGET_LICENSE: ${{ inputs.target_license }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          CACHE_RECIPE: ${{ hashFiles('ports/**', '!ports/ffmpeg-tester/**', 'vcpkg-configuration.json') }}
+        run: python -m ffbuild.ci plan
       - uses: actions/upload-artifact@v6
         with:
           name: ffbuild-generated-ports-a${{ github.run_attempt }}
           path: _work/ffbuild/generated-ports/
           retention-days: 5
-      - name: Plan only unpublished native ABIs
-        id: plan
-        shell: pwsh
-        env:
-          FFBUILD_FORCE: ${{ inputs.force || false }}
-        run: |
-          $arguments = @('plan', '--abi-file', 'ffbuild-abi.json',
-                         '--state-dir', 'data', '--github-output')
-          if ($env:FFBUILD_FORCE -eq 'true') { $arguments += '--force' }
-          python -m ffbuild @arguments
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $plan = Get-Content ffbuild-plan.json -Raw | ConvertFrom-Json
-          $plan | Add-Member -NotePropertyName request -NotePropertyValue ([ordered]@{
-            yaml = '${{ needs.select.outputs.version }}'
-            date = '${{ needs.select.outputs.date }}'
-            repository_commit = $env:GITHUB_SHA
-            pr_head = '${{ github.event.pull_request.head.sha }}'
-            pr_base = '${{ github.event.pull_request.base.sha }}'
-            production = ('${{ needs.select.outputs.production }}' -eq 'true')
-            plan_attempt = [int]$env:GITHUB_RUN_ATTEMPT
-            ref = '${{ needs.select.outputs.ref }}'
-            commit = '${{ needs.select.outputs.commit }}'
-            sha512 = '${{ needs.select.outputs.sha512 }}'
-          }) -Force
-          $plan | ConvertTo-Json -Depth 100 | Set-Content ffbuild-plan.json -Encoding utf8
-          "plan_attempt=$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
-          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
-            $plan = Get-Content ffbuild-plan.json -Raw | ConvertFrom-Json
-            if ($plan.jobs.Count -ne 16) { throw 'Automatic PR must validate the complete single-version matrix' }
-          }
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: native-abi-plan-a${{ github.run_attempt }}
+          path: abi-evidence/
+          retention-days: 7
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v6
         with:
           name: ffbuild-plan-a${{ github.run_attempt }}
@@ -184,249 +162,69 @@ jobs:
     needs: plan
     if: ${{ needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' }}
     runs-on: windows-2022
-    timeout-minutes: 180
     permissions:
       contents: read
     steps:
+      - name: Check consolidated dependency source cache
+        id: download-lookup
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
+          key: ${{ needs.plan.outputs.download_key }}
+          lookup-only: true
       - uses: actions/checkout@v6
-      - uses: ./.github/actions/setup-python
-        with:
-          requirements: requirements.txt
-      - uses: ./.github/actions/vcpkg-bootstrap
-        with:
-          tag: 2026.06.01
-          vcpkg-root: ${{ runner.temp }}/ffbuild/vcpkg
+        if: steps.download-lookup.outputs.cache-hit != 'true'
+      - uses: ./.github/actions/setup-vcpkg
+        if: steps.download-lookup.outputs.cache-hit != 'true'
+        id: config
       - uses: actions/download-artifact@v8
+        if: steps.download-lookup.outputs.cache-hit != 'true'
         with:
           name: ffbuild-generated-ports-a${{ needs.plan.outputs.plan_attempt }}
           path: _work/ffbuild/generated-ports
       - name: Restore dependency source downloads
+        if: steps.download-lookup.outputs.cache-hit != 'true'
         id: download-cache
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
-          key: ffbuild-downloads-2026.06.01-${{ hashFiles('_work/ffbuild/generated-ports/ffmpeg-deps/vcpkg.json', 'ports/**', 'vcpkg-configuration.json') }}
-          restore-keys: |
-            ffbuild-downloads-2026.06.01-
-            vcpkg-dl-all-2026.06.01-
+          key: ${{ needs.plan.outputs.download_key }}
+          restore-keys: ${{ needs.plan.outputs.download_prefix }}
       - name: Download sources once for all Triplets
-        if: steps.download-cache.outputs.cache-hit != 'true'
-        shell: pwsh
-        env:
-          VCPKG_ROOT: ${{ runner.temp }}/ffbuild/vcpkg
-        run: |
-          foreach ($triplet in @('arm-windows', 'arm64-windows', 'x86-windows', 'x64-windows')) {
-            python -m ffbuild prepare --triplet $triplet --only-downloads
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+        if: steps.download-lookup.outputs.cache-hit != 'true' && steps.download-cache.outputs.cache-hit != 'true'
+        run: python -m ffbuild.ci download
       - name: Save consolidated dependency source downloads
-        if: steps.download-cache.outputs.cache-hit != 'true'
+        if: steps.download-lookup.outputs.cache-hit != 'true' && steps.download-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
-          key: ffbuild-downloads-2026.06.01-${{ hashFiles('_work/ffbuild/generated-ports/ffmpeg-deps/vcpkg.json', 'ports/**', 'vcpkg-configuration.json') }}
-
-  prepare:
-    name: prepare-${{ matrix.triplet }}
-    needs: [plan, download]
-    if: ${{ needs.plan.result == 'success' && needs.download.result == 'success' && needs.plan.outputs.matrix != '[]' }}
-    runs-on: windows-2022
-    timeout-minutes: 180
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      max-parallel: 4
-      matrix:
-        triplet: ${{ fromJSON(needs.plan.outputs.triplets) }}
-    steps:
-      - uses: actions/checkout@v6
-      - uses: ./.github/actions/setup-python
-        with:
-          requirements: requirements.txt
-      - uses: ./.github/actions/vcpkg-bootstrap
-        with:
-          tag: 2026.06.01
-          vcpkg-root: ${{ runner.temp }}/ffbuild/vcpkg
-      - uses: actions/download-artifact@v8
-        with:
-          name: ffbuild-generated-ports-a${{ needs.plan.outputs.plan_attempt }}
-          path: _work/ffbuild/generated-ports
-      - name: Restore previously prebuilt dependency binaries
-        id: seed-cache
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/ffbuild/vcpkg-cache
-          key: ffbuild-seed-2026.06.01-${{ matrix.triplet }}-${{ hashFiles('_work/ffbuild/generated-ports/ffmpeg-deps/vcpkg.json', 'ports/**', 'triplets/**', 'vcpkg-configuration.json', 'scripts/ffbuild/seed.py') }}
-          restore-keys: |
-            ffbuild-seed-2026.06.01-${{ matrix.triplet }}-
-            ffbuild-native-2026.06.01-${{ matrix.triplet }}-
-            vcpkg-seed-2026.06.01-${{ matrix.triplet }}-
-      - name: Restore shared dependency source downloads
-        if: steps.seed-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
-          key: ffbuild-downloads-2026.06.01-${{ hashFiles('_work/ffbuild/generated-ports/ffmpeg-deps/vcpkg.json', 'ports/**', 'vcpkg-configuration.json') }}
-          fail-on-cache-miss: true
-      - name: Prepare architecture-specific MSVC host
-        if: steps.seed-cache.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: |
-          python -m ffbuild.ci prepare-host "--triplet=${{ matrix.triplet }}"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build all shared dependencies once for this Triplet
-        if: steps.seed-cache.outputs.cache-hit != 'true'
-        shell: pwsh
-        env:
-          VCPKG_ROOT: ${{ runner.temp }}/ffbuild/vcpkg
-          VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}/ffbuild/vcpkg-cache,readwrite
-        run: |
-          python -m ffbuild prepare --triplet "${{ matrix.triplet }}"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Save completed shared dependency cache
-        if: steps.seed-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ runner.temp }}/ffbuild/vcpkg-cache
-          key: ffbuild-seed-2026.06.01-${{ matrix.triplet }}-${{ hashFiles('_work/ffbuild/generated-ports/ffmpeg-deps/vcpkg.json', 'ports/**', 'triplets/**', 'vcpkg-configuration.json', 'scripts/ffbuild/seed.py') }}
-      - uses: actions/upload-artifact@v6
-        if: failure()
-        with:
-          name: build-logs-seed-a${{ github.run_attempt }}-${{ matrix.triplet }}
-          path: |
-            ${{ runner.temp }}/ffbuild/vcpkg/buildtrees/**/*.log
-            ${{ runner.temp }}/ffbuild/vcpkg/buildtrees/**/*.err
-          retention-days: 7
-          if-no-files-found: ignore
+          key: ${{ needs.plan.outputs.download_key }}
 
   build:
-    name: ffbuild-${{ matrix.id }}
-    needs: [plan, prepare]
-    if: ${{ needs.plan.result == 'success' && needs.prepare.result == 'success' && needs.plan.outputs.matrix != '[]' }}
-    runs-on: windows-2022
-    timeout-minutes: 180
-    permissions:
-      contents: read
+    name: ${{ matrix.triplet }}
+    needs: [plan, download]
+    if: ${{ needs.plan.result == 'success' && needs.download.result == 'success' && needs.plan.outputs.matrix != '[]' }}
     strategy:
       fail-fast: false
-      max-parallel: 4
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    steps:
-      - uses: actions/checkout@v6
-      - uses: ./.github/actions/setup-python
-        with:
-          requirements: requirements.txt
-      - uses: ./.github/actions/vcpkg-bootstrap
-        with:
-          tag: 2026.06.01
-          vcpkg-root: ${{ runner.temp }}/ffbuild/vcpkg
-      - uses: actions/download-artifact@v8
-        with:
-          name: ffbuild-generated-ports-a${{ needs.plan.outputs.plan_attempt }}
-          path: _work/ffbuild/generated-ports
-      - name: Restore centrally prebuilt dependencies
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/ffbuild/vcpkg-cache
-          key: ffbuild-seed-2026.06.01-${{ matrix.triplet }}-${{ hashFiles('_work/ffbuild/generated-ports/ffmpeg-deps/vcpkg.json', 'ports/**', 'triplets/**', 'vcpkg-configuration.json', 'scripts/ffbuild/seed.py') }}
-          fail-on-cache-miss: true
-      - name: Prepare architecture-specific MSVC host
-        env:
-          FFBUILD_JOB: ${{ toJSON(matrix) }}
-        shell: pwsh
-        run: |
-          $job = $env:FFBUILD_JOB | ConvertFrom-Json
-          python -m ffbuild.ci prepare-host "--triplet=$($job.triplet)"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify worker vcpkg ABI equals planned ABI
-        env:
-          FFBUILD_JOB: ${{ toJSON(matrix) }}
-          VCPKG_ROOT: ${{ runner.temp }}/ffbuild/vcpkg
-        run: python -m ffbuild scan --job-env FFBUILD_JOB
-      # The Seed must contain the exact native ABI archives of EVERY external
-      # dependency needed by this Worker, not just a matching GitHub cache key.
-      - name: Require exact third-party binary cache coverage
-        shell: pwsh
-        env:
-          FFBUILD_JOB: ${{ toJSON(matrix) }}
-          VCPKG_ROOT: ${{ runner.temp }}/ffbuild/vcpkg
-        run: |
-          python -m ffbuild.ci verify-cache --job-env FFBUILD_JOB "--cache-dir=${{ runner.temp }}/ffbuild/vcpkg-cache"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build and test via native vcpkg
-        env:
-          FFBUILD_JOB: ${{ toJSON(matrix) }}
-          VCPKG_ROOT: ${{ runner.temp }}/ffbuild/vcpkg
-          # Prepare owns GitHub cache population. Workers only restore the
-          # cache; writing new FFmpeg package ZIPs here wastes local disk.
-          VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}/ffbuild/vcpkg-cache,read
-        shell: pwsh
-        run: |
-          $job = $env:FFBUILD_JOB | ConvertFrom-Json
-          # A direct overlay Port directory selects one version whose manifest
-          # still names the native vcpkg package "ffmpeg".
-          $versionPort = "_work/ffbuild/generated-ports/ffmpeg-$($job.yaml.Replace('.', '-'))"
-          python -m ffvcpkg install $job.package $job.tester_port "--triplet=$($job.triplet)" `
-            "--overlay-ports=$versionPort" "--overlay-ports=ports" --recurse
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify no external dependencies were compiled by Worker
-        shell: pwsh
-        env:
-          FFBUILD_JOB: ${{ toJSON(matrix) }}
-        run: |
-          python -m ffbuild.ci audit-worker --job-env FFBUILD_JOB "--buildtrees=${{ runner.temp }}/ffbuild/vcpkg/buildtrees"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify and package installed vcpkg result
-        if: ${{ !inputs.skip_release }}
-        env:
-          FFBUILD_JOB: ${{ toJSON(matrix) }}
-        run: python -m ffbuild package --job-env FFBUILD_JOB --port-dir "${{ runner.temp }}/ffbuild/vcpkg/packages/${{ matrix.port }}_${{ matrix.triplet }}" --installed-root "${{ runner.temp }}/ffbuild/vcpkg/installed" --buildtrees "${{ runner.temp }}/ffbuild/vcpkg/buildtrees" --output-dir Release
-      - name: Validate packaged ZIPs with the publication gate
-        if: ${{ !inputs.skip_release }}
-        run: python -m ffbuild publish --artifacts-dir Release --dry-run
-      - name: Validate extracted public SDK and CLI
-        if: ${{ !inputs.skip_release && (matrix.triplet == 'x64-windows' || matrix.triplet == 'x86-windows') }}
-        run: python -m ffbuild.ci verify-sdk --artifacts-dir Release --pkgconf "${{ runner.temp }}/ffbuild/vcpkg/installed/x64-windows/tools/pkgconf/pkgconf.exe"
-      - name: Upload installed license evidence on packaging failure
-        if: ${{ failure() && !inputs.skip_release }}
-        uses: actions/upload-artifact@v6
-        with:
-          name: license-evidence-a${{ github.run_attempt }}-${{ matrix.id }}
-          path: |
-            ${{ runner.temp }}/ffbuild/vcpkg/installed/vcpkg/status
-            ${{ runner.temp }}/ffbuild/vcpkg/installed/vcpkg/info/*.list
-            ${{ runner.temp }}/ffbuild/vcpkg/installed/*/share/*/copyright
-            ${{ runner.temp }}/ffbuild/vcpkg/installed/*/share/*/vcpkg.spdx.json
-          retention-days: 7
-          if-no-files-found: ignore
-
-      - name: Upload distribution and internal audit evidence
-        uses: actions/upload-artifact@v6
-        if: ${{ !inputs.skip_release }}
-        with:
-          name: ${{ matrix.id }}-a${{ github.run_attempt }}
-          # Includes the internal *.audit.zip; only record.assets is published.
-          path: |
-            Release/*.zip
-            Release/*.var.yaml
-          if-no-files-found: error
-          retention-days: 5
-          compression-level: 0
-      - uses: actions/upload-artifact@v6
-        if: success() || failure()
-        with:
-          name: build-logs-a${{ github.run_attempt }}-${{ matrix.yaml }}-${{ matrix.id }}
-          path: |
-            ${{ runner.temp }}/ffbuild/vcpkg/buildtrees/**/*.log
-            ${{ runner.temp }}/ffbuild/vcpkg/buildtrees/**/*.err
-          retention-days: 7
-          if-no-files-found: ignore
+    uses: ./.github/workflows/build-triplet.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      triplet: ${{ matrix.triplet }}
+      seed_abi: ${{ matrix.abi }}
+      seed_key: ${{ matrix.seed_key }}
+      seed_prefix: ${{ matrix.prefix }}
+      plan_attempt: ${{ needs.plan.outputs.plan_attempt }}
+      download_key: ${{ needs.plan.outputs.download_key }}
+      workers: ${{ toJSON(matrix.jobs) }}
+      skip_release: ${{ inputs.skip_release || false }}
 
   publish:
     needs: [select, plan, build]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.publication_required == 'true' && ((needs.plan.outputs.matrix == '[]' && needs.build.result == 'skipped') || (needs.plan.outputs.matrix != '[]' && needs.build.result == 'success')) && needs.select.outputs.production == 'true' && !inputs.dry_run && !inputs.force && !inputs.skip_release && !inputs.skip_publish }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.publication_required == 'true' && ((needs.plan.outputs.matrix == '[]' && needs.build.result == 'skipped') || (needs.plan.outputs.matrix != '[]' && needs.build.result == 'success')) && needs.select.outputs.production == 'true' && !inputs.dry_run && !inputs.skip_release && !inputs.skip_publish }}
     concurrency:
       group: data-branch
       cancel-in-progress: false
@@ -443,8 +241,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-python
-        with:
-          requirements: requirements.txt
       - uses: actions/create-github-app-token@v3
         id: bot
         with:
@@ -464,6 +260,7 @@ jobs:
         run: python -m ffbuild.run_artifacts --plan-attempt "$PLAN_ATTEMPT"
       - name: Publish verified single-version Release
         env:
+          FFBUILD_AUTOMATIC: ${{ inputs.automatic || '' }}
           GH_TOKEN: ${{ steps.bot.outputs.token }}
           FFBUILD_PUBLISH: "true"
           FFBUILD_PUBLISH_VERSION: ${{ needs.select.outputs.version }}

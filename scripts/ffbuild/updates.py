@@ -11,7 +11,7 @@ from pathlib import Path
 
 import yaml
 
-from .versions import ROOT, versions, has_source
+from .versions import ROOT, versions, has_source, maintained_versions
 
 
 UPSTREAM = "https://github.com/FFmpeg/FFmpeg.git"
@@ -25,21 +25,28 @@ def _git(*args: str) -> subprocess.CompletedProcess:
 
 def select_new_versions(tags: set[tuple[int, int, int]], local: list[str]) -> list[str]:
     """Advance maintained release lines, never backfill missing historical tags."""
+    def format_tag(version):
+        a, b, c = version
+        return f"{a}.{b}.{c}" if c else f"{a}.{b}"
+
     known = {}
     for name in local:
-        version = tuple(map(int, name.split(".")))
-        version = version + (0,) * (3 - len(version))
-        family = version[:2]
-        known[family] = max(known.get(family, version), version)
-    latest = {}
-    for version in tags:
-        family = version[:2]
-        latest[family] = max(latest.get(family, version), version)
-    newest_family = max(known, default=(0, 0))
-    selected = [v for family, v in latest.items()
-                if (family in known and v > known[family]) or
-                   (family not in known and family > newest_family)]
-    return [f"{a}.{b}.{c}" if c else f"{a}.{b}" for a, b, c in sorted(selected)]
+        number = tuple(map(int, name.split(".")))
+        number += (0,) * (3 - len(number))
+        family = number[:2]
+        known[family] = max(known.get(family, number), number)
+    majors = {family[0] for family in known}
+    newest_major = max(majors, default=0)
+    # A new minor of an existing major can supersede its old Latest.
+    # Do not introduce an absent older major; within a supported major, an
+    # LTS line remains independently eligible even if its minor is older.
+    from .identity import is_lts
+    eligible = {v for v in tags if ((v[0] in majors and is_lts(format_tag(v))) or v[0] > newest_major or
+        (v[0] in majors and (v[:2] in known or
+         v[:2] > max(f for f in known if f[0] == v[0]))))}
+    candidates = {format_tag(v) for v in eligible | set(known.values())}
+    existing = {format_tag(v) for v in known.values()}
+    return [v for v in maintained_versions(list(candidates)) if v not in existing]
 
 
 def discover() -> list[str]:

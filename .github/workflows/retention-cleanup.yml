@@ -1,13 +1,3 @@
-# ---------------------------------------------------------------------------
-# retention-cleanup.yml — Enforce retention policy on old builds
-#
-# Runs weekly (Sunday midnight UTC) or manually via workflow_dispatch.
-# Deletes old Master GitHub Releases and their index entries; preserves every tag, according to
-# the retention policy defined in ci/SPEC.md §5.
-#
-# SPEC: ci/SPEC.md §7.5
-# ---------------------------------------------------------------------------
-
 name: Retention Cleanup
 
 concurrency:
@@ -55,8 +45,6 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
 
       - uses: ./.github/actions/setup-python
-        with:
-          requirements: 'requirements.txt'
 
       - name: Delete expired Master Releases and confirm before changing Data
         env:
