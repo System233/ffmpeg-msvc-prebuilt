@@ -1,11 +1,10 @@
-"""Trust boundary regressions, with real Git and Windows process permissions."""
+"""Independent static audit and candidate identity regression tests."""
 from __future__ import annotations
 
 import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,8 +13,6 @@ from unittest import mock
 from ffbuild.autoheal import audit
 from ffbuild.spec import load_recipe, validate_repair_declaration
 from ffbuild.versions import ROOT
-from ffbuild.verify_boundary import WindowsBoundary, verification_boundary
-from ffbuild.process import run_bounded
 from test_autoheal_audit import report_for, write_candidate
 
 
@@ -87,8 +84,7 @@ class StaticCandidateGate(unittest.TestCase):
         second = self.proposal({"ffmpeg/8.1.1.yaml": recipe + "\n# second\n"}, "second")
         binding, _, _ = audit.candidate_identity(self.report, "8.1.1", first, require_independent=False)
         value = json.loads((second / "manifest.json").read_text(encoding="utf-8"))
-        value["verification_origin"] = {"kind": "isolated_runner", "run_id": 1, "run_attempt": 1,
-                                         "execution_boundary": "windows_low_integrity_job"}
+        value["verification_origin"] = {"kind": "isolated_runner", "run_id": 1, "run_attempt": 1}
         (second / "manifest.json").write_text(json.dumps(value), encoding="utf-8")
         with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "GITHUB_JOB": "audit",
                 "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1", "FFBUILD_STATIC_BINDING": json.dumps(binding)}):
@@ -130,40 +126,3 @@ class RecipeAndPatchGuard(unittest.TestCase):
             patch.write_text("not a source patch\n", encoding="utf-8")
             with self.assertRaises((ValueError, subprocess.CalledProcessError)):
                 audit.check_source_patches(root, ["patches/8.x/test.patch"])
-
-
-@unittest.skipUnless(os.name == "nt", "Windows token execution")
-class WindowsVerificationBoundary(unittest.TestCase):
-    def test_positive_and_negative_permissions_in_descendants(self):
-        with tempfile.TemporaryDirectory(prefix="ffbuild-permission-test-") as tmp:
-            p = Path(tmp)
-            control = p / "trusted.txt"
-            control.write_text("trusted", encoding="utf-8")
-            with verification_boundary(p / "scratch") as b:
-                b.probe(p, files=(control,))
-                worker = b.root / "child.txt"
-                child = ("import pathlib,sys,os\n"
-                         "assert 'OPENAI_API_KEY' not in os.environ\n"
-                         "pathlib.Path(sys.argv[1]).write_text('ok')\n"
-                         "try:\n"
-                         " with pathlib.Path(sys.argv[2]).open('r+b'): pass\n"
-                         "except PermissionError: pass\n"
-                         "else: raise SystemExit(9)\n")
-                # Test the descendant of a sandboxed parent through the exact
-                # subprocess adapter used by the SDK verifier.
-                command = [sys.executable, "-I", "-S", "-c",
-                           "import subprocess,sys;sys.exit(subprocess.call(sys.argv[1:]))",
-                           sys.executable, "-I", "-S", "-c", child, worker, control]
-                result = run_bounded(command, cwd=b.root, env=dict(os.environ, OPENAI_API_KEY="fixture"), check=True)
-                self.assertEqual(0, result.returncode)
-                self.assertEqual("ok", worker.read_text(encoding="utf-8"))
-            self.assertEqual("trusted", control.read_text(encoding="utf-8"))
-
-    def test_failed_boundary_never_runs_unrestricted(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp)
-            with mock.patch.object(WindowsBoundary, "_prepare_token", side_effect=OSError("fixture")):
-                with self.assertRaises(OSError):
-                    with verification_boundary(p / "scratch"):
-                        self.fail("unrestricted fallback")
-

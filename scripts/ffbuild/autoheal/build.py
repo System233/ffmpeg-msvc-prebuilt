@@ -239,22 +239,7 @@ def preflight(data: dict) -> None:
 
 def _run(args: list[str], *, env: dict, log: Path, cwd: Path = ROOT) -> None:
     """Stream build output and retain its log, without passing model/GitHub secrets."""
-    from ..verify_boundary import active
     log.parent.mkdir(parents=True, exist_ok=True)
-    if boundary := active():
-        # Never write a supervisor log through a candidate-controlled output path.
-        if boundary.root in log.absolute().parents:
-            log = runtime_dir() / "verify-logs" / log.name
-            log.parent.mkdir(parents=True, exist_ok=True)
-        # Do not send candidate-controlled stdout as GitHub workflow commands.
-        result = boundary.run(args, cwd=cwd, env=env)
-        detail = result.stdout + result.stderr
-        log.write_text(detail, encoding="utf-8")
-        print(f"Isolated command completed ({result.returncode}): {Path(str(args[0])).name}", flush=True)
-        if result.returncode:
-            print("\n".join(detail.splitlines()[-100:]).replace("::", "∷").replace("##[", "# #["), flush=True)
-            raise BuildFailure(f"Isolated command failed ({result.returncode}); log: {log}")
-        return
     with log.open("w", encoding="utf-8") as stream:
         with subprocess.Popen(args, cwd=cwd, env=env, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") as proc:
@@ -278,9 +263,7 @@ def _remove(path: Path) -> None:
 
 
 def _layout_paths() -> tuple[Path, Path, Path]:
-    from ..verify_boundary import active
-    boundary = active()
-    root = boundary.root if boundary else runtime_dir()
+    root = runtime_dir()
     return root / "installed", root / "buildtrees", root / "packages"
 
 
@@ -357,9 +340,7 @@ def verify_outputs(job: dict, abi: str) -> dict:
         def isolated(bin_dir: Path) -> dict:
             return {k: v for k, v in _runtime_env(bin_dir).items()
                     if k.upper() not in _PRIVATE_RUNNER_ENV}
-        from ..verify_boundary import active
-        boundary = active()
-        smoke = (boundary.root if boundary else runtime_dir()) / "smoke"
+        smoke = runtime_dir() / "smoke"
         _remove(smoke)
         smoke.mkdir(parents=True)
         count = 0
@@ -367,11 +348,7 @@ def verify_outputs(job: dict, abi: str) -> dict:
             selected = prefix if cfg == "release" else prefix / "debug"
             for path in paths:
                 isolated_exe = smoke / (cfg + "-" + path.name)
-                if boundary:
-                    with path.open("rb") as source, isolated_exe.open("xb") as destination:
-                        shutil.copyfileobj(source, destination)
-                else:
-                    shutil.copyfile(path, isolated_exe)
+                shutil.copyfile(path, isolated_exe)
                 try:
                     _run([str(isolated_exe)], env=isolated(selected / "bin"), cwd=smoke,
                          log=smoke / (cfg + "-" + path.stem + ".log"))
@@ -382,11 +359,7 @@ def verify_outputs(job: dict, abi: str) -> dict:
                     isolated_exe.unlink(missing_ok=True)
         for path in cli:
             isolated_exe = smoke / path.name
-            if boundary:
-                with path.open("rb") as source, isolated_exe.open("xb") as destination:
-                    shutil.copyfileobj(source, destination)
-            else:
-                shutil.copyfile(path, isolated_exe)
+            shutil.copyfile(path, isolated_exe)
             _run([str(isolated_exe), "-version"], env=isolated(prefix / "bin"), cwd=smoke,
                  log=smoke / (path.stem + "-version.log"))
         if (tools / "ffmpeg.exe") in cli and "x264" in features:

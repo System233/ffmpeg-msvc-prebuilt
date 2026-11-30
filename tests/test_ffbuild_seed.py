@@ -35,7 +35,7 @@ def plan_for(batches, triplet="x64-windows"):
 class SharedDependencySeedTests(unittest.TestCase):
     def test_generated_ports_contain_only_current_ffmpeg_recipes(self):
         with tempfile.TemporaryDirectory() as temporary:
-            overlay=Path(temporary)
+            overlay=Path(temporary).resolve()
             ports=generate_all(output=overlay)
             self.assertTrue(ports)
             self.assertEqual(set(ports),set(overlay.iterdir()))

@@ -16,10 +16,6 @@ PRIVATE_RUNNER_ENV = frozenset({"OPENAI_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", "G
 
 def run_bounded(args, *, env=None, cwd=None, check=False, timeout=None):
     """Run a non-interactive command to completion; optional explicit cancellation."""
-    from .verify_boundary import active
-    boundary = active()
-    if boundary is not None:
-        return boundary.run(args, cwd=cwd, env=env, timeout=timeout, check=check)
     args = [str(a) for a in args]
     env = dict(os.environ if env is None else env)
     env["MSBUILDDISABLENODEREUSE"] = "1"

@@ -112,13 +112,7 @@ def require_target_plan(job: dict, *, port: Path, paths: list[str], env: dict,
     args = ["install", job["package"], job["tester_port"], f"--triplet={job['triplet']}",
             f"--overlay-ports={port}", f"--overlay-ports={ROOT / 'ports'}", *paths,
             "--no-print-usage", "--dry-run"]
-    from .verify_boundary import active
-    if boundary := active():
-        # This dry run reads the isolated install/buildtrees, which may contain
-        # candidate-controlled native state. Never execute it with supervisor rights.
-        result = boundary.run(vcpkg_command(args, env=env), cwd=ROOT, env=environment(env), check=True)
-    else:
-        result = subprocess.run(vcpkg_command(args, env=env), cwd=ROOT, env=environment(env), capture_output=True, text=True, check=True)
+    result = subprocess.run(vcpkg_command(args, env=env), cwd=ROOT, env=environment(env), capture_output=True, text=True, check=True)
     if (any(line.startswith(("The following packages will be removed", "The following packages will be rebuilt"))
             for line in result.stdout.splitlines()) or set(planned_specs(result.stdout)) != expected):
         raise RuntimeError("Native target plan would install or rebuild an external dependency")

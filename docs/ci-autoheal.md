@@ -39,14 +39,11 @@ build script, third-party Port, data branch content, or another version YAML.
 6. Verify starts on a fresh Windows Runner, leaves the trusted checkout unchanged,
    and restores the failed recipe into a separate worktree. It rechecks the static
    audit identity and candidate contract, restores dependencies independently, and
-   clean-builds the selected representatives. Candidate native commands and
-   consumer executables run with a privilege-stripped low-integrity Windows
-   token in non-breakaway Jobs. Build scratch is writable, while the prepared
-   binary cache, trusted code, proposal and evidence are protected by the
-   Windows mandatory integrity boundary (not a full network/VM sandbox).
-   A real permission probe is required before execution. Failure to establish
-   isolation fails verification; there is no unrestricted fallback in CI.
+   clean-builds the selected representatives using normal vcpkg execution.
    The verifier has no model API key or GitHub App write credentials.
+   The Runner is separate from Repair, Audit and Delivery; native candidate
+   execution is not an OS sandbox. Subsequent jobs must independently replay
+   and check the original candidate and must not trust verifier approval alone.
    A declined proposal is a no-op.
 7. An independent read-only Audit job checks the original proposal against
    the static job's identity and the freshly verified artifact, then reviews
