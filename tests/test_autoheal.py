@@ -204,6 +204,12 @@ class VersionLocalTriageTests(unittest.TestCase):
             read.assert_called_once_with(12345, 1, allow_active=True)
             with self.assertRaisesRegex(ValueError, "workers have not completed"):
                 triage.triage_run(12345, 1, version="7.1", plan_attempt=1)
+            # A missing worker is not proof of a complete target, and a
+            # same-named worker in another version's scope cannot replace it.
+            with mock.patch.object(run_artifacts, "attempts", side_effect=lambda *a: iter([
+                    (1, {}, producers + [jobs[0], dict(jobs[1], name=jobs[0]["name"].replace(left["id"], right["id"]), status="completed")])])):
+                with self.assertRaisesRegex(ValueError, "workers have not completed"):
+                    triage.triage_run(12345, 1, version="7.1", plan_attempt=1)
             jobs[1].update(status="completed", conclusion="failure")
             logs.reset_mock()
             report = triage.triage_run(12345, 1, version="7.1", plan_attempt=1)
@@ -217,12 +223,23 @@ class VersionLocalTriageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Plan differs from requested version"):
                 triage.triage_run(12345, 1, version="7.1", plan_attempt=1)
 
-    def test_active_run_is_not_a_manual_repair_source(self):
+    def test_active_parent_status_is_advisory_only_for_current_direct_attempt(self):
         env = {"GITHUB_REPOSITORY": "example/repo"}
-        run = {"run_attempt": 1, "status": "in_progress"}
-        with mock.patch.dict(os.environ, env), mock.patch.object(github, "api", return_value=run):
+        for status in ("requested", "queued", "waiting", "pending", "in_progress"):
+            run = {"run_attempt": 2, "status": status}
+            with (self.subTest(status=status), mock.patch.dict(os.environ, env),
+                  mock.patch.object(github, "api", return_value=run),
+                  mock.patch.object(github, "collection", side_effect=[[], []]) as collect):
+                with self.assertRaisesRegex(ValueError, "Build has not completed"):
+                    github.run_data(1, 2)
+                with self.assertRaisesRegex(ValueError, "Build has not completed"):
+                    github.run_data(1, 1, allow_active=True)
+                self.assertEqual((run, 2, [], []), github.run_data(1, 2, allow_active=True))
+                self.assertEqual(2, collect.call_count)
+        with (mock.patch.dict(os.environ, env),
+              mock.patch.object(github, "api", return_value={"run_attempt": 1, "status": "unexpected"})):
             with self.assertRaisesRegex(ValueError, "Build has not completed"):
-                github.run_data(1, 1)
+                github.run_data(1, 1, allow_active=True)
 
 
 class ScopeTests(unittest.TestCase):

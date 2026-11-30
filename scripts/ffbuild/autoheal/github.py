@@ -53,7 +53,11 @@ def run_data(run_id: int, attempt: int | None = None, *, allow_active: bool = Fa
     attempt = actual_attempt if attempt is None else attempt
     if attempt < 1 or attempt > actual_attempt:
         raise ValueError("Unrecognized run attempt")
-    if run.get("status") != "completed" and not (allow_active and run.get("status") == "in_progress" and attempt == actual_attempt):
+    # GitHub may report an active matrix parent as queued/waiting/pending
+    # even while a version-local reusable workflow is executing.
+    active = {"requested", "queued", "waiting", "pending", "in_progress"}
+    if run.get("status") != "completed" and not (
+            allow_active and run.get("status") in active and attempt == actual_attempt):
         raise ValueError("Build has not completed")
     jobs = collection(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
     artifacts = collection(f"repos/{repo}/actions/runs/{run_id}/artifacts", "artifacts")

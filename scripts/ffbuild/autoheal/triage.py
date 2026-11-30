@@ -303,8 +303,12 @@ def triage_run(run_id: int, attempt: int | None = None, *,
             jobs = [job for n, _, history_jobs in attempt_history if n == attempt
                     for job in history_jobs if job.get("name", "").startswith(prefix)]
             if direct:
-                effective = effective_workers(attempt_history, generation, plan["jobs"])
-                if any(job.get("status") != "completed" for _, job in effective.values()):
+                version_history = [(n, info, [job for job in history_jobs
+                                               if job.get("name", "").startswith(prefix)])
+                                   for n, info, history_jobs in attempt_history]
+                effective = effective_workers(version_history, generation, plan["jobs"])
+                if len(effective) != len(plan["jobs"]) or any(
+                        job.get("status") != "completed" for _, job in effective.values()):
                     raise ValueError("Version build workers have not completed")
         elif direct:
             raise ValueError("No successful plan for this version and generation")
