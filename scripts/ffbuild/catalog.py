@@ -185,6 +185,11 @@ def _variant(record: dict, release_date: str) -> dict:
     if type(fmt) is not int or fmt != PACKAGE_FORMAT_VERSION:
         raise ValueError("Invalid catalog archive format")
     result = {"abi": abi, "format": fmt}
+    if "recipe_abi" in record:
+        recipe = record["recipe_abi"]
+        if record.get("channel") != "master" or not isinstance(recipe, str) or not HASH.fullmatch(recipe):
+            raise ValueError("Invalid Master recipe ABI")
+        result["recipe_abi"] = recipe
     original = _date(record["release_date"])
     if original > release_date:
         raise ValueError("Asset date is later than its release")
@@ -264,7 +269,7 @@ def load_shard(root: Path, kind: str, key: str | int) -> dict:
         if "commit" in r and not re.fullmatch(r"[0-9a-f]{40}", r["commit"]):
             raise ValueError("Invalid master commit")
         for slot, v in r["variants"].items():
-            if not SLOT.fullmatch(slot) or set(v) - {"abi", "format", "date", "note", *ASSET_KINDS}:
+            if not SLOT.fullmatch(slot) or set(v) - {"abi", "format", "date", "note", "recipe_abi", *ASSET_KINDS}:
                 raise ValueError("Invalid catalog variant")
             if ("abi" in v) != ("format" in v) or ("abi" in v and (
                     not HASH.fullmatch(v["abi"]) or type(v["format"]) is not int or v["format"] != PACKAGE_FORMAT_VERSION)):
@@ -275,6 +280,9 @@ def load_shard(root: Path, kind: str, key: str | int) -> dict:
                     raise ValueError("Invalid native release tag")
                 if kind == "master" and not re.fullmatch(r"[0-9a-f]{40}", r.get("commit", "")):
                     raise ValueError("Native master requires full commit")
+            if "recipe_abi" in v and (kind != "master" or "abi" not in v
+                    or not isinstance(v["recipe_abi"], str) or not HASH.fullmatch(v["recipe_abi"])):
+                raise ValueError("Invalid catalog Master recipe ABI")
             if "date" in v and ("abi" not in v or _date(v["date"]) > r["date"]):
                 raise ValueError("Invalid original asset date")
             if "note" in v and (v["note"] != LEGACY_LGPL_NOTE or "abi" in v or not slot.endswith("-lgpl")):
@@ -318,6 +326,8 @@ def expanded(kind: str, key: str | int, release: dict) -> list[dict]:
         if "abi" in v:
             row.update(abi_hash=v["abi"], package_format=v["format"], port="ffmpeg",
                        variant_id=variant_name(version, 0, triplet, linkage, license_, abi_hash=v["abi"]))
+        if "recipe_abi" in v:
+            row["recipe_abi"] = v["recipe_abi"]
         result.append(row)
     return result
 

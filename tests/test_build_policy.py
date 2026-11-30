@@ -15,7 +15,7 @@ import yaml
 from ffbuild.versions import ROOT
 from native_fixture import scan_fixture, install_abi
 from ffbuild.state import PublishedState
-from ffbuild.versions import generate, validate_variant
+from ffbuild.versions import generate_ports, validate_variant
 from ffvcpkg import command
 from ffbuild.spec import FeatureSet, _platform_applies
 from ffbuild.port import _policy_script
@@ -68,7 +68,7 @@ class PolicyTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("cmake"), "CMake is needed for native-port guard tests")
     def test_generated_port_enforces_license_without_python(self):
         with tempfile.TemporaryDirectory() as tmp:
-            port = generate("3.4.14", output=Path(tmp))
+            port = generate_ports(["3.4.14"], output=Path(tmp))[0]
             constraints = port / "policy.cmake"
             self.assertTrue(constraints.is_file())
             script = Path(tmp) / "check.cmake"
@@ -142,8 +142,8 @@ class HashAndStateTests(unittest.TestCase):
 
     def test_master_port_uses_pinned_full_commit(self):
         with tempfile.TemporaryDirectory() as tmp:
-            port = generate("master", source_version="n9.1-12-gabcdef0",
-                            ref="a" * 40, sha512="a" * 128, output=Path(tmp))
+            port = generate_ports(["master"], master={"ref": "n9.1-12-gabcdef0",
+                                  "commit": "a" * 40, "sha512": "a" * 128}, output=Path(tmp))[0]
             cmake = (port / "portfile.cmake").read_text(encoding="utf-8")
             # The original FFmpeg CMake builder consumes FFMPEG_REF, not
             # the temporary FFBUILD_SOURCE_REF used by the discarded recipe.

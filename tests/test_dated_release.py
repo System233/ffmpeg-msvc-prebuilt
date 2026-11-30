@@ -279,13 +279,32 @@ class DatedPublication(unittest.TestCase):
             root = Path(tmp)
             master = make_variant(root / "master", "2026-11-25", "x64-windows", "static",
                                   b"master", version="9.1", channel="master")
+            master[0]["recipe_abi"] = "d"*64
             output = root / "assets"
             record = package_variant(master, output)
+            self.assertEqual("d"*64,record["recipe_abi"])
             self.assertFalse(record["lts"])
             self.assertEqual("a" * 40, record["source_commit"])
             self.assertEqual("ffmpeg-master-261125", record_release_tag(record))
             self.assertEqual(["ffmpeg-master-261125"], publish(
                 artifacts_dir=output, data_dir=root / "unused", dry_run=True))
+            plan=root/"plan.json"
+            plan.write_text(json.dumps({"schema":3,"jobs":[master[0]],"reuse":[]}),encoding="utf-8")
+            self.assertEqual(["ffmpeg-master-261125"],publish(
+                artifacts_dir=output,data_dir=root/"unused",expected_plan=plan,dry_run=True))
+            master[0]["recipe_abi"]="e"*64
+            plan.write_text(json.dumps({"schema":3,"jobs":[master[0]],"reuse":[]}),encoding="utf-8")
+            with self.assertRaisesRegex(ValueError,"Master recipe ABI"):
+                publish(artifacts_dir=output,data_dir=root/"unused",expected_plan=plan,dry_run=True)
+            data=root/"data"
+            catalog.register_release(data,[dict(record,expected_variants=1)])
+            state=PublishedState(directory=data)
+            newer=dict(master[0],release_date="2026-11-26",expected_variants=1)
+            reused=plan_native({"schema":3,"jobs":[newer]},state=state)
+            self.assertEqual([],reused["jobs"])
+            self.assertTrue(reused["publication_required"])
+            self.assertEqual("e"*64,reused["reuse"][0]["job"]["recipe_abi"])
+            self.assertEqual("d"*64,reused["reuse"][0]["record"]["recipe_abi"])
             path = output / record["assets"]["binary"]["file"]
             with zipfile.ZipFile(output / audit_name(record)) as archive:
                 self.assertEqual("a" * 40, json.loads(

@@ -101,7 +101,7 @@ def prepare_context(report: dict, yaml: str) -> dict:
 def prepare(report: dict, yaml: str) -> dict:
     """Generate the exact Seed key and immutable baseline before restoring caches."""
     from . import build as native
-    from ..versions import generate_all, GENERATED_PORTS
+    from ..versions import generate_ports, GENERATED_PORTS
     from ..port import ffmpeg_port_name
     data = prepare_context(report, yaml)
     runtime = native.runtime_dir()
@@ -117,7 +117,7 @@ def prepare(report: dict, yaml: str) -> dict:
         raise ValueError("Invalid original source download cache identity")
     if source.get("vcpkg_tag") != os.environ["VCPKG_TAG"]:
         raise ValueError("Failed source uses a different vcpkg version")
-    generate_all(master=pin)
+    generate_ports(master=pin)
     contract = native.contract(GENERATED_PORTS / ffmpeg_port_name(yaml))
     contract_file = runtime / "contract.json"
     contract_file.write_text(json.dumps(contract, indent=2), encoding="utf-8")

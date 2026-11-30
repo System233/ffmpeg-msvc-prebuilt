@@ -15,37 +15,31 @@ and SDK fingerprints are not implemented independently: vcpkg owns its own ABI
 algorithm and binary cache. This does not override any environment inputs
 that vcpkg itself includes in an ABI.
 
-## Generate all versions
+## Generate Ports
 
 ```powershell
-python -m ffbuild generate --all
+ffbuild generate
+ffbuild gen 8.1.3 9.1
+ffbuild gen master
 ```
 
-The generated Overlay lives under `_work/ffbuild/generated-ports/`.
-It contains one directory per source-backed FFmpeg release (`ffmpeg-8-1-3`,
-`ffmpeg-9-1`, etc.) with no generated dependency aggregator Port. As of November
-2026 there are 26 source-backed releases and three YAML-only inheritance
-templates. Every generated FFmpeg directory has **`name: ffmpeg`** in its
-vcpkg manifest. The directory names select source versions; they are **not**
-distinct vcpkg package names.
+`gen` is an alias for `generate`. With no arguments the generator writes all
+source-backed stable releases and Master offline. Explicit versions update
+only those Ports. The default output is `_work/ffbuild/generated-ports/`.
+Every directory (for example `ffmpeg-8-1-3` or `ffmpeg-master`) contains
+a native manifest named `ffmpeg`, not a distinct package name.
 
-Never pass the `generated-ports/` parent as an Overlay for FFmpeg installation
-or native ABI scanning. Pass the selected **single Port directory**. The one
-original `ports/ffmpeg-tester` remains unchanged and depends on `ffmpeg`.
-Different FFmpeg versions cannot coexist within one installed Triplet tree.
+Never pass the parent as an overlay: select exactly one version directory.
+The original `ports/ffmpeg-tester` depends on `ffmpeg`.
+Different FFmpeg versions cannot coexist in one installed triplet tree.
 
-An optional pinned Master snapshot can be generated in the same pass:
-
-```powershell
-python -m ffbuild generate --all --include-master `
-  --describe n9.1-12-gabcdef0 --commit <full-40-character-commit> `
-  --sha512 <source-tarball-sha512>
-```
-
-Without explicit pinned arguments `--include-master` discovers upstream HEAD,
-pins its Commit and computes the source tarball SHA512. The dedicated Master
-workflow stores the pinned metadata in the immutable attempt-specific source artifact and Build Plan.
-The exact same source is used by all build jobs and its automatic repair PR.
+Master generation and explicit `ffbuild scan master` use a fixed recipe-only
+source identity. No upstream source lookup is required. This Port can be used
+for native ABI queries, but refuses compilation. A recipe-only Master ABI
+cannot enter a release plan. The Master build workflow resolves and records
+the real source snapshot before generating its buildable Port. AutoHeal
+reconstructs that exact snapshot from the failed build plan, not current HEAD.
+Stable CI Seed generation remains source-bound and does not require Master.
 
 Existing authored Overlay Ports and CMake support are reused, with explicit
 source-compatibility and license corrections. **Version-qualified FFmpeg Ports copy the existing
@@ -66,8 +60,9 @@ reflected in every generated Port without silently dropping its behavior.
 
 ## CI completeness and recovery contracts
 
-- Main Push runs Ubuntu validation and unit tests, then dispatches isolated
-  production runs for the latest release of each Major and LTS line (deduplicated).
+- Main Push runs Windows validation and unit tests, then dispatches isolated
+  production runs for the latest release of each Major and LTS line (deduplicated)
+  and Master.
   Stable automatic requests are bound to the validated main commit. Superseded
   targets and stale requests skip before Windows planning. Automatic stable
   releases are checked again before tag creation to exclude superseded versions.
@@ -82,10 +77,13 @@ reflected in every generated Port without silently dropping its behavior.
   Friday (06:00 UTC) directly requests a Master build. There is no stable-version daily rotation.
 - Production builds are requested on main through `Build FFmpeg Release`
   workflow_dispatch with one required YAML version (including automatic main
-  dispatches), or the weekly Master caller. A change to the effective Master
-  recipe invokes the same reusable release workflow directly at the validated
-  main push commit, including merged Master repairs. A source pin and exact repository commit
-  are recorded before native compilation. A complete-run retry retains the original pin/date.
+  dispatches), or the weekly Master caller. Automatic Master dispatch compares
+  the complete native recipe ABI matrix with the latest successful Master
+  publication before resolving upstream HEAD. Each published Master variant
+  records its real ABI and its normalized recipe ABI separately. Missing
+  recipe metadata triggers the normal build path once. Scheduled and manual
+  builds still resolve actual upstream source; retries retain the original pin/date.
+  The exact repository commit and source pin are recorded before compilation.
   Tag pushes never trigger builds. New-version and repair PRs validate before merge;
   main push then schedules the applicable production builds.
 - Only after the entire build matrix and reused ZIPs have been validated does
@@ -226,7 +224,7 @@ only `prepare` writes the consolidated GitHub binary cache. There is no independ
 Seed builds use `--clean-buildtrees-after-build` and
 `--clean-packages-after-build`, **not** `--clean-after-build`: the latter also
 deletes the downloads cache. All these commands run on Windows CI, never as
-part of local Python tests or `generate --all`.
+part of local Python tests or `generate`.
 
 ## Scan native ABIs without compiling
 
@@ -257,13 +255,15 @@ NuGet `packages.config` gives each Port's full native ABI in its
 `<version>-vcpkg<sha256>` package version.
 
 ```powershell
-python -m ffbuild scan --version 8.1.3 --output ffbuild-abi.json --abi-evidence abi-evidence
+python -m ffbuild scan 8.1.3 --output ffbuild-abi.json --abi-evidence abi-evidence
 python -m ffbuild plan --abi-file ffbuild-abi.json --state-dir data
 ```
 
 Use `scan --history` for every source-backed stable release; the default
-without `--version` selects the latest release of each Major and LTS line, while the
-generator still prepares *all* versions. The shared environment declarations select
+without version arguments selects the latest release of each Major and LTS line.
+Multiple explicit versions can be scanned together (`ffbuild scan 8.1.3 9.1`).
+Explicit Master scans report recipe-only native ABIs, not buildable source ABIs.
+The generator prepares all versions. The shared environment declarations select
 other native Package Specs/Triplets. The matrix generator produces native package profiles
 using `ffmpeg[...]`; the scanner selects the matching version-directory
 Overlay while the native package identity remains `ffmpeg`. **Each variant

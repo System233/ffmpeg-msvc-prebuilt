@@ -41,6 +41,17 @@
       "properties": {
         "releases": {
           "items": {
+            "properties": {
+              "variants": {
+                "additionalProperties": {
+                  "not": {
+                    "required": [
+                      "recipe_abi"
+                    ]
+                  }
+                }
+              }
+            },
             "not": {
               "anyOf": [
                 {
@@ -129,6 +140,11 @@
           "type": "string",
           "pattern": "^[0-9a-f]{64}$"
         },
+        "recipe_abi": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Master recipe-only native vcpkg ABI, independent of upstream HEAD."
+        },
         "format": {
           "const": 1
         },
@@ -159,6 +175,10 @@
         ],
         "date": [
           "abi"
+        ],
+        "recipe_abi": [
+          "abi",
+          "format"
         ]
       },
       "allOf": [

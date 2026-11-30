@@ -20,7 +20,7 @@ from ..sdk_validation import (_sdk_modules, expected_modules, tester_targets,
 from ..native_platform import (PE_MACHINE as _MACHINE, NATIVE_RUNTIME_TRIPLETS as _NATIVE_RUNTIME,
                                pe_machine, coff_archive_machines, can_execute)
 from ..process import PRIVATE_RUNNER_ENV as _PRIVATE_RUNNER_ENV
-from ..versions import GENERATED_PORTS, ROOT, TRIPLETS, config, generate, source_root
+from ..versions import GENERATED_PORTS, ROOT, TRIPLETS, config, generate_ports, source_root
 from .models import version_name
 from .scope import check_worktree
 
@@ -148,7 +148,9 @@ def contract(port: Path) -> dict:
 
 def prepare_port(data: dict) -> Path:
     check_worktree(data["target_yaml"], data["base_sha"], source_root(), allow_empty=True)
-    port = generate(data["target_yaml"], **pin_args(data))
+    master = ({key: data["source_snapshot"][key] for key in ("ref", "commit", "sha512")}
+              if data["target_yaml"] == "master" else None)
+    port = generate_ports([data["target_yaml"]], master=master)[0]
     raw = (runtime_dir() / "contract.json").read_bytes()
     if hashlib.sha256(raw).hexdigest() != bindings()["contract_sha256"]:
         raise ValueError("Prepared dependency contract was modified")

@@ -7,7 +7,7 @@ from .identity import ASSET_KINDS
 _INDEX_FIELDS = frozenset("""
     variant_id version arch triplet linkage license lts ffmpeg_ref build_date
     assets features dependencies package_spec port abi_hash expected_variants
-    release_date publication_date channel source_commit package_format
+    release_date publication_date channel source_commit package_format recipe_abi
 """.split())
 
 

@@ -37,6 +37,8 @@ def plan_native(scan: dict, *, state: PublishedState | None = None,
         if not all(record.get(key) for key in
                    ("id", "port", "package", "abi_hash", "triplet", "version")):
             raise ValueError("Native vcpkg scan record is missing its build identity")
+        if record.get("yaml") == "master" and (record.get("source_ref") == "0" * 40 or record.get("sha512") == "0" * 128):
+            raise ValueError("Recipe-only Master ABI cannot be used as a build plan; use the Master build workflow")
         record = dict(record, release_date=release_date)
         record.pop("revision", None)
         group = public_version(record)
@@ -51,7 +53,7 @@ def plan_native(scan: dict, *, state: PublishedState | None = None,
             reused.append({"job": record, "record": existing})
     changed_groups = {public_version(job) for job in jobs}
     def matrix_identity(rows):
-        return {(row["version"], row["triplet"], row["linkage"], row["license"], row.get("abi_hash"))
+        return {(row["version"], row["triplet"], row["linkage"], row["license"], row.get("abi_hash"), row.get("recipe_abi"))
                 for row in rows}
     if not force:
         for group, wanted in requested.items():

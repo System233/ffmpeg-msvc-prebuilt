@@ -18,7 +18,7 @@ import yaml
 from ffbuild.seed import (prepare_seed, seed_identity, external_batch, seed_hash,
                           select_batches, validate_plan, verify_batch, require_seed_archives, populate_cache, CacheUnavailable,
                           _manifest_signature, load_seed_plan, prune_seed_cache, verify_target_coverage)
-from ffbuild.versions import ROOT, generate_all
+from ffbuild.versions import ROOT, generate_ports
 from ffbuild.targets import Target
 
 
@@ -36,18 +36,18 @@ class SharedDependencySeedTests(unittest.TestCase):
     def test_generated_ports_contain_only_current_ffmpeg_recipes(self):
         with tempfile.TemporaryDirectory() as temporary:
             overlay=Path(temporary).resolve()
-            ports=generate_all(output=overlay)
+            ports=generate_ports(output=overlay)
             self.assertTrue(ports)
             self.assertEqual(set(ports),set(overlay.iterdir()))
             self.assertTrue(all(json.loads((p/"vcpkg.json").read_text())["name"]=="ffmpeg" for p in ports))
             stale=overlay/"ffmpeg-unused"
             shutil.copytree(ports[0],stale)
-            self.assertEqual(set(ports),set(generate_all(output=overlay)))
+            self.assertEqual(set(ports),set(generate_ports(output=overlay)))
             self.assertFalse(stale.exists())
             note=overlay/"unrelated.txt"
             note.write_text("keep")
             with self.assertRaisesRegex(ValueError,"non-generated content"):
-                generate_all(output=overlay)
+                generate_ports(output=overlay)
             self.assertEqual("keep",note.read_text())
 
     def test_hash_ignores_target_abis_order_and_duplicate_batches(self):
@@ -402,7 +402,7 @@ class SharedDependencySeedTests(unittest.TestCase):
                     path.write_text("<packages>"+"".join(f'<package id="{k}" version="1.0-vcpkg{v}" />'
                                     for k,v in a["abis"].items())+"</packages>")
         with mock.patch("ffbuild.builder.Path.is_file",return_value=True), \
-             mock.patch("ffbuild.versions.generate_all"),mock.patch("ffbuild.master.master_metadata",return_value={}), \
+             mock.patch("ffbuild.versions.generate_ports"),mock.patch("ffbuild.master.master_metadata",return_value={}), \
              mock.patch("ffbuild.seed.seed_identity",return_value=(plan["key"],plan)), \
              mock.patch("ffbuild.builder.subprocess.run",side_effect=run):
             submit_dependencies(vcpkg_root=Path("vcpkg"),triplet="arm64-windows")
@@ -436,7 +436,7 @@ class SharedDependencySeedTests(unittest.TestCase):
         with mock.patch.dict(os.environ,{"TRIPLETS":"x64-windows arm64-windows"}), \
              mock.patch("ffbuild.builder.Path.is_file",return_value=True), \
              mock.patch("ffbuild.master.master_metadata",return_value={"ref":"pin"}) as pin, \
-             mock.patch("ffbuild.versions.generate_all") as generate, \
+             mock.patch("ffbuild.versions.generate_ports") as generate, \
              mock.patch("ffbuild.seed.seed_identity",return_value=("key",{})) as native, \
              mock.patch("ffbuild.builder._submit_dependency_plan") as submit:
             submit_dependencies(vcpkg_root=Path("vcpkg"))

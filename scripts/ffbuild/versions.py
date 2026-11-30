@@ -84,23 +84,30 @@ def maintained_versions(items: list[str]) -> list[str]:
     return sorted(selected, key=lambda v: tuple(map(int, v.split("."))))
 
 
-def generate(name: str, *, ref: str | None = None, sha512: str | None = None,
-             source_version: str | None = None,
-             output: Path | None = None) -> Path:
-    return generate_port(name, destination=output or GENERATED_PORTS,
-                         source_version=source_version, ref=ref or "",
-                         sha512=sha512 or "", source_root=source_root())
+def generate_ports(names: list[str] | None = None, *, output: Path | None = None,
+                   master: dict[str, str] | None = None) -> list[Path]:
+    """Generate all source-backed releases, or update just the selected Ports."""
+    full = names is None
+    selected = ([name for name in versions() if has_source(name)]
+                if full else list(dict.fromkeys(names)))
+    if full and master is not None:
+        selected.append("master")
+    if not selected:
+        raise ValueError("No source-backed FFmpeg versions selected")
+    known = set(versions())
+    for name in selected:
+        if name != "master" and (name not in known or not has_source(name)):
+            raise ValueError(f"Not a source-backed FFmpeg version: {name}")
+    if ("master" in selected) != (master is not None):
+        raise ValueError("Master generation requires a pinned source snapshot")
 
-
-def generate_all(*, output: Path | None = None, master: dict[str, str] | None = None) -> list[Path]:
-    """Generate every buildable release and, if pinned, the master snapshot."""
     destination = output or GENERATED_PORTS
     if destination.is_symlink():
         raise ValueError("Generated Port directory cannot be a symlink")
     destination = destination.resolve()
     if destination == ROOT or destination in ROOT.parents or (destination.exists() and not destination.is_dir()):
         raise ValueError("Invalid generated Port directory")
-    if destination != GENERATED_PORTS.resolve() and destination.exists():
+    if full and destination != GENERATED_PORTS.resolve() and destination.exists():
         # Explicit local output may not overwrite unrelated user files.
         for entry in destination.iterdir():
             if entry.is_symlink() or (entry.name != "seed-plan.json" and
@@ -111,15 +118,26 @@ def generate_all(*, output: Path | None = None, master: dict[str, str] | None = 
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".generated-ports-", dir=destination.parent) as temporary:
         stage = Path(temporary)
-        results = [generate(name, output=stage) for name in versions() if has_source(name)]
-        if master is not None:
-            results.append(generate("master", output=stage, source_version=master["ref"],
-                                    ref=master["commit"], sha512=master["sha512"]))
-        # The destination is exclusively generated output. Do not retain
-        # stale recipes or the previous dependency plan.
-        if destination.exists():
-            shutil.rmtree(destination)
-        stage.rename(destination)
+        results = []
+        for name in selected:
+            pin = (dict(source_version=master["ref"], ref=master["commit"], sha512=master["sha512"])
+                   if name == "master" else {})
+            results.append(generate_port(name, destination=stage, source_root=source_root(), **pin))
+        if full:
+            # Replace the generated set, including any obsolete dependency plan.
+            if destination.exists():
+                shutil.rmtree(destination)
+            stage.rename(destination)
+        else:
+            # Update selected directories without removing other generated Ports.
+            destination.mkdir(parents=True, exist_ok=True)
+            for port in results:
+                target = destination / port.name
+                if target.is_symlink() or (target.exists() and not target.is_dir()):
+                    raise ValueError(f"Invalid generated Port directory: {target.name}")
+                if target.exists():
+                    shutil.rmtree(target)
+                port.rename(target)
     return [destination / port.name for port in results]
 
 

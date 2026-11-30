@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 from .targets import select_targets
-from .versions import GENERATED_PORTS, ROOT, TRIPLETS, config, generate, generate_all, has_source, versions
+from .versions import GENERATED_PORTS, ROOT, TRIPLETS, config, generate_ports, has_source, versions
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -18,34 +18,23 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     scan = sub.add_parser("scan", help="Query native vcpkg ABI hashes without building")
-    scan.add_argument("--local", action="store_true", help="List local FFmpeg source configurations")
-    scan.add_argument("--upstream", action="store_true", help="Discover upstream releases")
+    scan.add_argument("versions", nargs="*", help="FFmpeg versions or master (default: maintained releases)")
+    scan_mode = scan.add_mutually_exclusive_group()
+    scan_mode.add_argument("--local", action="store_true", help="List local FFmpeg source configurations")
+    scan_mode.add_argument("--upstream", action="store_true", help="Discover upstream releases")
+    scan_mode.add_argument("--history", action="store_true", help="Scan every source-backed release")
+    scan_mode.add_argument("--job-env", default="", help="Preflight one planned vcpkg job's ABI")
     scan.add_argument("--release-date", default=None, help="Immutable UTC date of the build tag")
-    scan.add_argument("--version", default="", help="One configured FFmpeg version, or master")
-    scan.add_argument("--history", action="store_true", help="Scan every source-backed release")
-    scan.add_argument("--master-snapshot-file", type=Path, help="Pinned source metadata shared with port generation")
-    scan.add_argument("--describe", default="", help="Pinned master git describe")
-    scan.add_argument("--commit", default="", help="Pinned upstream master commit")
-    scan.add_argument("--sha512", default="", help="Pinned master SHA512")
     scan.add_argument("--target-arch", default="", help="Limit native scan to one Triplet")
     scan.add_argument("--target-license", choices=("", "lgpl", "gpl"), default="",
                       help="Limit native scan to one license")
     scan.add_argument("--abi-evidence", type=Path, help="Retain all native ABI input files")
-    scan.add_argument("--job-env", default="", help="Preflight one planned vcpkg job's ABI")
     scan.add_argument("--generated-root", type=Path, default=GENERATED_PORTS)
     scan.add_argument("--vcpkg-bin", type=Path)
     scan.add_argument("--output", type=Path, default=Path("ffbuild-abi.json"))
 
-    generate_parser = sub.add_parser("generate", help="Generate one native vcpkg overlay port")
-    generate_parser.add_argument("version", nargs="?", help="FFmpeg version YAML or master")
-    generate_parser.add_argument("--all", action="store_true", help="Generate every source-backed release Port")
-    generate_parser.add_argument("--include-master", action="store_true",
-                                 help="Also generate an upstream-pinned master Port")
-    generate_parser.add_argument("--master-snapshot-file", type=Path,
-                                 help="Write the pinned master source metadata")
-    generate_parser.add_argument("--describe", help="Pinned upstream master describe version")
-    generate_parser.add_argument("--commit", help="Pinned 40-character upstream commit")
-    generate_parser.add_argument("--sha512", help="Pinned source tarball SHA512")
+    generate_parser = sub.add_parser("generate", aliases=["gen"], help="Generate native vcpkg overlay Ports")
+    generate_parser.add_argument("versions", nargs="*", help="FFmpeg versions (default: all, including Master)")
     generate_parser.add_argument("--output", type=Path, default=GENERATED_PORTS)
 
     prepare_parser = sub.add_parser("prepare", help="Prebuild the shared vcpkg dependency Seed")
@@ -103,6 +92,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _generate(args: argparse.Namespace) -> None:
+    from .master import recipe_snapshot
+    selected = list(dict.fromkeys(args.versions))
+    master = recipe_snapshot() if not selected or "master" in selected else None
+    ports = generate_ports(selected or None, output=args.output, master=master)
+    if len(selected) == 1:
+        print(ports[0])
+    else:
+        print(f"Generated {len(ports)} version-qualified FFmpeg Ports "
+              "with stable ffmpeg package identities; Tester remains ports/ffmpeg-tester")
+
+
 def _plan(args: argparse.Namespace) -> None:
     from .planner import plan_native, write_github_output
     from .state import PublishedState
@@ -132,17 +133,19 @@ def _validate() -> None:
     # Validate the moving Master recipe without resolving or downloading HEAD.
     read_spec("master")
     with tempfile.TemporaryDirectory(prefix="ffbuild-validate-") as temporary:
+        from .master import recipe_snapshot
+        generate_ports(["master"], output=Path(temporary), master=recipe_snapshot())
         count = 0
         templates = 0
         for name in versions():
             configuration, _ = read_spec(name)
             resolve_features(configuration, name)
             if has_source(name):
-                generate(name, output=Path(temporary))
+                generate_ports([name], output=Path(temporary))
                 count += 1
             else:
                 templates += 1
-    print(f"Validated {count} source-backed FFmpeg ports and {templates} YAML-only templates")
+    print(f"Validated {count} source-backed FFmpeg ports, Master recipe and {templates} YAML-only templates")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -153,6 +156,9 @@ def main(argv: list[str] | None = None) -> None:
         return
     args = build_parser().parse_args(argv)
     if args.command == "scan":
+        selected = list(dict.fromkeys(args.versions))
+        if selected and (args.history or args.local or args.upstream or args.job_env):
+            raise ValueError("Explicit versions cannot be combined with --history, --local, --upstream or --job-env")
         if args.local:
             print("\n".join(versions()))
         elif args.upstream:
@@ -168,21 +174,18 @@ def main(argv: list[str] | None = None) -> None:
                 job = json.loads(raw)
                 print(verify_job_abi(job, overlay=args.generated_root, binary=args.vcpkg_bin, evidence=args.abi_evidence))
             else:
-                snapshot = None
-                if args.version == "master" and any((args.describe, args.commit, args.sha512)):
-                    if not all((args.describe, args.commit, args.sha512)):
-                        raise ValueError("Master requires --describe, --commit and --sha512 together")
-                    snapshot = {"ref": args.describe, "commit": args.commit,
-                                "sha512": args.sha512}
-                if args.master_snapshot_file and args.master_snapshot_file.is_file():
-                    pinned = json.loads(args.master_snapshot_file.read_text(encoding="utf-8"))
-                    if snapshot is not None and pinned != snapshot:
-                        raise ValueError("Master snapshot disagrees with explicit build inputs")
-                    snapshot = pinned
+                from .master import recipe_snapshot
+                from .versions import maintained_versions
+                available = [name for name in versions() if has_source(name)]
+                selected = selected or (available if args.history else maintained_versions(available))
+                snapshot = recipe_snapshot() if "master" in selected else None
                 targets = select_targets(arch=args.target_arch, license_=args.target_license)
-                requests, blocked = build_requests(version=args.version, history=args.history,
-                                                   targets=targets,
-                                                   snapshot=snapshot, release_date=args.release_date)
+                # Generate the exact recipes being scanned. Never use a stale
+                # real-source Master Port for an offline recipe ABI query.
+                generate_ports(selected, output=args.generated_root, master=snapshot)
+                requests, blocked = build_requests(selected_versions=selected,
+                                                   targets=targets, snapshot=snapshot,
+                                                   release_date=args.release_date)
                 jobs = scan_native_abis(requests, overlay=args.generated_root,
                                         binary=args.vcpkg_bin, evidence=args.abi_evidence)
                 result = {"schema": 3, "jobs": jobs, "blocked": blocked}
@@ -190,30 +193,8 @@ def main(argv: list[str] | None = None) -> None:
                 args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
                 print(f"Native vcpkg ABI scan: {len(jobs)} variants, "
                       f"{len(blocked)} unsupported variants")
-    elif args.command == "generate":
-        if args.all:
-            if args.version:
-                raise ValueError("Specify either a version or --all")
-            snapshot = None
-            if args.include_master:
-                if any((args.describe, args.commit, args.sha512)):
-                    if not all((args.describe, args.commit, args.sha512)):
-                        raise ValueError("Master requires --describe, --commit and --sha512")
-                    snapshot = {"ref": args.describe, "commit": args.commit,
-                                "sha512": args.sha512}
-                else:
-                    from .master import master_metadata
-                    snapshot = master_metadata()
-            ports = generate_all(output=args.output, master=snapshot)
-            if args.master_snapshot_file and snapshot is not None:
-                args.master_snapshot_file.write_text(json.dumps(snapshot, indent=2) + "\n", encoding="utf-8")
-            print(f"Generated {len(ports)} version-qualified FFmpeg Ports "
-                  f"with stable ffmpeg package identities; Tester remains ports/ffmpeg-tester")
-        else:
-            if not args.version:
-                raise ValueError("A version or --all is required")
-            print(generate(args.version, source_version=args.describe, ref=args.commit,
-                           sha512=args.sha512, output=args.output))
+    elif args.command in ("generate", "gen"):
+        _generate(args)
     elif args.command == "prepare":
         from .seed import prepare_seed, load_seed_plan, prune_seed_cache
         if args.finalize_cache and not (args.cache_only and args.cache_dir and args.plan_file):

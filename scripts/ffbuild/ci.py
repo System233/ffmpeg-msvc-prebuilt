@@ -65,7 +65,7 @@ def seed_plans(triplets, *, evidence: Path, output: Path,
 def plan_release(environ=None) -> dict:
     """One source-bound CI plan, written once after every native check succeeds."""
     from .targets import configured_triplets, select_targets, require_complete_targets
-    from .versions import generate, generate_all, GENERATED_PORTS
+    from .versions import generate_ports, GENERATED_PORTS
     from .native_abi import build_requests, scan_native_abis
     from .planner import plan_native, write_github_output
     from .state import PublishedState
@@ -82,40 +82,79 @@ def plan_release(environ=None) -> dict:
     pin = {key: env["FFBUILD_" + key.upper()] for key in ("ref", "commit", "sha512")}
     if production:
         validate_catalog(Path("data"))
-    master = pin if version == "master" else None
-    if version == "master":
-        generate(version, source_version=pin["ref"], ref=pin["commit"], sha512=pin["sha512"])
-    else:
-        generate(version)
     triplets = configured_triplets()
     if "arm-windows" in triplets:
         patch_arm_sdk()
+    evidence = Path("abi-evidence")
+    state = None if force else PublishedState(directory=Path("data"))
+    recipe_abis = {}
+    automatic = bool(env.get("FFBUILD_AUTOMATIC"))
+    request = dict(yaml=version, date=env["FFBUILD_DATE"],
+                   repository_commit=env["GITHUB_SHA"], pr_head=env.get("PR_HEAD", ""),
+                   pr_base=env.get("PR_BASE", ""), production=production,
+                   plan_attempt=int(env["GITHUB_RUN_ATTEMPT"]), vcpkg_tag=env["VCPKG_TAG"])
+    if version == "master" and production:
+        from .master import recipe_snapshot, master_metadata
+        from .release_trigger import snapshot, prior_source_pin
+        normalized = recipe_snapshot()
+        generate_ports([version], master=normalized)
+        recipe_requests, blocked = build_requests(version=version, targets=targets,
+                                                  snapshot=normalized, release_date=env["FFBUILD_DATE"])
+        if blocked:
+            raise ValueError(f"Unsupported Master recipe targets: {blocked}")
+        rows = scan_native_abis(recipe_requests, evidence=evidence / "recipe")
+        require_complete_targets(rows, version=version, targets=targets)
+        recipe_abis = {(row["triplet"], row["linkage"], row["license"]): row["abi_hash"] for row in rows}
+        if automatic and not force and state.master_recipe_matches(recipe_abis):
+            result = {"schema": 3, "jobs": [], "reuse": [], "blocked": [],
+                      "release_date": env["FFBUILD_DATE"], "publication_required": False,
+                      "versions": [], "request": dict(request, **pin)}
+            write_json(Path("ffbuild-plan.json"), result)
+            write_github_output(result, Path(env["GITHUB_OUTPUT"]), matrix=[])
+            _cache_outputs({"plan_attempt": env["GITHUB_RUN_ATTEMPT"], "download_key": "",
+                            "download_prefix": ""}, Path(env["GITHUB_OUTPUT"]))
+            print("Master recipe ABIs already published; no upstream source lookup.")
+            return result
+        if not any(pin.values()):
+            if not automatic:
+                raise ValueError("Missing Master source pin")
+            prior = prior_source_pin(env, version)
+            if prior is not None:
+                if prior["date"] != env["FFBUILD_DATE"]:
+                    raise ValueError("Master retry source date differs from selected request")
+                pin = snapshot({key: prior[key] for key in pin})
+            else:
+                pin = snapshot(master_metadata())
+            write_json(Path("ffbuild-source.json"),
+                       dict(version=version, date=env["FFBUILD_DATE"], production="true",
+                            repository_commit=env["GITHUB_SHA"], **pin))
+        else:
+            pin = snapshot(pin)
+    master = pin if version == "master" else None
+    generate_ports([version], master=master)
     requests, blocked = build_requests(version=version, targets=targets, snapshot=master,
                                        release_date=env["FFBUILD_DATE"])
     if blocked:
         raise ValueError(f"Unsupported native build targets: {blocked}")
-    evidence = Path("abi-evidence")
     dependency_batches = {}
     jobs = scan_native_abis(requests, evidence=evidence / "targets", dependency_batches=dependency_batches)
     require_complete_targets(jobs, version=version, targets=targets)
-    result = plan_native({"schema": 3, "jobs": jobs, "blocked": blocked},
-                         state=None if force else PublishedState(directory=Path("data")), force=force)
+    if recipe_abis:
+        for job in jobs:
+            job["recipe_abi"] = recipe_abis[(job["triplet"], job["linkage"], job["license"])]
+    result = plan_native({"schema": 3, "jobs": jobs, "blocked": blocked}, state=state, force=force)
     if force:
         require_complete_targets(result["jobs"], version=version, targets=targets)
-    result["request"] = dict(yaml=version, date=env["FFBUILD_DATE"],
-                             repository_commit=env["GITHUB_SHA"], pr_head=env.get("PR_HEAD", ""),
-                             pr_base=env.get("PR_BASE", ""), production=production,
-                             plan_attempt=int(env["GITHUB_RUN_ATTEMPT"]), **pin)
+    result["request"] = dict(request, **pin)
     keys, downloads = {}, ""
     if result["jobs"]:
-        generate_all(master=master)
+        generate_ports(master=master)
         if master is not None:
             result["request"]["seed_master"] = master
         keys, downloads = seed_plans(triplets, evidence=evidence / "seed",
                                     output=GENERATED_PORTS / "seed-plan.json",
                                     target_evidence=evidence / "targets", dependency_batches=dependency_batches)
         result["request"]["download_specs"] = downloads
-    result["request"]["vcpkg_tag"] = env["VCPKG_TAG"]
     seed_caches = {t: cache_request("seed", tag=env["VCPKG_TAG"], triplet=t, abi=abi)
                    for t, abi in keys.items()}
     download = (cache_request("downloads", tag=env["VCPKG_TAG"], download_specs=downloads,
