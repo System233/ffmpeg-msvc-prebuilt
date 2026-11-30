@@ -41,3 +41,4 @@ patches:
   - 5.x/0051-libjxl-0.11-compat.patch
   - 5.x/0052-svtav1-3.x-compat.patch
   - 5.x/0053-fix-libjxl-detection-5.1.patch
+  - 5.x/0054-fix-vulkan-msvc-5.1.2.patch

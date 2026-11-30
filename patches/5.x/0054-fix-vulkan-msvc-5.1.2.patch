@@ -1,0 +1,53 @@
+--- a/libavutil/hwcontext_vulkan.c
++++ b/libavutil/hwcontext_vulkan.c
+@@ -25,9 +25,8 @@
+ #include "compat/w32dlfcn.h"
+ #else
+ #include <dlfcn.h>
++#include <unistd.h>
+ #endif
+-
+-#include <unistd.h>
+ 
+ #include "config.h"
+ #include "pixdesc.h"
+@@ -138,6 +137,8 @@
+     HANDLE ext_mem_handle[AV_NUM_DATA_POINTERS];
+     HANDLE ext_sem_handle[AV_NUM_DATA_POINTERS];
+ #endif
++#else
++    uint8_t unused;
+ #endif
+ } AVVkFrameInternal;
+ 
+@@ -333,10 +334,6 @@
+     const char *name;
+     FFVulkanExtensions flag;
+ } VulkanOptExtension;
+-
+-static const VulkanOptExtension optional_instance_exts[] = {
+-    /* For future use */
+-};
+ 
+ static const VulkanOptExtension optional_device_exts[] = {
+     /* Misc or required by other extensions */
+@@ -405,7 +402,7 @@
+ #undef CASE
+ }
+ 
+-static VkBool32 vk_dbg_callback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
++static VKAPI_ATTR VkBool32 VKAPI_CALL vk_dbg_callback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+                                 VkDebugUtilsMessageTypeFlagsEXT messageType,
+                                 const VkDebugUtilsMessengerCallbackDataEXT *data,
+                                 void *priv)
+@@ -448,8 +445,8 @@
+ 
+     if (!dev) {
+         mod = "instance";
+-        optional_exts = optional_instance_exts;
+-        optional_exts_num = FF_ARRAY_ELEMS(optional_instance_exts);
++        optional_exts = NULL;
++        optional_exts_num = 0;
+         user_exts = av_dict_get(opts, "instance_extensions", NULL, 0);
+         if (user_exts) {
+             user_exts_str = av_strdup(user_exts->value);
