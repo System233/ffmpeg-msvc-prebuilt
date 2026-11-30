@@ -293,18 +293,18 @@ class SharedSeedReleasePlan(unittest.TestCase):
     native = staticmethod(ReleasePlan.native)
 
     def test_global_seed_is_prepared_once_without_resolving_upstream_master(self):
-        from ffbuild.master import recipe_snapshot
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             env = self.env(root)
             with (contextlib.chdir(root), patch.dict(os.environ, env, clear=True),
-                  patch("ffbuild.versions.generate_ports") as generate,
+                  patch("ffbuild.versions.generate_ports", return_value=[root/"ffmpeg-deps"]) as generate,
                   patch("ffbuild.master.master_metadata") as upstream,
-                  patch.object(ci, "seed_plans", return_value=(
+                  patch.object(ci, "aggregate_seed_plans", return_value=(
                       {"x64-windows": "a"*64, "arm64-windows": "b"*64}, "f"*64)) as seed):
                 ci.plan_shared_seed()
-            generate.assert_called_once_with(master=recipe_snapshot())
+            generate.assert_called_once_with(["deps"])
             seed.assert_called_once()
+            self.assertEqual(root/"ffmpeg-deps", seed.call_args.args[0])
             upstream.assert_not_called()
             output = dict(line.split("=", 1) for line in (root/"output").read_text().splitlines())
             self.assertEqual("2", output["attempt"])

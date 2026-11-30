@@ -82,6 +82,7 @@ def native_abi_query(packages: list[str], triplet: str, *,
 
     Never supply the generated-ports parent: multiple version directories all
     define the same vcpkg package name, and only one may be visible per graph.
+    A generated dependency-only Port is also supported as an isolated root.
     """
     if not packages:
         return {}
@@ -96,12 +97,18 @@ def native_abi_query(packages: list[str], triplet: str, *,
         manifest = port_overlay / "vcpkg.json"
         if not manifest.is_file():
             raise FileNotFoundError(f"Select a generated FFmpeg Port directory: {manifest}")
-        if json.loads(manifest.read_text(encoding="utf-8")).get("name") != "ffmpeg":
-            raise ValueError(f"Expected stable ffmpeg package in {manifest}")
+        requested = {p.split("[", 1)[0].split(":", 1)[0] for p in packages}
+        aggregate = requested == {"ffmpeg-deps"}
+        expected = "ffmpeg-deps" if aggregate else "ffmpeg"
+        if json.loads(manifest.read_text(encoding="utf-8")).get("name") != expected:
+            raise ValueError(f"Expected {'dependency' if aggregate else 'stable ffmpeg'} package in {manifest}")
+        if "ffmpeg-deps" in requested and (not aggregate or len(packages) != 1
+                or not re.fullmatch(r"ffmpeg-deps\[" + re.escape(triplet) + r"-[1-9][0-9]*\]", packages[0])):
+            raise ValueError("Dependency Port must be queried as one isolated profile")
         overlays.append(f"--overlay-ports={port_overlay.resolve()}")
-    elif any(p.split("[", 1)[0].split(":", 1)[0] in {"ffmpeg", "ffmpeg-tester"}
+    elif any(p.split("[", 1)[0].split(":", 1)[0] in {"ffmpeg", "ffmpeg-tester", "ffmpeg-deps"}
              for p in packages):
-        raise ValueError("Direct dependency ABI queries cannot request FFmpeg target packages")
+        raise ValueError("Direct dependency ABI queries cannot request FFmpeg target or aggregation packages")
     with tempfile.TemporaryDirectory(prefix="ffbuild-native-abi-") as scratch:
         base = Path(scratch)
         output = base / "packages.config"

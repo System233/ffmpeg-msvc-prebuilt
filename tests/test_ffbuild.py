@@ -260,7 +260,7 @@ class PackageCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, mock.patch("ffbuild.master.master_metadata") as metadata:
             output = Path(temp) / "ports"
             main(["generate", "--output", str(output)])
-            expected = {"ffmpeg-" + v.replace(".", "-") for v in versions() if has_source(v)} | {"ffmpeg-master"}
+            expected = {"ffmpeg-" + v.replace(".", "-") for v in versions() if has_source(v)} | {"ffmpeg-master", "ffmpeg-deps"}
             self.assertEqual(expected, {p.name for p in output.iterdir()})
             metadata.assert_not_called()
             self.assertNotIn("--all", build_parser()._subparsers._group_actions[0].choices["generate"].format_help())
@@ -274,6 +274,55 @@ class PackageCliTests(unittest.TestCase):
             self.assertEqual({"ffmpeg-4-4-8", "ffmpeg-8-1-3", "ffmpeg-9-1"},
                              {p.name for p in output.iterdir()})
             metadata.assert_not_called()
+
+    def test_generate_cli_deps_is_global_and_preserves_unrequested_ports(self):
+        from ffbuild.cli import main
+        from ffbuild.deps import dependency_port_profiles
+
+        def files(port):
+            return {p.relative_to(port): p.read_bytes() for p in port.rglob("*") if p.is_file()}
+
+        with tempfile.TemporaryDirectory() as temp, \
+             mock.patch("ffbuild.master.master_metadata") as metadata:
+            root = Path(temp)
+            deps_only = root / "deps-only"
+            main(["gen", "deps", "--output", str(deps_only)])
+            self.assertEqual({"ffmpeg-deps"}, {p.name for p in deps_only.iterdir()})
+            expected = files(deps_only / "ffmpeg-deps")
+            self.assertTrue(expected)
+            self.assertTrue(dependency_port_profiles(deps_only / "ffmpeg-deps"))
+
+            mixed = root / "mixed"
+            main(["gen", "4.4.8", "--output", str(mixed)])
+            preserved = files(mixed / "ffmpeg-4-4-8")
+            main(["generate", "8.1.3", "deps", "deps", "--output", str(mixed)])
+            self.assertEqual({"ffmpeg-4-4-8", "ffmpeg-8-1-3", "ffmpeg-deps"},
+                             {p.name for p in mixed.iterdir()})
+            self.assertEqual(preserved, files(mixed / "ffmpeg-4-4-8"))
+            self.assertEqual(expected, files(mixed / "ffmpeg-deps"))
+            main(["gen", "deps", "--output", str(mixed)])
+            self.assertEqual(preserved, files(mixed / "ffmpeg-4-4-8"))
+            self.assertEqual(expected, files(mixed / "ffmpeg-deps"))
+
+            full = root / "full"
+            main(["gen", "--output", str(full)])
+            self.assertEqual(expected, files(full / "ffmpeg-deps"))
+            main(["generate", "--output", str(full)])
+            self.assertEqual(expected, files(full / "ffmpeg-deps"))
+            metadata.assert_not_called()
+
+    def test_generate_cli_deps_does_not_overwrite_unrelated_directory(self):
+        from ffbuild.cli import main
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "ports"
+            existing = output / "ffmpeg-deps"
+            existing.mkdir(parents=True)
+            note = existing / "unrelated.txt"
+            note.write_text("preserve", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "non-generated content"):
+                main(["gen", "8.1.3", "deps", "--output", str(output)])
+            self.assertEqual("preserve", note.read_text(encoding="utf-8"))
+            self.assertEqual({"ffmpeg-deps"}, {p.name for p in output.iterdir()})
 
     def test_generate_cli_master_recipe_only(self):
         from ffbuild.cli import main

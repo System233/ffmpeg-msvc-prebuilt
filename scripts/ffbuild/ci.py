@@ -69,19 +69,36 @@ def seed_plan_identity(plans: dict) -> tuple[dict[str, str], str]:
     return {t: plan["key"] for t, plan in plans.items()}, graph_digest({"specs": specs})
 
 
+def aggregate_seed_plans(port: Path, triplets, *, evidence: Path,
+                         output: Path) -> tuple[dict[str, str], str]:
+    from .deps import dependency_port_profiles
+    from .seed import aggregate_seed_identity
+    profiles = dependency_port_profiles(port)
+    if not set(triplets) <= set(profiles):
+        raise ValueError("Missing aggregate Seed Triplets")
+    # Retain the exact declaration input beside the native ABI evidence.
+    write_json(evidence / "ffmpeg-deps.json",
+               json.loads((port / "vcpkg.json").read_text(encoding="utf-8")))
+    plans = {}
+    for triplet in triplets:
+        _, plans[triplet] = aggregate_seed_identity(triplet=triplet, port=port,
+            features=profiles[triplet], evidence=evidence / triplet)
+    write_json(output, plans)
+    return seed_plan_identity(plans)
+
+
 def plan_shared_seed() -> None:
     """Prepare all supported dependency graphs once for a Build All run."""
     from .targets import configured_triplets
     from .versions import generate_ports, GENERATED_PORTS
-    from .master import recipe_snapshot
     triplets = configured_triplets()
     if "arm-windows" in triplets:
         patch_arm_sdk()
     # The normalized Master recipe is sufficient for dependency discovery.
     # Actual upstream source is resolved only inside the Master pipeline.
-    generate_ports(master=recipe_snapshot())
-    keys, downloads = seed_plans(triplets, evidence=Path("abi-evidence/seed"),
-                                 output=GENERATED_PORTS / "seed-plan.json")
+    port, = generate_ports(["deps"])
+    keys, downloads = aggregate_seed_plans(port, triplets, evidence=Path("abi-evidence/seed"),
+                                           output=GENERATED_PORTS / "seed-plan.json")
     download = cache_request("downloads", tag=os.environ["VCPKG_TAG"],
                              download_specs=downloads, recipe_hash=os.environ["CACHE_RECIPE"])
     matrix = []

@@ -1,8 +1,9 @@
 """Plan and populate a shared cache from native vcpkg dependency graphs.
 
-No virtual Port, no synthetic ABI, and no union of incompatible features.
-All supported version/target combinations are represented; each direct
-installation batch is independently resolved by vcpkg before it may build.
+Global preparation resolves a generated dependency-only Port; standalone
+and repair paths can use exact observed target graphs. No synthetic ABI or
+arbitrary union of incompatible feature profiles. Direct installation
+batches are independently verified by vcpkg before they may build.
 """
 from __future__ import annotations
 
@@ -50,7 +51,7 @@ def validate_batch(batch: dict) -> None:
     for key, abi in batch["abis"].items():
         name, triplet = abi_identifier(key)
         spec = _SPEC.fullmatch(batch["specs"][key])
-        if (name in TARGET_PORTS or not _ABI.fullmatch(abi) or not spec or
+        if (name in TARGET_PORTS or name == "ffmpeg-deps" or not _ABI.fullmatch(abi) or not spec or
                 (spec[1], spec[3]) != (name, triplet) or
                 "core" not in spec[2].split(",")):
             raise ValueError(f"Invalid external dependency ABI/spec: {key}")
@@ -175,6 +176,38 @@ def seed_identity(*, triplet: str, overlay: Path = GENERATED_PORTS,
                      evidence=evidence / f"direct-{index}" if evidence else None)
     result = {"triplet": triplet, "batches": batches}
     result["key"] = seed_hash(batches)
+    return result["key"], result
+
+
+def aggregate_seed_identity(*, triplet: str, port: Path, features: list[str],
+                            binary: Path | None = None,
+                            evidence: Path | None = None) -> tuple[str, dict]:
+    """Resolve maximal declared profiles once; omit the virtual package ABI."""
+    from time import perf_counter
+    if triplet not in TRIPLETS or not features or len(features) != len(set(features)):
+        raise ValueError("Invalid aggregate Seed profiles")
+    batches = []
+    for feature in features:
+        if not re.fullmatch(re.escape(triplet) + r"-[1-9][0-9]*", feature):
+            raise ValueError("Invalid aggregate Seed feature")
+        started = perf_counter()
+        specs = {}
+        abis = native_abi_query([f"ffmpeg-deps[{feature}]"], triplet,
+                               port_overlay=port, binary=binary, specs=specs,
+                               evidence=evidence / feature if evidence else None)
+        virtual = f"ffmpeg-deps_{triplet}"
+        if set(abis) != set(specs) or virtual not in abis:
+            raise ValueError("Native aggregate dependency graph is incomplete")
+        batch = {"abis": {k: v for k, v in abis.items() if k != virtual},
+                 "specs": {k: v for k, v in specs.items() if k != virtual}}
+        validate_batch(batch)
+        batches.append(batch)
+        print(f"Seed {feature}: {len(batch['abis'])} native dependencies in {perf_counter()-started:.2f}s", flush=True)
+    # Preparation verifies the exact native direct requests before any build.
+    # Each version additionally checks its actual graph and falls back if
+    # native dependency features or ABIs differ from this aggregate.
+    selected = select_batches(batches)
+    result = {"triplet": triplet, "batches": selected, "key": seed_hash(selected)}
     return result["key"], result
 
 

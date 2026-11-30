@@ -21,15 +21,22 @@ that vcpkg itself includes in an ABI.
 ffbuild generate
 ffbuild gen 8.1.3 9.1
 ffbuild gen master
+ffbuild gen deps
+ffbuild gen 8.1.3 deps
 ```
 
 `gen` is an alias for `generate`. With no arguments the generator writes all
-source-backed stable releases and Master offline. Explicit versions update
-only those Ports. The default output is `_work/ffbuild/generated-ports/`.
-Every directory (for example `ffmpeg-8-1-3` or `ffmpeg-master`) contains
+source-backed stable releases, Master and the dependency-only `ffmpeg-deps` Port
+offline. Explicit versions update only those Ports. The positional target
+`deps` always generates the global dependency Port from every supported
+version and the normalized Master recipe, even when combined with a specific
+version. It does not change unrequested version Ports or require vcpkg.
+The default output is `_work/ffbuild/generated-ports/`.
+Every version directory (for example `ffmpeg-8-1-3` or `ffmpeg-master`) contains
 a native manifest named `ffmpeg`, not a distinct package name.
 
-Never pass the parent as an overlay: select exactly one version directory.
+Never pass the parent as an overlay: select exactly one version directory
+or the dedicated `ffmpeg-deps` directory.
 The original `ports/ffmpeg-tester` depends on `ffmpeg`.
 Different FFmpeg versions cannot coexist in one installed triplet tree.
 
@@ -66,16 +73,23 @@ reflected in every generated Port without silently dropping its behavior.
   Build Release workflow, including publication and version-local Auto-Heal.
   The manual `parallel` input limits simultaneous version pipelines; 0
   (default) and main pushes allow every selected version to run concurrently.
-  Build All resolves the shared dependency Seed once before the version matrix,
-  downloads sources once and verifies/populates one binary Seed per configured
-  Triplet. Each version checks its actual native target ABI graph against this
-  run-scoped Seed; an uncovered graph falls back to its own observed dependency
-  batches rather than rescanning all versions. Standalone builds derive local
+  Build All uses the same `gen deps` generator to create a dependency-only
+  `ffmpeg-deps` Port from all resolved version manifests and the Tester requirements before the version matrix.
+  For each Triplet it selects maximal observed dependency declaration profiles;
+  incompatible profiles (e.g. different NVENC header Ports) remain separate.
+  vcpkg resolves their complete native ABI graphs; the virtual Port itself is
+  not installed or cached. Source downloads and verified binary Seed
+  preparation use the resolved external package specs. Each version checks
+  its actual native target ABI graph against this run-scoped Seed; an uncovered
+  graph falls back to its own observed dependency batches rather than
+  rescanning all versions. Standalone builds derive local
   Seed plans from the selected version's actual native graphs without
   rescanning other versions. Seed planning, source
   downloads and binary preparation are Composite Actions; Seed Setup owns
   the global Job matrix only. The normalized Master recipe is used only for shared
-  dependency discovery, never for compilation.
+  dependency discovery, never for compilation. The `ffmpeg-bin2c` host
+  tool uses the vendored original MIT-licensed C source; the Port requires
+  no FFmpeg source archive.
   Stable maintenance requests are bound to the exact main commit. Superseded
   targets and stale requests skip before Windows planning. Automatic stable
   releases are checked again before tag creation to exclude superseded versions.

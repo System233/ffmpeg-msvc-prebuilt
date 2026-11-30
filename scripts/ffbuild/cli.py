@@ -34,7 +34,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--output", type=Path, default=Path("ffbuild-abi.json"))
 
     generate_parser = sub.add_parser("generate", aliases=["gen"], help="Generate native vcpkg overlay Ports")
-    generate_parser.add_argument("versions", nargs="*", help="FFmpeg versions (default: all, including Master)")
+    generate_parser.add_argument("versions", nargs="*", help="FFmpeg versions, master or deps (default: all Ports)")
     generate_parser.add_argument("--output", type=Path, default=GENERATED_PORTS)
 
     prepare_parser = sub.add_parser("prepare", help="Prebuild the shared vcpkg dependency Seed")
@@ -96,12 +96,12 @@ def _generate(args: argparse.Namespace) -> None:
     from .master import recipe_snapshot
     selected = list(dict.fromkeys(args.versions))
     master = recipe_snapshot() if not selected or "master" in selected else None
-    ports = generate_ports(selected or None, output=args.output, master=master)
-    if len(selected) == 1:
+    ports = generate_ports(selected or None, output=args.output, master=master,
+                           include_deps=not selected)
+    if len(ports) == 1:
         print(ports[0])
     else:
-        print(f"Generated {len(ports)} version-qualified FFmpeg Ports "
-              "with stable ffmpeg package identities; Tester remains ports/ffmpeg-tester")
+        print(f"Generated {len(ports)} Ports: " + ", ".join(port.name for port in ports))
 
 
 def _plan(args: argparse.Namespace) -> None:
