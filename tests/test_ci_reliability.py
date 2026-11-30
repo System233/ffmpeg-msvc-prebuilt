@@ -215,18 +215,20 @@ class CurrentAssetContract(unittest.TestCase):
             digest="sha256:"+hashlib.sha256(b"fixture").hexdigest()
             item={file.name:{"size":7,"digest":digest,"browser_download_url":"https://example.com/fixture.zip"}}
             record={"assets":{"binary":{"file":file.name,"size":7,"digest":digest}}}
-            draft={"id":1,"draft":True}
-            public={"id":1,"draft":False,"tag_name":"test"}
-            with mock.patch.object(publication,"_release_api",side_effect=[draft,public]), \
+            draft={"id":1,"draft":True,"tag_name":"test","prerelease":False}
+            public=dict(draft,draft=False)
+            with mock.patch.object(publication,"_release_api",return_value=draft), \
+                 mock.patch.object(publication,"_release_by_id",side_effect=[draft,public]), \
                  mock.patch.object(publication,"_release_asset_list",side_effect=[item,item,item]), \
-                 mock.patch.object(publication,"_run"), \
+                 mock.patch.object(publication,"_publish_draft"), \
                  mock.patch.object(publication,"_digest",side_effect=AssertionError("repeated local hash")):
                 self.assertEqual({file.name:item[file.name]["browser_download_url"]},
                     publication._release_assets("test",[file],upstream_version="8.1.3",strict_batch=True,records=[record]))
             changed={file.name:dict(item[file.name],digest="sha256:"+"b"*64)}
-            with mock.patch.object(publication,"_release_api",side_effect=[draft,public]), \
+            with mock.patch.object(publication,"_release_api",return_value=draft), \
+                 mock.patch.object(publication,"_release_by_id",side_effect=[draft,public]), \
                  mock.patch.object(publication,"_release_asset_list",side_effect=[item,item,changed]), \
-                 mock.patch.object(publication,"_run"), \
+                 mock.patch.object(publication,"_publish_draft"), \
                  mock.patch.object(publication,"_digest",side_effect=AssertionError("repeated local hash")):
                 with self.assertRaisesRegex(ValueError,"content differs"):
                     publication._release_assets("test",[file],upstream_version="8.1.3",strict_batch=True,records=[record])

@@ -9,6 +9,7 @@ import re
 import subprocess
 import tempfile
 import zipfile
+from urllib.parse import quote
 from pathlib import Path
 
 import yaml
@@ -55,6 +56,74 @@ def _release_api(tag: str) -> dict | None:
     if not isinstance(parsed, dict) or type(parsed.get("id")) is not int:
         raise ValueError("Invalid GitHub Release response")
     return parsed
+
+
+def _release_write(endpoint: str, method: str, fields: dict) -> dict:
+    """Use the REST response directly, including the identity of a new draft."""
+    result = subprocess.run(
+        ["gh", "api", endpoint, "--method", method, "--input", "-"],
+        input=json.dumps(fields), capture_output=True, text=True, check=True,
+    )
+    return json.loads(result.stdout)
+
+
+def _verify_release_identity(release: dict, tag: str, *, release_id: int | None = None,
+                             snapshot: bool, draft: bool | None = None) -> dict:
+    if (not isinstance(release, dict) or type(release.get("id")) is not int
+            or release["id"] <= 0 or release.get("tag_name") != tag
+            or (release_id is not None and release["id"] != release_id)
+            or release.get("prerelease") is not snapshot
+            or type(release.get("draft")) is not bool
+            or (draft is not None and release["draft"] is not draft)):
+        raise ValueError(f"Release identity or state differs: {tag}")
+    return release
+
+
+def _release_by_id(release_id: int, tag: str, *, snapshot: bool,
+                   draft: bool | None = None) -> dict:
+    repo = os.environ["GITHUB_REPOSITORY"]
+    result = subprocess.run(
+        ["gh", "api", f"repos/{repo}/releases/{release_id}"],
+        capture_output=True, text=True, check=True,
+    )
+    return _verify_release_identity(json.loads(result.stdout), tag, release_id=release_id,
+                                    snapshot=snapshot, draft=draft)
+
+
+def _create_draft(tag: str, title: str, notes: str, *, snapshot: bool) -> dict:
+    repo = os.environ["GITHUB_REPOSITORY"]
+    # Retain --verify-tag semantics: publication must not create a source tag.
+    result = subprocess.run(
+        ["gh", "api", f"repos/{repo}/git/ref/tags/{quote(tag, safe='')}"],
+        capture_output=True, text=True, check=True,
+    )
+    if json.loads(result.stdout).get("ref") != f"refs/tags/{tag}":
+        raise ValueError(f"Release requires an existing verified tag: {tag}")
+    fields = {"tag_name": tag, "name": title, "body": notes,
+              "draft": True, "prerelease": snapshot}
+    if snapshot:
+        fields["make_latest"] = "false"
+    release = _release_write(f"repos/{repo}/releases", "POST", fields)
+    return _verify_release_identity(release, tag, snapshot=snapshot, draft=True)
+
+
+def _upload_release_asset(release_id: int, file: Path) -> None:
+    # Address the authenticated upload by immutable Release ID, not its
+    # unpublished tag. gh streams the binary file through its HTTP client.
+    repo = os.environ["GITHUB_REPOSITORY"]
+    endpoint = f"https://uploads.github.com/repos/{repo}/releases/{release_id}/assets?name={quote(file.name, safe='')}"
+    subprocess.run(["gh", "api", endpoint, "--method", "POST",
+                    "--header", "Content-Type: application/zip", "--input", str(file)],
+                   capture_output=True, text=True, check=True)
+
+
+def _publish_draft(release_id: int, tag: str, *, snapshot: bool) -> None:
+    repo = os.environ["GITHUB_REPOSITORY"]
+    fields = {"draft": False}
+    if snapshot:
+        fields["make_latest"] = "false"
+    result = _release_write(f"repos/{repo}/releases/{release_id}", "PATCH", fields)
+    _verify_release_identity(result, tag, release_id=release_id, snapshot=snapshot, draft=False)
 
 
 def _release_asset_list(release_id: int) -> dict[str, dict]:
@@ -128,13 +197,16 @@ def _release_assets(tag: str, files: list[Path], *, upstream_version: str,
         title, notes = release_message(tag, upstream_version, snapshot=snapshot, records=records,
             repo=os.environ.get("GITHUB_REPOSITORY", ""), run_id=os.environ.get("GITHUB_RUN_ID", ""),
             attempt=os.environ.get("GITHUB_RUN_ATTEMPT", ""))
-        _run("gh", "release", "create", tag,
-             "--title", title,
-             "--notes", notes,
-             *(["--draft", "--verify-tag"] if strict_batch else []), *flags)
-        release = _release_api(tag)
-        if release is None:
-            raise RuntimeError("Created GitHub Release could not be verified")
+        if strict_batch:
+            # Creation returns the ID even while tag/list queries lag.
+            release = _create_draft(tag, title, notes, snapshot=snapshot)
+        else:
+            _run("gh", "release", "create", tag, "--title", title, "--notes", notes, *flags)
+            release = _release_api(tag)
+            if release is None:
+                raise RuntimeError("Created GitHub Release could not be verified")
+    elif strict_batch:
+        release = _release_by_id(release["id"], tag, snapshot=snapshot)
     existing = _release_asset_list(release["id"])
     # Validate ALL collisions before writing any asset. A published dated
     # release is frozen; only a draft may be resumed after a partial upload.
@@ -147,7 +219,10 @@ def _release_assets(tag: str, files: list[Path], *, upstream_version: str,
             _confirm_asset(tag, file, existing[file.name], verified=verified[file.name])
     for file in files:
         if file.name not in existing:
-            _run("gh", "release", "upload", tag, str(file))
+            if strict_batch:
+                _upload_release_asset(release["id"], file)
+            else:
+                _run("gh", "release", "upload", tag, str(file))
     if strict_batch and release.get("draft"):
         # Verify complete remote contents before making the draft public.
         final = _release_asset_list(release["id"])
@@ -155,14 +230,12 @@ def _release_assets(tag: str, files: list[Path], *, upstream_version: str,
             raise ValueError(f"Release upload is incomplete: {tag}")
         for file in files:
             _confirm_asset(tag, file, final[file.name], verified=verified[file.name])
-        _run("gh", "release", "edit", tag, "--draft=false", *flags)
-    elif snapshot:
+        _publish_draft(release["id"], tag, snapshot=snapshot)
+    elif snapshot and not strict_batch:
         _run("gh", "release", "edit", tag, *flags)
     if strict_batch:
         # Read the public asset URLs after the final tag and draft state are settled.
-        public = _release_api(tag)
-        if public is None or public.get("draft") is not False or public.get("tag_name") != tag:
-            raise ValueError("Release is not public after upload")
+        public = _release_by_id(release["id"], tag, snapshot=snapshot, draft=False)
         final = _release_asset_list(public["id"])
         urls = _download_urls(final, {file.name for file in files})
         for file in files:

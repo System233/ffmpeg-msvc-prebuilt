@@ -260,26 +260,87 @@ class DatedPublication(unittest.TestCase):
                 upload.assert_not_called()
 
     def test_draft_is_published_only_after_complete_verification(self):
+        # Model the real REST behavior: public tag lookup is 404 even after
+        # successful draft creation; the POST response identifies the draft.
+        from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as tmp:
             file = Path(tmp) / "artifact.zip"
             file.write_bytes(b"payload")
+            tag = "ffmpeg-9.1-261125"
+            repo = "test/repo"
             remote = {}
-            state = {"created": False, "draft": True}
-            def run(*args, **kwargs):
-                if args[:3] == ("gh", "release", "create"):
-                    self.assertIn("--draft", args)
+            state = {"created": False, "draft": True, "tag_reads": 0}
+            release_id = 42
+            def response(value):
+                return SimpleNamespace(returncode=0, stdout=json.dumps(value), stderr="")
+            def release():
+                return {"id": release_id, "tag_name": tag, "draft": state["draft"], "prerelease": False}
+            def run(args, **kwargs):
+                endpoint = args[2]
+                if endpoint == f"repos/{repo}/releases/tags/{tag}":
+                    state["tag_reads"] += 1
+                    return SimpleNamespace(returncode=1, stdout="", stderr="gh: Not Found (HTTP 404)")
+                if endpoint == "--paginate":
+                    return response([[release()]] if state["created"] else [[]])
+                if endpoint == f"repos/{repo}/git/ref/tags/{tag}":
+                    return response({"ref": f"refs/tags/{tag}"})
+                if endpoint == f"repos/{repo}/releases":
+                    self.assertFalse(state["created"], "duplicate draft")
+                    self.assertEqual("POST", args[args.index("--method")+1])
+                    fields = json.loads(kwargs["input"])
+                    self.assertEqual(tag, fields["tag_name"])
+                    self.assertIs(fields["draft"], True)
                     state["created"] = True
-                elif args[:3] == ("gh", "release", "upload"):
-                    remote[file.name] = {"size": file.stat().st_size, "digest": "sha256:" + hashlib.sha256(file.read_bytes()).hexdigest(), "browser_download_url": "https://example.com/artifact.zip"}
-                elif args[:3] == ("gh", "release", "edit"):
-                    self.assertIn("--draft=false", args)
-                    self.assertEqual({file.name}, set(remote))
-                    state["draft"] = False
-            with patch("ffbuild.publication._run", side_effect=run) as call, \
-                 patch("ffbuild.publication._release_api", side_effect=lambda tag: {"id": 1, "draft": state["draft"], "tag_name": tag} if state["created"] else None), \
-                 patch("ffbuild.publication._release_asset_list", side_effect=lambda _: dict(remote)):
-                self.assertEqual({file.name: "https://example.com/artifact.zip"}, _release_assets("ffmpeg-9.1-261125", [file], upstream_version="9.1", strict_batch=True))
-                self.assertEqual(3, call.call_count)
+                    return response(release())
+                if endpoint.startswith(f"https://uploads.github.com/repos/{repo}/releases/{release_id}/assets?"):
+                    self.assertTrue(state["draft"])
+                    self.assertEqual(str(file), args[args.index("--input")+1])
+                    self.assertIn("Content-Type: application/zip", args)
+                    self.assertNotIn(file.name, remote)
+                    remote[file.name] = {"name": file.name, "size": file.stat().st_size,
+                        "digest": "sha256:" + hashlib.sha256(file.read_bytes()).hexdigest(),
+                        "browser_download_url": "https://example.com/artifact.zip"}
+                    return response(remote[file.name])
+                if endpoint == f"repos/{repo}/releases/{release_id}/assets?per_page=100&page=1":
+                    return response(list(remote.values()))
+                if endpoint == f"repos/{repo}/releases/{release_id}":
+                    if "--method" in args:
+                        self.assertEqual("PATCH", args[args.index("--method")+1])
+                        self.assertEqual({"draft": False}, json.loads(kwargs["input"]))
+                        self.assertEqual({file.name}, set(remote))
+                        state["draft"] = False
+                    return response(release())
+                self.fail(f"Unexpected request: {args}")
+            with (patch.dict(os.environ, {"GITHUB_REPOSITORY": repo}),
+                  patch("ffbuild.publication.subprocess.run", side_effect=run)):
+                self.assertEqual({file.name: "https://example.com/artifact.zip"},
+                    _release_assets(tag, [file], upstream_version="9.1", strict_batch=True))
+                self.assertFalse(state["draft"])
+                self.assertEqual(1, state["tag_reads"])
+
+    def test_existing_draft_is_resumed_by_release_id(self):
+        from ffbuild import publication
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp)/"fixture.zip"
+            file.write_bytes(b"fixture")
+            tag = "ffmpeg-9.1-261125"
+            draft = {"id": 42, "tag_name": tag, "draft": True, "prerelease": False}
+            public = dict(draft, draft=False)
+            asset = {"size": 7, "digest": "sha256:" + hashlib.sha256(b"fixture").hexdigest(),
+                     "browser_download_url": "https://example.com/fixture.zip"}
+            with (patch.object(publication, "_release_api", return_value=draft),
+                  patch.object(publication, "_release_by_id", side_effect=[draft, public]) as lookup,
+                  patch.object(publication, "_release_asset_list", return_value={file.name: asset}),
+                  patch.object(publication, "_create_draft") as create,
+                  patch.object(publication, "_upload_release_asset") as upload,
+                  patch.object(publication, "_publish_draft") as finish):
+                self.assertEqual({file.name: asset["browser_download_url"]},
+                    publication._release_assets(tag, [file], upstream_version="9.1", strict_batch=True))
+                create.assert_not_called()
+                upload.assert_not_called()
+                finish.assert_called_once_with(42, tag, snapshot=False)
+                self.assertEqual(2, lookup.call_count)
+                self.assertEqual((42, tag), lookup.call_args.args)
 
     def test_complete_standard_matrix_has_24_unique_zip_names(self):
         files = set()
