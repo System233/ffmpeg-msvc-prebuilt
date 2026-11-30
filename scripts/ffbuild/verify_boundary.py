@@ -82,6 +82,7 @@ class WindowsBoundary:
             create = self._api(a, "CreateRestrictedToken", B, H, D, D, P, D, P, D, P, c.POINTER(H))
             self._ok(create(original, 0x1 | 0x4, 0, None, 0, None, 0,
                             None, c.byref(self.token)))
+            self._initialize_default_dacl()
             label = SID_ATTR(low, 0x20)
             length = self._api(a, "GetLengthSid", D, P)(low)
             set_info = self._api(a, "SetTokenInformation", B, H, D, P, D)
@@ -96,6 +97,57 @@ class WindowsBoundary:
             if low:
                 free(low)
             close(original)
+
+    def _initialize_default_dacl(self):
+        """Give the token's own user access to objects created by that token.
+
+        Elevated Runner tokens may inherit an Administrators-only default DACL.
+        LUA makes that group deny-only, so console/IPC initialization can fail.
+        This changes the child token's default DACL, never existing objects or
+        the mandatory integrity boundary protecting the trusted controller.
+        """
+        c, w, a, k = self.c, self.w, self.a, self.k
+        P, D, B, H = c.c_void_p, w.DWORD, w.BOOL, w.HANDLE
+
+        class TRUSTEE(c.Structure):
+            _fields_ = [("multiple", P), ("operation", D), ("form", D),
+                        ("type", D), ("name", P)]
+
+        class ACCESS(c.Structure):
+            _fields_ = [("permissions", D), ("mode", D), ("inheritance", D),
+                        ("trustee", TRUSTEE)]
+
+        get_info = self._api(a, "GetTokenInformation", B, H, D, P, D, c.POINTER(D))
+        set_info = self._api(a, "SetTokenInformation", B, H, D, P, D)
+
+        def information(kind):
+            size = D()
+            get_info(self.token, kind, None, 0, c.byref(size))
+            if not size.value:
+                raise c.WinError(c.get_last_error())
+            buffer = c.create_string_buffer(size.value)
+            self._ok(get_info(self.token, kind, buffer, size.value, c.byref(size)))
+            return buffer
+
+        # TOKEN_USER begins with SID_AND_ATTRIBUTES; TOKEN_DEFAULT_DACL
+        # contains a single PACL. Keep both backing buffers alive.
+        user = information(1)
+        default = information(6)
+        sid = c.cast(user, c.POINTER(P)).contents.value
+        old_acl = c.cast(default, c.POINTER(P)).contents.value
+        if not old_acl:
+            raise RuntimeError("Verification token has no default DACL")
+        # GENERIC_ALL / GRANT_ACCESS / TRUSTEE_IS_SID / TRUSTEE_IS_USER.
+        entry = ACCESS(0x10000000, 1, 0, TRUSTEE(None, 0, 0, 1, sid))
+        updated = P()
+        merge = self._api(a, "SetEntriesInAclW", D, D, c.POINTER(ACCESS), P, c.POINTER(P))
+        status = merge(1, c.byref(entry), old_acl, c.byref(updated))
+        if status:
+            raise c.WinError(status)
+        try:
+            self._ok(set_info(self.token, 6, c.byref(updated), c.sizeof(updated)))
+        finally:
+            self._api(k, "LocalFree", P, P)(updated)
 
     def allow(self, path: Path):
         """Label only expendable build scratch as low-integrity writable."""
@@ -146,8 +198,11 @@ class WindowsBoundary:
                       " try: p.with_suffix('.new').touch(exist_ok=False)\n"
                       " except PermissionError: pass\n"
                       " else: raise SystemExit(12)\n")
-            self.run([sys.executable, "-I", "-S", "-c", script, allowed, *markers, *files],
-                     cwd=self.root, check=True)
+            result = self.run([sys.executable, "-I", "-S", "-c", script, allowed, *markers, *files],
+                              cwd=self.root)
+            if result.returncode:
+                raise RuntimeError(f"Isolated permission probe failed (0x{result.returncode & 0xffffffff:08X}): "
+                                   + result.stderr.strip())
             if allowed.read_text(encoding="utf-8") != "ok" or any(
                     p.read_text(encoding="utf-8") != "trusted" for p in markers):
                 raise RuntimeError("Independent verifier permission probe failed")
