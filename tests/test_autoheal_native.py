@@ -296,7 +296,7 @@ class NativeValidation(unittest.TestCase):
         import yaml
         from ffbuild.versions import ROOT
         repair=yaml.safe_load((ROOT/".github/actions/prepare-repair/action.yml").read_text(encoding="utf-8"))["runs"]
-        worker=yaml.safe_load((ROOT/".github/workflows/build-triplet.yml").read_text(encoding="utf-8"))["jobs"]["prepare"]
+        worker=yaml.safe_load((ROOT/".github/actions/seed-prepare/action.yml").read_text(encoding="utf-8"))["runs"]
         seed=next(step for step in worker["steps"] if step.get("id")=="seed-cache")
         restores=[s for s in repair["steps"] if s.get("name","").startswith("Restore native dependency cache")]
         from ffbuild.native_platform import PE_MACHINE

@@ -143,6 +143,56 @@ class TriggerTests(unittest.TestCase):
             self.assertEqual([], manual_calls)
             self.assertIn("master", versions)
 
+    def test_maintained_matrix_parallel_defaults_to_all_selected_versions(self):
+        env = {"GITHUB_EVENT_NAME": "workflow_dispatch"}
+        versions = ["3.4.14", "4.4.8", "master"]
+        with patch.object(trigger, "maintained_targets", return_value=versions):
+            for raw, expected in (({}, 3), ({"parallel": "0"}, 3),
+                                  ({"parallel": "1"}, 1), ({"parallel": 2}, 2),
+                                  ({"parallel": "20"}, 3)):
+                with self.subTest(inputs=raw):
+                    result = trigger.maintained_matrix({"inputs": raw}, env)
+                    self.assertEqual(versions, json.loads(result["versions"]))
+                    self.assertEqual(str(expected), result["parallel"])
+            for invalid in ("-1", "1.5", "abc", "", True, None):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "non-negative integer"):
+                    trigger.maintained_matrix({"inputs": {"parallel": invalid}}, env)
+            self.assertEqual("3", trigger.maintained_matrix(
+                {"inputs": {"parallel": "1"}}, {"GITHUB_EVENT_NAME": "push"})["parallel"])
+        with patch.object(trigger, "maintained_targets", return_value=[]):
+            self.assertEqual({"versions": "[]", "parallel": "1"}, trigger.maintained_matrix({}, env))
+
+    def test_maintained_cli_writes_valid_github_outputs(self):
+        versions = ["3.4.14", "4.4.8", "master"]
+        cases = (
+            ("push", {"after": SHA}, SHA, 3),
+            ("workflow_dispatch", {}, SHA, 3),
+            ("workflow_dispatch", {"inputs": {"parallel": "0"}}, SHA, 3),
+            ("workflow_dispatch", {"inputs": {"parallel": "2"}}, SHA, 2),
+            ("workflow_dispatch", {"inputs": {"parallel": "20"}}, SHA, 3),
+            ("push", {"after": SHA}, "b"*40, 1),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            event_file = root / "event.json"
+            output_file = root / "github-output"
+            for event_name, payload, head, expected in cases:
+                with self.subTest(event=event_name, payload=payload, head=head):
+                    event_file.write_text(json.dumps(payload), encoding="utf-8")
+                    output_file.unlink(missing_ok=True)
+                    env = {"GITHUB_EVENT_NAME": event_name, "GITHUB_REF": "refs/heads/main",
+                           "GITHUB_SHA": SHA, "GITHUB_EVENT_PATH": str(event_file),
+                           "GITHUB_OUTPUT": str(output_file)}
+                    with (patch.dict(os.environ, env),
+                          patch.object(trigger, "git", return_value=SHA),
+                          patch.object(trigger, "main_head", return_value=head),
+                          patch.object(trigger, "maintained_stable_versions", return_value=versions[:-1])):
+                        trigger.main(["maintained", "--github-output"])
+                    selected = versions if head == SHA else []
+                    self.assertEqual(
+                        {"versions": json.dumps(selected, separators=(",", ":")), "parallel": str(expected)},
+                        dict(line.split("=", 1) for line in output_file.read_text(encoding="utf-8").splitlines()))
+
     def test_build_all_dispatch_rejects_wrong_event_or_checkout_and_skips_stale_main(self):
         env = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
                "GITHUB_SHA": SHA}

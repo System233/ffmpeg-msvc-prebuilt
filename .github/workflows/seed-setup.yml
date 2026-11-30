@@ -1,0 +1,59 @@
+name: Seed Setup
+
+on:
+  workflow_call:
+    outputs:
+      attempt:
+        value: ${{ jobs.plan.outputs.attempt }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    runs-on: windows-2022
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      attempt: ${{ steps.plan.outputs.attempt }}
+      download_key: ${{ steps.plan.outputs.download_key }}
+      download_prefix: ${{ steps.plan.outputs.download_prefix }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/seed-plan
+        id: plan
+
+  download:
+    needs: plan
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/seed-download
+        with:
+          download_key: ${{ needs.plan.outputs.download_key }}
+          download_prefix: ${{ needs.plan.outputs.download_prefix }}
+          plan_artifact: ffbuild-seed-plan-global-a${{ needs.plan.outputs.attempt }}
+
+  prepare:
+    needs: [plan, download]
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/seed-prepare
+        with:
+          scope: global
+          triplet: ${{ matrix.triplet }}
+          seed_abi: ${{ matrix.abi }}
+          seed_key: ${{ matrix.seed_key }}
+          seed_prefix: ${{ matrix.prefix }}
+          plan_attempt: ${{ needs.plan.outputs.attempt }}
+          download_key: ${{ needs.plan.outputs.download_key }}
+          plan_artifact: ffbuild-seed-plan-global-a${{ needs.plan.outputs.attempt }}

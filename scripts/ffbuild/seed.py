@@ -190,6 +190,10 @@ def validate_plan(plan: dict, triplet: str, expected: str | None = None) -> dict
     return plan
 
 
+class SeedCoverageError(RuntimeError):
+    """A valid shared Seed does not cover the current native target graph."""
+
+
 def verify_target_coverage(plans: dict, evidence: Path) -> int:
     """Check every actual target scan against the shared external ABI union."""
     graphs = sorted(evidence.rglob("graph.json"))
@@ -210,7 +214,7 @@ def verify_target_coverage(plans: dict, evidence: Path) -> int:
             raise ValueError("Unexpected target package in ABI evidence")
         external = {(k, v) for k, v in graph.items() if k not in targets}
         if not external or external - _pairs(plan["batches"]):
-            raise RuntimeError(f"Seed missing actual target ABI coverage: {path}: "
+            raise SeedCoverageError(f"Seed missing actual target ABI coverage: {path}: "
                                f"{sorted(external - _pairs(plan['batches']))}")
         count += 1
     return count

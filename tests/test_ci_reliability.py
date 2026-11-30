@@ -92,7 +92,7 @@ class MatrixAndPolicyTests(unittest.TestCase):
                 with self.subTest(workflow=filename, job=name):
                     self.assertNotIn("timeout-minutes", job)
                     if filename == "build-all.yml" and name == "build":
-                        self.assertEqual("1", job["strategy"]["max-parallel"])
+                        self.assertEqual("${{ fromJSON(needs.scan.outputs.parallel) }}", job["strategy"]["max-parallel"])
                     else:
                         self.assertNotIn("max-parallel", job.get("strategy", {}))
             if filename == "build-release.yml":

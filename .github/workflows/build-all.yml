@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      parallel:
+        description: 'Concurrent version pipelines (0 = unlimited)'
+        type: number
+        default: 0
 
 permissions:
   contents: read
@@ -16,6 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       versions: ${{ steps.scan.outputs.versions }}
+      parallel: ${{ steps.scan.outputs.parallel }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -26,15 +32,21 @@ jobs:
       - id: scan
         run: python -m ffbuild.release_trigger maintained --github-output
 
-  build:
+  seed-setup:
     needs: scan
+    if: needs.scan.outputs.versions != '[]'
+    uses: ./.github/workflows/seed-setup.yml
+
+  build:
+    needs: [scan, seed-setup]
     if: needs.scan.outputs.versions != '[]'
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: ${{ fromJSON(needs.scan.outputs.parallel) }}
       matrix:
         version: ${{ fromJSON(needs.scan.outputs.versions) }}
     uses: ./.github/workflows/build-release.yml
     with:
       yaml: ${{ matrix.version }}
+      shared_seed_attempt: ${{ needs.seed-setup.outputs.attempt }}
     secrets: inherit

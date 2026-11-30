@@ -1,0 +1,48 @@
+name: Download Seed Sources
+description: Restore or populate the shared dependency source cache
+inputs:
+  download_key:
+    description: Exact source cache key
+    required: true
+  download_prefix:
+    description: Incremental source cache prefix
+    required: true
+  plan_artifact:
+    description: Dependency plan artifact for this run
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Check consolidated dependency source cache
+      id: download-lookup
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
+        key: ${{ inputs.download_key }}
+        lookup-only: true
+    - uses: ./.github/actions/setup-vcpkg
+      if: steps.download-lookup.outputs.cache-hit != 'true'
+      id: config
+    - uses: actions/download-artifact@v8
+      if: steps.download-lookup.outputs.cache-hit != 'true'
+      with:
+        name: ${{ inputs.plan_artifact }}
+        path: _work/ffbuild/generated-ports
+    - name: Restore dependency source downloads
+      if: steps.download-lookup.outputs.cache-hit != 'true'
+      id: download-cache
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
+        key: ${{ inputs.download_key }}
+        restore-keys: ${{ inputs.download_prefix }}
+    - name: Download sources once for all Triplets
+      if: steps.download-lookup.outputs.cache-hit != 'true' && steps.download-cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: python -m ffbuild.ci download
+    - name: Save consolidated dependency source downloads
+      if: steps.download-lookup.outputs.cache-hit != 'true' && steps.download-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
+        key: ${{ inputs.download_key }}

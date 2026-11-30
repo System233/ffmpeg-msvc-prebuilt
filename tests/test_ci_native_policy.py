@@ -100,13 +100,15 @@ class NativeToolPolicy(unittest.TestCase):
 
     def test_workflow_seed_exact_key_and_gate(self):
         jobs = yaml.safe_load((ROOT / ".github/workflows/build-triplet.yml").read_text())["jobs"]
-        prepare = jobs["prepare"]["steps"]
+        prepare = yaml.safe_load((ROOT / ".github/actions/seed-prepare/action.yml").read_text())["runs"]["steps"]
         saved = next(s for s in prepare if s.get("uses","").startswith("actions/cache/save@"))
         restored = next(s for s in jobs["build"]["steps"] if s.get("name")=="Restore centrally prebuilt dependencies")
         self.assertIn("steps.prepare-cache.outputs.save_key", saved["with"]["key"])
         self.assertTrue(restored["uses"].startswith("actions/download-artifact@"))
         upload=next(s for s in prepare if s.get("name")=="Upload verified dependency Seed for this plan")
-        self.assertEqual(upload["with"]["name"],restored["with"]["name"])
+        self.assertEqual("ffbuild-seed-${{ inputs.scope }}-a${{ inputs.plan_attempt }}-${{ inputs.triplet }}", upload["with"]["name"])
+        self.assertIn("inputs.shared_seed_attempt", restored["with"]["name"])
+        self.assertIn("inputs.yaml", restored["with"]["name"])
         gate = next(i for i,s in enumerate(prepare) if "prepare-cache" in s.get("run",""))
         self.assertLess(gate,prepare.index(saved))
         self.assertIn("!inputs.dry_run", yaml.safe_load((ROOT / ".github/workflows/build-release.yml").read_text())["jobs"]["publish"]["if"])

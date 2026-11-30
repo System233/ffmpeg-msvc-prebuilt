@@ -60,10 +60,22 @@ reflected in every generated Port without silently dropping its behavior.
 
 ## CI completeness and recovery contracts
 
-- Main push and the parameterless **Build All** manual dispatch on main
+- Main push and **Build All** manual dispatch on main
   validate recipes and enumerate the latest release of each Major and LTS line
   (deduplicated) and Master. Each matrix entry calls the full single-version
   Build Release workflow, including publication and version-local Auto-Heal.
+  The manual `parallel` input limits simultaneous version pipelines; 0
+  (default) and main pushes allow every selected version to run concurrently.
+  Build All resolves the shared dependency Seed once before the version matrix,
+  downloads sources once and verifies/populates one binary Seed per configured
+  Triplet. Each version checks its actual native target ABI graph against this
+  run-scoped Seed; an uncovered graph falls back to its own observed dependency
+  batches rather than rescanning all versions. Standalone builds derive local
+  Seed plans from the selected version's actual native graphs without
+  rescanning other versions. Seed planning, source
+  downloads and binary preparation are Composite Actions; Seed Setup owns
+  the global Job matrix only. The normalized Master recipe is used only for shared
+  dependency discovery, never for compilation.
   Stable maintenance requests are bound to the exact main commit. Superseded
   targets and stale requests skip before Windows planning. Automatic stable
   releases are checked again before tag creation to exclude superseded versions.
@@ -203,7 +215,7 @@ CI's work order is (Plan and Download are shared, then each Triplet runs indepen
    buildtree logs** as defense in depth. Only FFmpeg and Tester may build.
 5. Publish waits for all required Triplet workflows and validates the full
    planned variant set, including reused records. An incomplete architecture
-   cannot publish a partial release. The version pipeline is serialized;
+   cannot publish a partial release. Builds of the same version are serialized;
    all required Triplets and Workers are eligible to run concurrently,
    subject to GitHub runner capacity. No custom Job execution deadlines or
    native compiler worker quotas are imposed.

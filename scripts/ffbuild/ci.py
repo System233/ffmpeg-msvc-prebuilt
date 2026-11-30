@@ -48,7 +48,6 @@ def seed_plans(triplets, *, evidence: Path, output: Path,
                target_evidence: Path | None = None,
                dependency_batches: dict | None = None) -> tuple[dict[str, str], str]:
     from .seed import seed_identity, verify_target_coverage
-    from .native_abi import graph_digest
     plans = {}
     for triplet in triplets:
         _, plan = seed_identity(triplet=triplet, evidence=evidence / triplet,
@@ -57,9 +56,53 @@ def seed_plans(triplets, *, evidence: Path, output: Path,
     if target_evidence is not None:
         verify_target_coverage(plans, target_evidence)
     write_json(output, plans)
+    return seed_plan_identity(plans)
+
+
+def seed_plan_identity(plans: dict) -> tuple[dict[str, str], str]:
+    from .seed import validate_plan
+    from .native_abi import graph_digest
+    for triplet, plan in plans.items():
+        validate_plan(plan, triplet)
     specs = sorted({spec for plan in plans.values() for batch in plan["batches"]
                     for spec in batch["specs"].values()})
     return {t: plan["key"] for t, plan in plans.items()}, graph_digest({"specs": specs})
+
+
+def plan_shared_seed() -> None:
+    """Prepare all supported dependency graphs once for a Build All run."""
+    from .targets import configured_triplets
+    from .versions import generate_ports, GENERATED_PORTS
+    from .master import recipe_snapshot
+    triplets = configured_triplets()
+    if "arm-windows" in triplets:
+        patch_arm_sdk()
+    # The normalized Master recipe is sufficient for dependency discovery.
+    # Actual upstream source is resolved only inside the Master pipeline.
+    generate_ports(master=recipe_snapshot())
+    keys, downloads = seed_plans(triplets, evidence=Path("abi-evidence/seed"),
+                                 output=GENERATED_PORTS / "seed-plan.json")
+    download = cache_request("downloads", tag=os.environ["VCPKG_TAG"],
+                             download_specs=downloads, recipe_hash=os.environ["CACHE_RECIPE"])
+    matrix = []
+    for triplet, abi in keys.items():
+        cache = cache_request("seed", tag=os.environ["VCPKG_TAG"], triplet=triplet, abi=abi)
+        matrix.append(dict(triplet=triplet, abi=abi, seed_key=cache["key"], prefix=cache["prefix"]))
+    _cache_outputs({"matrix": json.dumps(matrix, separators=(",", ":")),
+                    "attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+                    "download_key": download["key"], "download_prefix": download["prefix"]})
+
+
+def version_seed_plan(triplets, batches: dict, evidence: Path, output: Path) -> tuple[dict[str, str], str]:
+    """Plan dependencies using only this version's already observed native ABI graphs."""
+    from .seed import select_batches, seed_hash, verify_target_coverage
+    plans = {}
+    for triplet in triplets:
+        selected = select_batches([batch for (_, t, _), batch in batches.items() if t == triplet])
+        plans[triplet] = {"triplet": triplet, "batches": selected, "key": seed_hash(selected)}
+    verify_target_coverage(plans, evidence)
+    write_json(output, plans)
+    return seed_plan_identity(plans)
 
 
 def plan_release(environ=None) -> dict:
@@ -72,6 +115,10 @@ def plan_release(environ=None) -> dict:
     from .catalog import validate_catalog
     env = os.environ if environ is None else environ
     version = env["FFBUILD_VERSION"]
+    shared_attempt = env.get("FFBUILD_SHARED_SEED_ATTEMPT", "")
+    if shared_attempt and (not shared_attempt.isdecimal() or not 1 <= int(shared_attempt) <= int(env["GITHUB_RUN_ATTEMPT"])
+                           or env.get("GITHUB_WORKFLOW") != "Build All" or env["FFBUILD_PRODUCTION"] != "true"):
+        raise ValueError("Invalid shared Seed generation")
     if env["FFBUILD_PRODUCTION"] not in ("true", "false") or env["FFBUILD_FORCE"] not in ("true", "false"):
         raise ValueError("Invalid build mode")
     production = env["FFBUILD_PRODUCTION"] == "true"
@@ -112,7 +159,7 @@ def plan_release(environ=None) -> dict:
             write_json(Path("ffbuild-plan.json"), result)
             write_github_output(result, Path(env["GITHUB_OUTPUT"]), matrix=[])
             _cache_outputs({"plan_attempt": env["GITHUB_RUN_ATTEMPT"], "download_key": "",
-                            "download_prefix": ""}, Path(env["GITHUB_OUTPUT"]))
+                            "download_prefix": "", "shared_seed_attempt": ""}, Path(env["GITHUB_OUTPUT"]))
             print("Master recipe ABIs already published; no upstream source lookup.")
             return result
         if not any(pin.values()):
@@ -137,6 +184,7 @@ def plan_release(environ=None) -> dict:
     if blocked:
         raise ValueError(f"Unsupported native build targets: {blocked}")
     dependency_batches = {}
+    target_triplets = tuple(t for t in triplets if any(target.triplet == t for target in targets))
     jobs = scan_native_abis(requests, evidence=evidence / "targets", dependency_batches=dependency_batches)
     require_complete_targets(jobs, version=version, targets=targets)
     if recipe_abis:
@@ -148,13 +196,32 @@ def plan_release(environ=None) -> dict:
     result["request"] = dict(request, **pin)
     keys, downloads = {}, ""
     if result["jobs"]:
-        generate_ports(master=master)
         if master is not None:
             result["request"]["seed_master"] = master
-        keys, downloads = seed_plans(triplets, evidence=evidence / "seed",
-                                    output=GENERATED_PORTS / "seed-plan.json",
-                                    target_evidence=evidence / "targets", dependency_batches=dependency_batches)
+        if shared_attempt:
+            from .seed import verify_target_coverage, SeedCoverageError
+            plans = json.loads(Path("shared-seed/seed-plan.json").read_text(encoding="utf-8"))
+            if set(plans) != set(triplets):
+                raise ValueError("Shared Seed triplets differ from current configuration")
+            keys, downloads = seed_plan_identity(plans)
+            try:
+                verify_target_coverage(plans, evidence / "targets")
+            except SeedCoverageError as exc:
+                # E.g. the actual Master source may need a different feature
+                # graph from its normalized recipe. Never build from a stale Seed.
+                print(f"Shared Seed coverage differs; preparing version-local dependencies: {exc}", flush=True)
+                shared_attempt = ""
+                keys, downloads = version_seed_plan(target_triplets, dependency_batches,
+                    evidence / "targets", GENERATED_PORTS / "seed-plan.json")
+            else:
+                result["request"]["shared_seed_attempt"] = int(shared_attempt)
+                print(f"Using verified global Seed from attempt {shared_attempt}", flush=True)
+        else:
+            keys, downloads = version_seed_plan(target_triplets, dependency_batches,
+                evidence / "targets", GENERATED_PORTS / "seed-plan.json")
         result["request"]["download_specs"] = downloads
+    else:
+        shared_attempt = ""
     seed_caches = {t: cache_request("seed", tag=env["VCPKG_TAG"], triplet=t, abi=abi)
                    for t, abi in keys.items()}
     download = (cache_request("downloads", tag=env["VCPKG_TAG"], download_specs=downloads,
@@ -168,18 +235,24 @@ def plan_release(environ=None) -> dict:
     write_github_output(result, Path(env["GITHUB_OUTPUT"]), matrix=matrix)
     _cache_outputs({"plan_attempt": result["request"]["plan_attempt"],
                     "download_key": download.get("key", ""),
-                    "download_prefix": download.get("prefix", "")}, Path(env["GITHUB_OUTPUT"]))
+                    "download_prefix": download.get("prefix", ""),
+                    "shared_seed_attempt": shared_attempt}, Path(env["GITHUB_OUTPUT"]))
     return result
 
 
 def download_sources() -> None:
     from .targets import configured_triplets
-    from .seed import load_seed_plan, prepare_seed, DEFAULT_PLAN
-    triplets = configured_triplets()
+    from .seed import validate_plan, prepare_seed, DEFAULT_PLAN
+    plans = json.loads(DEFAULT_PLAN.read_text(encoding="utf-8"))
+    triplets = tuple(t for t in configured_triplets() if t in plans)
+    if not triplets or set(triplets) != set(plans):
+        raise ValueError("Invalid source download Seed triplets")
+    for triplet in triplets:
+        validate_plan(plans[triplet], triplet)
     if "arm-windows" in triplets:
         patch_arm_sdk()
     for triplet in triplets:
-        prepare_seed(triplet=triplet, plan=load_seed_plan(DEFAULT_PLAN, triplet), only_downloads=True)
+        prepare_seed(triplet=triplet, plan=plans[triplet], only_downloads=True)
 
 
 def seed_fallback_needed(triplet: str, expected: str, matched_key: str) -> bool:
@@ -256,6 +329,7 @@ def main(argv: list[str] | None = None) -> None:
     command = parser.add_subparsers(dest="command", required=True)
     command.add_parser("configure")
     command.add_parser("plan")
+    command.add_parser("plan-shared-seed")
     command.add_parser("download")
     command.add_parser("worker-build")
     command.add_parser("worker-package")
@@ -325,6 +399,8 @@ def main(argv: list[str] | None = None) -> None:
                             "repair_dir": values["FFBUILD_REPAIR_DIR"]})
     elif args.command == "plan":
         plan_release()
+    elif args.command == "plan-shared-seed":
+        plan_shared_seed()
     elif args.command == "download":
         download_sources()
     elif args.command == "prepare-cache":

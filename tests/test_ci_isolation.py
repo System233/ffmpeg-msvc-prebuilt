@@ -32,7 +32,7 @@ class IsolatedE2ETests(unittest.TestCase):
         self.assertEqual("false", dispatch["force"]["default"])
         self.assertNotIn("!inputs.force", nested["jobs"]["publish"]["if"])
         self.assertIn("!inputs.dry_run", nested["jobs"]["publish"]["if"])
-        self.assertEqual("", primary["on"]["workflow_dispatch"])
+        self.assertEqual({"parallel"}, set(primary["on"]["workflow_dispatch"]["inputs"]))
         self.assertNotIn("skip_publish", primary["jobs"]["build"]["with"])
         self.assertEqual("true", workflow("validate.yml")["jobs"]["build"]["with"]["skip_publish"])
 
@@ -112,7 +112,7 @@ class IsolatedE2ETests(unittest.TestCase):
         self.assertFalse((ROOT / ".github/workflows/ci-e2e.yml").exists())
         nested = workflow("build-release.yml")
         self.assertIn("inputs.yaml", nested["concurrency"]["group"])
-        self.assertEqual({"yaml", "dry_run", "skip_release", "skip_publish", "force", "target_arch", "target_license"},
+        self.assertEqual({"yaml", "dry_run", "skip_release", "skip_publish", "force", "target_arch", "target_license", "shared_seed_attempt"},
                          set(nested["on"]["workflow_call"]["inputs"]))
         self.assertNotIn("push", nested["on"])
         from ffbuild.release_trigger import build_gate

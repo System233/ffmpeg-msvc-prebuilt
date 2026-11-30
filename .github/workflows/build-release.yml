@@ -25,6 +25,9 @@ on:
         required: false
   workflow_call:
     inputs:
+      shared_seed_attempt:
+        type: string
+        default: ''
       yaml:
         type: string
         required: true
@@ -110,6 +113,7 @@ jobs:
       plan_attempt: ${{ steps.plan.outputs.plan_attempt }}
       download_key: ${{ steps.plan.outputs.download_key }}
       download_prefix: ${{ steps.plan.outputs.download_prefix }}
+      shared_seed_attempt: ${{ steps.plan.outputs.shared_seed_attempt }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -122,10 +126,16 @@ jobs:
         with:
           ref: data
           path: data
+      - uses: actions/download-artifact@v8
+        if: inputs.shared_seed_attempt != ''
+        with:
+          name: ffbuild-seed-plan-global-a${{ inputs.shared_seed_attempt }}
+          path: shared-seed
       - name: Generate native build plan
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          FFBUILD_SHARED_SEED_ATTEMPT: ${{ inputs.shared_seed_attempt }}
           FFBUILD_VERSION: ${{ needs.select.outputs.version }}
           FFBUILD_DATE: ${{ needs.select.outputs.date }}
           FFBUILD_PRODUCTION: ${{ needs.select.outputs.production }}
@@ -167,50 +177,22 @@ jobs:
 
   download:
     needs: plan
-    if: ${{ needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' }}
+    if: ${{ needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' && needs.plan.outputs.shared_seed_attempt == '' }}
     runs-on: windows-2022
     permissions:
       contents: read
     steps:
-      - name: Check consolidated dependency source cache
-        id: download-lookup
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
-          key: ${{ needs.plan.outputs.download_key }}
-          lookup-only: true
       - uses: actions/checkout@v6
-        if: steps.download-lookup.outputs.cache-hit != 'true'
-      - uses: ./.github/actions/setup-vcpkg
-        if: steps.download-lookup.outputs.cache-hit != 'true'
-        id: config
-      - uses: actions/download-artifact@v8
-        if: steps.download-lookup.outputs.cache-hit != 'true'
+      - uses: ./.github/actions/seed-download
         with:
-          name: ffbuild-generated-ports-${{ inputs.yaml }}-a${{ needs.plan.outputs.plan_attempt }}
-          path: _work/ffbuild/generated-ports
-      - name: Restore dependency source downloads
-        if: steps.download-lookup.outputs.cache-hit != 'true'
-        id: download-cache
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
-          key: ${{ needs.plan.outputs.download_key }}
-          restore-keys: ${{ needs.plan.outputs.download_prefix }}
-      - name: Download sources once for all Triplets
-        if: steps.download-lookup.outputs.cache-hit != 'true' && steps.download-cache.outputs.cache-hit != 'true'
-        run: python -m ffbuild.ci download
-      - name: Save consolidated dependency source downloads
-        if: steps.download-lookup.outputs.cache-hit != 'true' && steps.download-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
-          key: ${{ needs.plan.outputs.download_key }}
+          download_key: ${{ needs.plan.outputs.download_key }}
+          download_prefix: ${{ needs.plan.outputs.download_prefix }}
+          plan_artifact: ffbuild-generated-ports-${{ inputs.yaml }}-a${{ needs.plan.outputs.plan_attempt }}
 
   build:
     name: ${{ matrix.triplet }}
     needs: [plan, download]
-    if: ${{ needs.plan.result == 'success' && needs.download.result == 'success' && needs.plan.outputs.matrix != '[]' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' && (needs.download.result == 'success' || (needs.plan.outputs.shared_seed_attempt != '' && needs.download.result == 'skipped')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -227,6 +209,8 @@ jobs:
       seed_prefix: ${{ matrix.prefix }}
       plan_attempt: ${{ needs.plan.outputs.plan_attempt }}
       download_key: ${{ needs.plan.outputs.download_key }}
+      shared_seed_attempt: ${{ needs.plan.outputs.shared_seed_attempt }}
+      base_seed_attempt: ${{ inputs.shared_seed_attempt }}
       workers: ${{ toJSON(matrix.jobs) }}
       skip_release: ${{ inputs.skip_release || false }}
 

@@ -46,13 +46,12 @@ class ReleasePlan(unittest.TestCase):
                  patch("ffbuild.native_abi.scan_native_abis",side_effect=self.native), \
                  patch("ffbuild.catalog.validate_catalog") as catalog, \
                  patch("ffbuild.state.PublishedState.find_abi",side_effect=AssertionError("forced builds cannot read data")), \
-                 patch.object(ci,"seed_plans",return_value=({"x64-windows":"a"*64,"arm64-windows":"b"*64},"f"*64)) as seed:
+                 patch.object(ci,"version_seed_plan",return_value=({"x64-windows":"a"*64,"arm64-windows":"b"*64},"f"*64)) as seed:
                 result=ci.plan_release()
                 master.assert_not_called()
-                self.assertEqual([unittest.mock.call(["8.1.3"], master=None),
-                                  unittest.mock.call(master=None)], generate.call_args_list)
+                generate.assert_called_once_with(["8.1.3"], master=None)
                 catalog.assert_not_called()
-                self.assertEqual(("x64-windows","arm64-windows"),seed.call_args.args[0])
+                self.assertEqual(("x64-windows",),seed.call_args.args[0])
                 self.assertEqual(2,len(result["jobs"]))
                 self.assertEqual(result,json.loads(Path("ffbuild-plan.json").read_text()))
                 self.assertNotIn("seed_master",result["request"])
@@ -97,7 +96,7 @@ class ReleasePlan(unittest.TestCase):
                      patch("ffbuild.native_abi.scan_native_abis",side_effect=self.native), \
                      patch.object(ci,"patch_arm_sdk"), \
                      patch("ffbuild.state.PublishedState",return_value=state), \
-                     patch.object(ci,"seed_plans",return_value=(keys,"f"*64)):
+                     patch.object(ci,"version_seed_plan",return_value=(keys,"f"*64)):
                     result=ci.plan_release()
                 groups=json.loads(dict(line.split("=",1) for line in (root/"output").read_text().splitlines())["matrix"])
                 expected={job["id"]:job for job in result["jobs"]}
@@ -129,7 +128,7 @@ class ReleasePlan(unittest.TestCase):
                  patch("ffbuild.native_abi.scan_native_abis",side_effect=scan), \
                  patch("ffbuild.catalog.validate_catalog") as catalog, \
                  patch("ffbuild.state.PublishedState",return_value=state), \
-                 patch.object(ci,"seed_plans") as seed:
+                 patch.object(ci,"version_seed_plan") as seed:
                 result=ci.plan_release()
                 catalog.assert_called_once_with(Path("data"))
                 self.assertTrue(state.find_abi.called)
@@ -151,7 +150,7 @@ class ReleasePlan(unittest.TestCase):
                  patch("ffbuild.master.master_metadata",return_value=PIN), \
                  patch("ffbuild.versions.generate_ports"), \
                  patch("ffbuild.native_abi.scan_native_abis",return_value=[]), \
-                 patch.object(ci,"seed_plans") as seed:
+                 patch.object(ci,"version_seed_plan") as seed:
                 with self.assertRaisesRegex(ValueError,"Incomplete CI target matrix"):
                     ci.plan_release()
                 seed.assert_not_called()
@@ -181,12 +180,12 @@ class ReleasePlan(unittest.TestCase):
                      patch("ffbuild.native_abi.scan_native_abis", side_effect=self.native),
                      patch("ffbuild.catalog.validate_catalog") as catalog,
                      patch("ffbuild.state.PublishedState.find_abi", side_effect=AssertionError("forced lookup")),
-                     patch.object(ci, "seed_plans", return_value=({"x64-windows":"a"*64,"arm64-windows":"b"*64},"f"*64))):
+                     patch.object(ci, "version_seed_plan", return_value=({"x64-windows":"a"*64,"arm64-windows":"b"*64},"f"*64))):
                     result = ci.plan_release()
                     catalog.assert_called_once_with(Path("data"))
                     upstream.assert_not_called()
                     pin = PIN if version == "master" else None
-                    calls=[unittest.mock.call([version], master=pin), unittest.mock.call(master=pin)]
+                    calls=[unittest.mock.call([version], master=pin)]
                     if version == "master":
                         from ffbuild.master import recipe_snapshot
                         calls.insert(0,unittest.mock.call([version],master=recipe_snapshot()))
@@ -210,7 +209,7 @@ class ReleasePlan(unittest.TestCase):
                   patch("ffbuild.versions.generate_ports") as generate,
                   patch("ffbuild.native_abi.scan_native_abis",side_effect=self.native) as scan,
                   patch("ffbuild.master.master_metadata") as upstream,
-                  patch.object(ci,"seed_plans") as seed):
+                  patch.object(ci,"version_seed_plan") as seed):
                 result=ci.plan_release()
                 upstream.assert_not_called()
                 seed.assert_not_called()
@@ -250,7 +249,7 @@ class ReleasePlan(unittest.TestCase):
                       patch("ffbuild.versions.generate_ports") as generate,
                       patch("ffbuild.native_abi.scan_native_abis",side_effect=scan) as scanner,
                       patch("ffbuild.master.master_metadata",return_value=PIN) as upstream,
-                      patch.object(ci,"seed_plans",return_value=({"x64-windows":"a"*64,"arm64-windows":"b"*64},"f"*64))):
+                      patch.object(ci,"version_seed_plan",return_value=({"x64-windows":"a"*64,"arm64-windows":"b"*64},"f"*64))):
                     result=ci.plan_release()
                     self.assertEqual(0 if prior else 1,upstream.call_count)
                     self.assertEqual(2,scanner.call_count)
@@ -258,8 +257,7 @@ class ReleasePlan(unittest.TestCase):
                     self.assertEqual(8,len(result["jobs"]))
                     self.assertTrue(all(j["recipe_abi"]!=j["abi_hash"] and j["source_ref"]==PIN["commit"] for j in result["jobs"]))
                     self.assertEqual([unittest.mock.call(["master"],master=recipe_snapshot()),
-                                      unittest.mock.call(["master"],master=PIN),
-                                      unittest.mock.call(master=PIN)],generate.call_args_list)
+                                      unittest.mock.call(["master"],master=PIN)],generate.call_args_list)
                     if not prior:
                         source=json.loads((root/"ffbuild-source.json").read_text())
                         self.assertEqual(PIN["commit"],source["commit"])
@@ -282,11 +280,118 @@ class ReleasePlan(unittest.TestCase):
                   patch("ffbuild.native_abi.scan_native_abis", side_effect=self.native),
                   patch("ffbuild.release_trigger.prior_source_pin", return_value=prior) as previous,
                   patch("ffbuild.master.master_metadata") as upstream,
-                  patch.object(ci, "seed_plans", return_value=({"x64-windows":"a"*64,"arm64-windows":"b"*64},"f"*64))):
+                  patch.object(ci, "version_seed_plan", return_value=({"x64-windows":"a"*64,"arm64-windows":"b"*64},"f"*64))):
                 result = ci.plan_release()
                 previous.assert_called_once()
                 upstream.assert_not_called()
                 self.assertEqual(PIN["commit"], result["request"]["commit"])
+
+
+class SharedSeedReleasePlan(unittest.TestCase):
+    """The Build All Seed is consumed, not recomputed, by version plans."""
+    env = ReleasePlan.env
+    native = staticmethod(ReleasePlan.native)
+
+    def test_global_seed_is_prepared_once_without_resolving_upstream_master(self):
+        from ffbuild.master import recipe_snapshot
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = self.env(root)
+            with (contextlib.chdir(root), patch.dict(os.environ, env, clear=True),
+                  patch("ffbuild.versions.generate_ports") as generate,
+                  patch("ffbuild.master.master_metadata") as upstream,
+                  patch.object(ci, "seed_plans", return_value=(
+                      {"x64-windows": "a"*64, "arm64-windows": "b"*64}, "f"*64)) as seed):
+                ci.plan_shared_seed()
+            generate.assert_called_once_with(master=recipe_snapshot())
+            seed.assert_called_once()
+            upstream.assert_not_called()
+            output = dict(line.split("=", 1) for line in (root/"output").read_text().splitlines())
+            self.assertEqual("2", output["attempt"])
+            self.assertEqual(2, len(json.loads(output["matrix"])))
+
+    def test_shared_plan_reuse_and_real_dependency_coverage_fallback(self):
+        from ffbuild.seed import seed_hash
+        from ffbuild.versions import GENERATED_PORTS
+        for mismatch in (False, True):
+            with self.subTest(mismatch=mismatch), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                overlay = root/"generated"
+                env = self.env(root, FFBUILD_PRODUCTION="true", FFBUILD_TARGET_ARCH="",
+                               FFBUILD_TARGET_LICENSE="", FFBUILD_SHARED_SEED_ATTEMPT="1",
+                               GITHUB_WORKFLOW="Build All")
+                plans = {}
+                for triplet in ("x64-windows", "arm64-windows"):
+                    batch = {"abis": {f"zlib_{triplet}": "a"*64},
+                             "specs": {f"zlib_{triplet}": f"zlib[core]:{triplet}"}}
+                    plans[triplet] = {"triplet": triplet, "batches": [batch], "key": seed_hash([batch])}
+                ci.write_json(root/"shared-seed/seed-plan.json", plans)
+
+                def scan(requests, *, evidence, dependency_batches):
+                    for row in requests:
+                        t = row["triplet"]
+                        abi = "b"*64 if mismatch and t == "x64-windows" else "a"*64
+                        batch = {"abis": {f"zlib_{t}": abi},
+                                 "specs": {f"zlib_{t}": f"zlib[core]:{t}"}}
+                        dependency_batches[(row["yaml"], t, row["package"])] = batch
+                        ci.write_json(evidence/row["yaml"]/t/(row["license"]+"-"+row["linkage"])/"graph.json",
+                                      dict(batch["abis"], **{f"ffmpeg_{t}": "c"*64, f"ffmpeg-tester_{t}": "d"*64}))
+                    return self.native(requests)
+
+                with (contextlib.chdir(root), patch.dict(os.environ, env, clear=True),
+                      patch("ffbuild.versions.GENERATED_PORTS", overlay),
+                      patch("ffbuild.versions.generate_ports") as generate,
+                      patch("ffbuild.catalog.validate_catalog"),
+                      patch("ffbuild.native_abi.scan_native_abis", side_effect=scan) as native,
+                      patch.object(ci, "seed_plans") as rescan):
+                    result = ci.plan_release()
+                native.assert_called_once()
+                generate.assert_called_once_with(["8.1.3"], master=None)
+                rescan.assert_not_called()
+                output = dict(line.split("=", 1) for line in (root/"output").read_text().splitlines())
+                self.assertEqual("" if mismatch else "1", output["shared_seed_attempt"])
+                self.assertEqual(mismatch, (overlay/"seed-plan.json").exists())
+                if mismatch:
+                    self.assertNotIn("shared_seed_attempt", result["request"])
+                    local = json.loads((overlay/"seed-plan.json").read_text())
+                    self.assertEqual({"b"*64}, set(local["x64-windows"]["batches"][0]["abis"].values()))
+                else:
+                    self.assertEqual(1, result["request"]["shared_seed_attempt"])
+                    self.assertEqual(ci.seed_plan_identity(plans)[1], result["request"]["download_specs"])
+
+    def test_standalone_plan_uses_only_observed_target_graphs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            overlay = root/"generated"
+            env = self.env(root)
+            def scan(requests, *, evidence, dependency_batches):
+                for row in requests:
+                    t = row["triplet"]
+                    batch = {"abis": {f"zlib_{t}": "a"*64},
+                             "specs": {f"zlib_{t}": f"zlib[core]:{t}"}}
+                    dependency_batches[(row["yaml"], t, row["package"])] = batch
+                    ci.write_json(evidence/row["yaml"]/t/(row["license"]+"-"+row["linkage"])/"graph.json",
+                                  dict(batch["abis"], **{f"ffmpeg_{t}": "c"*64, f"ffmpeg-tester_{t}": "d"*64}))
+                return self.native(requests)
+            with (contextlib.chdir(root), patch.dict(os.environ, env, clear=True),
+                  patch("ffbuild.versions.GENERATED_PORTS", overlay),
+                  patch("ffbuild.versions.generate_ports") as generate,
+                  patch("ffbuild.native_abi.scan_native_abis", side_effect=scan) as native,
+                  patch.object(ci, "seed_plans") as global_seed):
+                result = ci.plan_release()
+            generate.assert_called_once_with(["8.1.3"], master=None)
+            native.assert_called_once()
+            global_seed.assert_not_called()
+            plans = json.loads((overlay/"seed-plan.json").read_text())
+            self.assertEqual({"x64-windows"}, set(plans))
+            self.assertEqual(1, len(plans["x64-windows"]["batches"]))
+            self.assertEqual(ci.seed_plan_identity(plans)[1], result["request"]["download_specs"])
+
+    def test_shared_seed_cannot_be_injected_into_manual_or_pr_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self.env(Path(tmp), FFBUILD_SHARED_SEED_ATTEMPT="1", GITHUB_WORKFLOW="Validate")
+            with self.assertRaisesRegex(ValueError, "Invalid shared Seed generation"):
+                ci.plan_release(env)
 
 
 class CacheExecution(unittest.TestCase):
@@ -334,7 +439,7 @@ class CacheExecution(unittest.TestCase):
         import yaml
         from ffbuild.versions import ROOT
         jobs=yaml.safe_load((ROOT/".github/workflows/build-triplet.yml").read_text(encoding="utf8"))["jobs"]
-        prepare=jobs["prepare"]["steps"]
+        prepare=yaml.safe_load((ROOT/".github/actions/seed-prepare/action.yml").read_text(encoding="utf8"))["runs"]["steps"]
         worker=jobs["build"]["steps"]
         seed=next(s for s in prepare if s.get("id")=="seed-cache")
         self.assertIn("inputs.seed_prefix",seed["with"]["restore-keys"])
@@ -343,7 +448,8 @@ class CacheExecution(unittest.TestCase):
         upload=next(s for s in prepare if s.get("name")=="Upload verified dependency Seed for this plan")
         restore=next(s for s in worker if s.get("name")=="Restore centrally prebuilt dependencies")
         self.assertTrue(restore["uses"].startswith("actions/download-artifact@"))
-        self.assertEqual(upload["with"]["name"],restore["with"]["name"])
+        self.assertEqual("ffbuild-seed-${{ inputs.scope }}-a${{ inputs.plan_attempt }}-${{ inputs.triplet }}",upload["with"]["name"])
+        self.assertIn("inputs.shared_seed_attempt",restore["with"]["name"])
         self.assertIn("inputs.plan_attempt",restore["with"]["name"])
         self.assertIn("inputs.triplet",restore["with"]["name"])
         self.assertEqual("error",upload["with"]["if-no-files-found"])
@@ -355,7 +461,7 @@ class CacheExecution(unittest.TestCase):
     def test_download_lookup_skips_transfer_and_bootstrap_on_exact_hit(self):
         import yaml
         from ffbuild.versions import ROOT
-        steps=yaml.safe_load((ROOT/".github/workflows/build-release.yml").read_text(encoding="utf8"))["jobs"]["download"]["steps"]
+        steps=yaml.safe_load((ROOT/".github/actions/seed-download/action.yml").read_text(encoding="utf8"))["runs"]["steps"]
         lookup=next(s for s in steps if s.get("id")=="download-lookup")
         restore=next(s for s in steps if s.get("id")=="download-cache")
         self.assertTrue(lookup["with"]["lookup-only"])
@@ -365,13 +471,23 @@ class CacheExecution(unittest.TestCase):
         for step in steps[steps.index(lookup)+1:]:
             self.assertIn("steps.download-lookup.outputs.cache-hit != 'true'",step["if"])
 
-    def test_download_uses_all_configured_architectures_without_build(self):
-        with patch.dict(os.environ,{"TRIPLETS":"x64-windows arm64-windows"}), \
-             patch("ffbuild.seed.load_seed_plan",side_effect=lambda p,t:{"triplet":t}), \
-             patch("ffbuild.seed.prepare_seed") as run:
-            ci.download_sources()
-        self.assertEqual(["x64-windows","arm64-windows"],[c.kwargs["triplet"] for c in run.call_args_list])
-        self.assertTrue(all(c.kwargs["only_downloads"] for c in run.call_args_list))
+    def test_download_uses_only_planned_architectures_without_build(self):
+        from ffbuild.seed import seed_hash
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/"seed-plan.json"
+            batch = {"abis": {"zlib_x64-windows": "a"*64},
+                     "specs": {"zlib_x64-windows": "zlib[core]:x64-windows"}}
+            plan = {"triplet": "x64-windows", "batches": [batch], "key": seed_hash([batch])}
+            ci.write_json(path, {"x64-windows": plan})
+            with (patch.dict(os.environ,{"TRIPLETS":"x64-windows arm64-windows"}),
+                  patch("ffbuild.seed.DEFAULT_PLAN", path),
+                  patch("ffbuild.seed.prepare_seed") as run):
+                ci.download_sources()
+                run.assert_called_once_with(triplet="x64-windows", plan=plan, only_downloads=True)
+                ci.write_json(path, {"x86-windows": plan})
+                with self.assertRaisesRegex(ValueError, "Invalid source download Seed triplets"):
+                    ci.download_sources()
+                self.assertEqual(1, run.call_count)
 
     def test_worker_package_gates_dry_run_before_sdk_upload(self):
         job={"port":"ffmpeg","triplet":"x64-windows"}

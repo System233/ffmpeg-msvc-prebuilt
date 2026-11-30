@@ -181,6 +181,19 @@ def maintained_targets(payload: dict, environ: dict[str, str]) -> list[str]:
     return [*maintained_stable_versions(), "master"] if main_head() == head else []
 
 
+
+def maintained_matrix(payload: dict, environ: dict[str, str]) -> dict[str, str]:
+    """Zero means every selected version is eligible for scheduling."""
+    requested = (payload.get("inputs") or {}).get("parallel", "0") if (
+        environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch") else "0"
+    if not re.fullmatch(r"[0-9]+", str(requested)):
+        raise ValueError("Parallel must be a non-negative integer")
+    limit = int(requested)
+    versions = maintained_targets(payload, environ)
+    return {"versions": json.dumps(versions, separators=(",", ":")),
+            "parallel": str(max(1, min(limit or len(versions), len(versions))))}
+
+
 def build_gate(payload: dict, environ: dict[str, str]) -> dict:
     ref = environ.get("GITHUB_REF", "")
     requested = environ.get("TARGET_VERSION", "")
@@ -402,7 +415,7 @@ def main(argv: list[str] | None = None) -> None:
         sub.add_parser(command).add_argument("--github-output", action="store_true")
     args = parser.parse_args(argv)
     if args.command == "maintained":
-        output({"versions": json.dumps(maintained_targets(event(), os.environ), separators=(",", ":"))}, args.github_output)
+        output(maintained_matrix(event(), os.environ), args.github_output)
     elif args.command == "pr-gate":
         output(pr_gate(event(), os.environ["GITHUB_REPOSITORY"]), args.github_output)
     else:
