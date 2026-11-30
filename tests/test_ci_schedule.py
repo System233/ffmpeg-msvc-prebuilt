@@ -31,6 +31,9 @@ class WorkflowReleasePolicyTests(unittest.TestCase):
     def test_main_dispatches_after_validation_normal_pr_stays_static(self):
         ci = workflow("build-all.yml")
         self.assertEqual({"push", "pull_request"}, set(ci["on"]))
+        self.assertEqual("windows-2022", ci["jobs"]["validate"]["runs-on"])
+        scope = next(step for step in ci["jobs"]["validate"]["steps"] if step.get("id") == "scope")
+        self.assertEqual("bash", scope["shell"])
         self.assertEqual("validate", ci["jobs"]["build"]["needs"])
         self.assertIn("needs.validate.outputs.version != ''", ci["jobs"]["build"]["if"])
         self.assertEqual("true", ci["jobs"]["build"]["with"]["dry_run"])
