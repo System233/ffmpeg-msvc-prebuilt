@@ -113,15 +113,17 @@ reflected in every generated Port without silently dropping its behavior.
   The exact repository commit and source pin are recorded before compilation.
   Tag pushes never trigger builds. New-version and repair PRs validate before merge;
   main push then schedules the applicable production builds.
-- Only after the entire build matrix and reused ZIPs have been validated does
-  the publisher allocate `ffmpeg-<version>-YYMMDD` (same-day distinct
-  verified batches use `R2`, `R3`, etc.) and create an annotated tag at the
-  exact built repository commit. The annotation binds the verified batch
-  identity, allowing an identical batch to resume a failed upload. No tag
-  is created for a failed build, unchanged ABI matrix or validation-only PR.
-  Draft Release upload is independently verified before public release.
-  An upload failure can retain a verified tag and draft for recovery.
-  ZIP filenames retain the original date format.
+- Only after the entire single-version build matrix, fresh ZIPs and reused
+  ZIPs have passed validation may the publisher allocate
+  `ffmpeg-<version>-YYMMDD` (same-day distinct batches use `R2`, `R3`, etc.).
+  Builds never reserve tags or placeholder Releases. The publisher creates
+  a transient draft solely to obtain the GitHub asset upload endpoint.
+  After all remote assets match their expected names, sizes and SHA-256
+  digests, it creates the annotated tag at the exact built repository commit,
+  publishes the complete Release, and updates Data. Failed uploads discard
+  the owned staging draft; no new tag has been written at that point.
+  The batch identity permits recovery after an interrupted upload or a
+  failed final publication request. ZIP filenames retain the original date format.
 - FFmpeg 3.4 OpenSSL's explicit nonfree requirement is excluded from inherited
   LGPL/GPL aggregate profiles. It is reachable only through the explicitly
   selected nonfree aggregate. Target policy errors are fatal to CI planning:
@@ -138,11 +140,13 @@ reflected in every generated Port without silently dropping its behavior.
   The same version scope is independently checked during delivery and PR
   validation. Illegal changes are repaired inside the current Agent session;
   a premature exit resumes that session, rather than resetting its work.
-- GitHub Release publication is idempotent: create a draft for an existing verified tag, list
-  existing assets, verify matching sizes and SHA-256 digests (download the
-  existing asset if GitHub does not expose a digest), and upload **only**
+- GitHub Release publication is idempotent: reconcile an existing verified
+  tag or an owned staging session bound to the exact repository commit and
+  batch. Verify matching asset sizes and SHA-256 digests and upload only
   missing assets. Conflicting immutable assets are fatal; there is no clobber.
-  The data branch is updated only after all required uploads are confirmed.
+  A failed staging session is deleted by Release ID if it is still unpublished;
+  never delete a Release that was already made public. Data is updated only
+  after the complete public asset set is confirmed.
 - Normal PR validation must succeed explicitly. For Auto-Heal PRs, the
   version-scope security check must also succeed explicitly; skipped checks
   are not accepted as evidence that the patch is within its allowed scope.
@@ -428,8 +432,9 @@ their earlier Release, verified, and reused without renaming or recompiling.
 If all required ABIs already exist but the latest published matrix is different,
 the publisher assembles a new complete Release without any compile jobs.
 Each build worker runs the read-only publication gate before uploading its
-CI artifact. New dated releases are staged as drafts until all assets are
-verified.
+CI artifact. No Release or tag is reserved during compilation. After complete
+matrix validation, upload staging is temporary; the annotated tag and public
+Release are written only after the complete remote asset set is verified.
 An already published dated release cannot be overwritten; same-day changes
 must be deferred or handled by an explicitly separate publication policy.
 
@@ -505,6 +510,10 @@ names and hashes remain in GitHub asset metadata and the Data catalog.
   never Git tags. The catalog is modified only after remote deletion is confirmed;
   a failed deletion aborts the Data commit. Missing Releases are checked using
   authenticated listing, not inferred from a failed delete command.
+- An interrupted upload may leave an unpublished staging session if the
+  Runner is forcibly stopped or GitHub is unavailable during cleanup. Only
+  the identical verified batch may resume that session. A tag written after
+  complete asset verification can survive a failed final publication request.
 - A publication tag includes the verified canonical batch record and its SHA256.
   The Recover Release index workflow verifies an existing public Release and
   restores its exact index row without rebuilding or uploading anything.

@@ -113,8 +113,10 @@ class DatedPublication(unittest.TestCase):
                 self.assertEqual("allocate",actions[-1])
                 actions.append("tag")
             def release(*args,**kwargs):
-                self.assertEqual("tag",actions[-1])
+                self.assertEqual("allocate",actions[-1])
                 self.assertEqual(24,len(args[1]))
+                self.assertEqual(commit,kwargs["target_commitish"])
+                kwargs["write_tag"]()
                 actions.append("release")
                 return {f.name: catalog.github_asset_url(args[0], f.name, repository="test/repo") for f in args[1]}
             with (patch.dict(os.environ,env),
@@ -317,6 +319,164 @@ class DatedPublication(unittest.TestCase):
                     _release_assets(tag, [file], upstream_version="9.1", strict_batch=True))
                 self.assertFalse(state["draft"])
                 self.assertEqual(1, state["tag_reads"])
+
+    def test_production_staging_commits_tag_only_after_remote_assets(self):
+        from ffbuild import publication
+        from types import SimpleNamespace
+
+        for failure in (None, "upload", "cancel", "digest", "tag", "publish", "lost-create", "lost-publish"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                files = [root / "binary.zip", root / "debug.zip"]
+                for file in files:
+                    file.write_bytes(file.name.encode())
+                tag, commit, batch = "ffmpeg-9.1-261125", "a"*40, "b"*64
+                repo, release_id = "test/repo", 42
+                state = {"release": None, "tag": False, "assets": {}}
+                events = []
+
+                def response(value=None, returncode=0, stderr=""):
+                    return SimpleNamespace(returncode=returncode, stdout=json.dumps(value), stderr=stderr)
+
+                def run(args, **kwargs):
+                    endpoint = args[2]
+                    if endpoint == f"repos/{repo}/releases/tags/{tag}":
+                        return response(state["release"]) if state["release"] and not state["release"]["draft"] else response(returncode=1, stderr="HTTP 404")
+                    if endpoint == "--paginate":
+                        return response([[state["release"]]] if state["release"] else [[]])
+                    if endpoint == f"repos/{repo}/releases":
+                        self.assertFalse(state["tag"])
+                        self.assertIsNone(state["release"])
+                        fields = json.loads(kwargs["input"])
+                        self.assertTrue(fields["draft"])
+                        self.assertEqual(commit, fields["target_commitish"])
+                        self.assertTrue(fields["body"].endswith(publication._staging_marker(batch)))
+                        state["release"] = dict(fields, id=release_id)
+                        events.append("stage")
+                        if failure == "lost-create":
+                            raise RuntimeError("lost-create")
+                        return response(state["release"])
+                    if endpoint.startswith(f"https://uploads.github.com/repos/{repo}/releases/{release_id}/assets?"):
+                        self.assertTrue(state["release"]["draft"])
+                        self.assertFalse(state["tag"])
+                        file = Path(args[args.index("--input")+1])
+                        if failure == "upload" and file == files[1]:
+                            raise RuntimeError("upload")
+                        if failure == "cancel" and file == files[1]:
+                            raise KeyboardInterrupt()
+                        state["assets"][file.name] = {"name": file.name, "size": file.stat().st_size,
+                            "digest": "sha256:" + ("0"*64 if failure == "digest" else hashlib.sha256(file.read_bytes()).hexdigest()),
+                            "browser_download_url": f"https://example.com/{file.name}"}
+                        events.append("upload")
+                        return response(state["assets"][file.name])
+                    if endpoint == f"repos/{repo}/releases/{release_id}/assets?per_page=100&page=1":
+                        return response(list(state["assets"].values()))
+                    if endpoint == f"repos/{repo}/releases/{release_id}":
+                        if "--method" in args:
+                            method = args[args.index("--method")+1]
+                            if method == "DELETE":
+                                self.assertTrue(state["release"]["draft"])
+                                state["release"] = None
+                                events.append("delete")
+                                return response()
+                            self.assertEqual("PATCH", method)
+                            self.assertTrue(state["tag"])
+                            self.assertEqual({f.name for f in files}, set(state["assets"]))
+                            fields = json.loads(kwargs["input"])
+                            self.assertFalse(fields["draft"])
+                            self.assertNotIn(publication._staging_marker(batch), fields["body"])
+                            if failure == "publish":
+                                raise RuntimeError("publish")
+                            state["release"].update(fields)
+                            events.append("publish")
+                            if failure == "lost-publish":
+                                raise RuntimeError("lost-publish")
+                        return response(state["release"])
+                    self.fail(f"Unexpected request: {args}")
+
+                def write_tag():
+                    self.assertEqual({f.name for f in files}, set(state["assets"]))
+                    self.assertTrue(state["release"]["draft"])
+                    if failure == "tag":
+                        raise RuntimeError("tag")
+                    state["tag"] = True
+                    events.append("tag")
+
+                with (patch.dict(os.environ, {"GITHUB_REPOSITORY": repo}),
+                      patch.object(publication.subprocess, "run", side_effect=run)):
+                    def publish_batch():
+                        return publication._release_assets(tag, files, upstream_version="9.1",
+                            strict_batch=True, target_commitish=commit, batch=batch, write_tag=write_tag)
+                    if failure is None:
+                        self.assertEqual({f.name:f"https://example.com/{f.name}" for f in files}, publish_batch())
+                        self.assertEqual(["stage","upload","upload","tag","publish"], events)
+                        self.assertFalse(state["release"]["draft"])
+                    else:
+                        with self.assertRaises((RuntimeError, ValueError, KeyboardInterrupt)):
+                            publish_batch()
+                        if failure == "lost-publish":
+                            self.assertFalse(state["release"]["draft"])
+                            self.assertNotIn("delete", events)
+                        else:
+                            self.assertIsNone(state["release"])
+                            self.assertEqual("delete", events[-1])
+                            self.assertEqual(failure == "publish", state["tag"])
+
+    def test_exact_tagless_staging_can_recover_after_interruption(self):
+        from ffbuild import publication
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "asset.zip"
+            file.write_bytes(b"asset")
+            tag, commit, batch = "ffmpeg-9.1-261125", "a"*40, "b"*64
+            stage = {"id": 42, "tag_name": tag, "draft": True, "prerelease": False,
+                     "target_commitish": commit, "body": publication._staging_marker(batch)}
+            public = dict(stage, draft=False, body="")
+            remote = {file.name: {"size": 5, "digest": "sha256:" + hashlib.sha256(b"asset").hexdigest(),
+                                  "browser_download_url": "https://example.com/asset.zip"}}
+            events = []
+            with (patch.object(publication, "_release_api", return_value=stage),
+                  patch.object(publication, "_release_by_id", side_effect=[stage, public]),
+                  patch.object(publication, "_release_asset_list", return_value=remote),
+                  patch.object(publication, "_create_draft") as create,
+                  patch.object(publication, "_upload_release_asset") as upload,
+                  patch.object(publication, "_publish_draft", side_effect=lambda *a, **kw: events.append("publish"))):
+                self.assertEqual({file.name: remote[file.name]["browser_download_url"]},
+                    publication._release_assets(tag, [file], upstream_version="9.1", strict_batch=True,
+                        target_commitish=commit, batch=batch, write_tag=lambda: events.append("tag")))
+                self.assertEqual(["tag", "publish"], events)
+                create.assert_not_called()
+                upload.assert_not_called()
+
+    def test_tagless_foreign_release_is_not_modified(self):
+        from ffbuild import publication
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "asset.zip"
+            file.write_bytes(b"asset")
+            tag = "ffmpeg-9.1-261125"
+            foreign = {"id": 42, "tag_name": tag, "draft": True, "prerelease": False,
+                       "target_commitish": "a"*40, "body": "maintainer draft"}
+            with (patch.object(publication, "_release_api", return_value=foreign),
+                  patch.object(publication, "_release_by_id", return_value=foreign),
+                  patch.object(publication, "_create_draft") as create,
+                  patch.object(publication, "_upload_release_asset") as upload,
+                  patch.object(publication, "_discard_staging") as delete,
+                  patch.object(publication, "_publish_draft") as finish):
+                with self.assertRaisesRegex(ValueError, "without the expected verified tag"):
+                    publication._release_assets(tag, [file], upstream_version="9.1", strict_batch=True,
+                        target_commitish="a"*40, batch="b"*64, write_tag=lambda: self.fail("tag written"))
+                for action in (create, upload, delete, finish):
+                    action.assert_not_called()
+
+    def test_missing_asset_cannot_start_staging(self):
+        from ffbuild import publication
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "missing.zip"
+            with patch.object(publication, "_release_api") as lookup:
+                with self.assertRaisesRegex(ValueError, "Invalid Release asset"):
+                    publication._release_assets("ffmpeg-9.1-261125", [file], upstream_version="9.1",
+                        strict_batch=True, target_commitish="a"*40, batch="b"*64,
+                        write_tag=lambda: self.fail("tag written"))
+                lookup.assert_not_called()
 
     def test_existing_draft_is_resumed_by_release_id(self):
         from ffbuild import publication

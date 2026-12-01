@@ -9,6 +9,7 @@ import re
 import subprocess
 import tempfile
 import zipfile
+from collections.abc import Callable
 from urllib.parse import quote
 from pathlib import Path
 
@@ -90,21 +91,52 @@ def _release_by_id(release_id: int, tag: str, *, snapshot: bool,
                                     snapshot=snapshot, draft=draft)
 
 
-def _create_draft(tag: str, title: str, notes: str, *, snapshot: bool) -> dict:
+def _staging_marker(batch: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{64}", batch):
+        raise ValueError("Invalid verified release batch identity")
+    return f"<!-- ffbuild-staging-batch:{batch} -->"
+
+
+def _create_draft(tag: str, title: str, notes: str, *, snapshot: bool,
+                  target_commitish: str | None = None, batch: str | None = None) -> dict:
+    """Create a transient upload session, never a build placeholder."""
     repo = os.environ["GITHUB_REPOSITORY"]
-    # Retain --verify-tag semantics: publication must not create a source tag.
-    result = subprocess.run(
-        ["gh", "api", f"repos/{repo}/git/ref/tags/{quote(tag, safe='')}"],
-        capture_output=True, text=True, check=True,
-    )
-    if json.loads(result.stdout).get("ref") != f"refs/tags/{tag}":
-        raise ValueError(f"Release requires an existing verified tag: {tag}")
     fields = {"tag_name": tag, "name": title, "body": notes,
               "draft": True, "prerelease": snapshot}
+    if target_commitish is None:
+        # Legacy callers must use a pre-existing tag.
+        result = subprocess.run(
+            ["gh", "api", f"repos/{repo}/git/ref/tags/{quote(tag, safe='')}"],
+            capture_output=True, text=True, check=True,
+        )
+        if json.loads(result.stdout).get("ref") != f"refs/tags/{tag}":
+            raise ValueError(f"Release requires an existing verified tag: {tag}")
+    else:
+        if not re.fullmatch(r"[0-9a-f]{40}", target_commitish) or batch is None:
+            raise ValueError("Staging requires the verified source and batch")
+        fields["target_commitish"] = target_commitish
+        fields["body"] = notes + "\n\n" + _staging_marker(batch)
     if snapshot:
         fields["make_latest"] = "false"
     release = _release_write(f"repos/{repo}/releases", "POST", fields)
     return _verify_release_identity(release, tag, snapshot=snapshot, draft=True)
+
+
+def _owned_staging(release: dict, *, commit: str, batch: str) -> bool:
+    body = release.get("body")
+    return (release.get("draft") is True and release.get("target_commitish") == commit
+            and isinstance(body, str) and body.endswith(_staging_marker(batch)))
+
+
+def _discard_staging(release_id: int, tag: str, *, snapshot: bool) -> None:
+    """Rollback only an unpublished upload session, never a public release/tag."""
+    current = _release_by_id(release_id, tag, snapshot=snapshot)
+    if not current["draft"]:
+        # The publish request may have succeeded despite a lost response.
+        return
+    repo = os.environ["GITHUB_REPOSITORY"]
+    subprocess.run(["gh", "api", f"repos/{repo}/releases/{release_id}",
+                    "--method", "DELETE"], capture_output=True, text=True, check=True)
 
 
 def _upload_release_asset(release_id: int, file: Path) -> None:
@@ -117,9 +149,11 @@ def _upload_release_asset(release_id: int, file: Path) -> None:
                    capture_output=True, text=True, check=True)
 
 
-def _publish_draft(release_id: int, tag: str, *, snapshot: bool) -> None:
+def _publish_draft(release_id: int, tag: str, *, snapshot: bool, notes: str | None = None) -> None:
     repo = os.environ["GITHUB_REPOSITORY"]
     fields = {"draft": False}
+    if notes is not None:
+        fields["body"] = notes
     if snapshot:
         fields["make_latest"] = "false"
     result = _release_write(f"repos/{repo}/releases/{release_id}", "PATCH", fields)
@@ -174,12 +208,15 @@ def _confirm_asset(tag: str, file: Path, existing: dict, *, verified: dict | Non
 
 def _release_assets(tag: str, files: list[Path], *, upstream_version: str,
                     snapshot: bool = False, strict_batch: bool = False,
-                    records: list[dict] | None = None) -> dict[str, str] | None:
-    """Idempotent incremental publication with remote content verification."""
+                    records: list[dict] | None = None,
+                    target_commitish: str | None = None, batch: str | None = None,
+                    write_tag: Callable[[], None] | None = None) -> dict[str, str] | None:
+    """Upload one fully verified batch, then publish its tag and Release."""
     flags = ["--prerelease", "--latest=false"] if snapshot else []
     if not files:
         raise ValueError("A Release must contain at least one ZIP")
-    if len({path.name for path in files}) != len(files):
+    wanted = {path.name for path in files}
+    if len(wanted) != len(files):
         raise ValueError("Duplicate local asset filename")
     for file in files:
         if not file.is_file() or file.name in {".", ".."} or "/" in file.name or "\\" in file.name:
@@ -188,59 +225,103 @@ def _release_assets(tag: str, files: list[Path], *, upstream_version: str,
     verified = ({asset["file"]: asset for record in records for asset in record["assets"].values()}
                 if records is not None else
                 {file.name: {"size": file.stat().st_size, "digest": "sha256:" + _digest(file)} for file in files})
-    if set(verified) != {file.name for file in files}:
+    if set(verified) != wanted:
         raise ValueError("Verified release asset set differs from local files")
+    for file in files:
+        if file.stat().st_size != verified[file.name]["size"]:
+            raise ValueError(f"Verified release asset size changed: {file.name}")
+
+    if (target_commitish is None) != (batch is None):
+        raise ValueError("Staging requires the verified source and batch")
+    if write_tag is not None and (not strict_batch or batch is None):
+        raise ValueError("A deferred publication tag requires a verified batch")
+    if batch is not None and not strict_batch:
+        raise ValueError("Staging requires strict batch verification")
+
     release = _release_api(tag)
-    if release is None:
-        # A partly successful upload must not make the next attempt fail 422.
+    owned_id = None
+    attempted_create = False
+    title = notes = ""
+    if release is None or batch is not None:
         from .messages import release_message
         title, notes = release_message(tag, upstream_version, snapshot=snapshot, records=records,
             repo=os.environ.get("GITHUB_REPOSITORY", ""), run_id=os.environ.get("GITHUB_RUN_ID", ""),
             attempt=os.environ.get("GITHUB_RUN_ATTEMPT", ""))
-        if strict_batch:
-            # Creation returns the ID even while tag/list queries lag.
-            release = _create_draft(tag, title, notes, snapshot=snapshot)
-        else:
-            _run("gh", "release", "create", tag, "--title", title, "--notes", notes, *flags)
-            release = _release_api(tag)
-            if release is None:
-                raise RuntimeError("Created GitHub Release could not be verified")
-    elif strict_batch:
-        release = _release_by_id(release["id"], tag, snapshot=snapshot)
-    existing = _release_asset_list(release["id"])
-    # Validate ALL collisions before writing any asset. A published dated
-    # release is frozen; only a draft may be resumed after a partial upload.
-    if strict_batch:
-        wanted = {file.name for file in files}
-        if set(existing) - wanted or (not release.get("draft") and set(existing) != wanted):
-            raise ValueError(f"Immutable dated Release already exists with different assets: {tag}")
-    for file in files:
-        if file.name in existing:
-            _confirm_asset(tag, file, existing[file.name], verified=verified[file.name])
-    for file in files:
-        if file.name not in existing:
+    try:
+        if release is None:
             if strict_batch:
-                _upload_release_asset(release["id"], file)
+                attempted_create = True
+                if batch is not None:
+                    release = _create_draft(tag, title, notes, snapshot=snapshot,
+                                            target_commitish=target_commitish, batch=batch)
+                else:
+                    release = _create_draft(tag, title, notes, snapshot=snapshot)
+                owned_id = release["id"]
             else:
-                _run("gh", "release", "upload", tag, str(file))
-    if strict_batch and release.get("draft"):
-        # Verify complete remote contents before making the draft public.
-        final = _release_asset_list(release["id"])
-        if set(final) != {file.name for file in files}:
-            raise ValueError(f"Release upload is incomplete: {tag}")
+                _run("gh", "release", "create", tag, "--title", title, "--notes", notes, *flags)
+                release = _release_api(tag)
+                if release is None:
+                    raise RuntimeError("Created GitHub Release could not be verified")
+        elif strict_batch:
+            release = _release_by_id(release["id"], tag, snapshot=snapshot)
+            # A tag-less staging session can only belong to the exact batch.
+            # Never overwrite or delete a foreign draft/public release.
+            owned = batch is not None and _owned_staging(release, commit=target_commitish, batch=batch)
+            if write_tag is not None and not owned:
+                raise ValueError("Release exists without the expected verified tag")
+            if owned:
+                owned_id = release["id"]
+
+        existing = _release_asset_list(release["id"])
+        # Public releases are immutable. Verify every existing collision before upload.
+        if strict_batch and (set(existing) - wanted or (not release["draft"] and set(existing) != wanted)):
+            raise ValueError(f"Immutable dated Release already exists with different assets: {tag}")
         for file in files:
-            _confirm_asset(tag, file, final[file.name], verified=verified[file.name])
-        _publish_draft(release["id"], tag, snapshot=snapshot)
-    elif snapshot and not strict_batch:
-        _run("gh", "release", "edit", tag, *flags)
-    if strict_batch:
-        # Read the public asset URLs after the final tag and draft state are settled.
-        public = _release_by_id(release["id"], tag, snapshot=snapshot, draft=False)
-        final = _release_asset_list(public["id"])
-        urls = _download_urls(final, {file.name for file in files})
+            if file.name in existing:
+                _confirm_asset(tag, file, existing[file.name], verified=verified[file.name])
         for file in files:
-            _confirm_asset(tag, file, final[file.name], verified=verified[file.name])
-        return urls
+            if file.name not in existing:
+                if strict_batch:
+                    _upload_release_asset(release["id"], file)
+                else:
+                    _run("gh", "release", "upload", tag, str(file))
+        if strict_batch and release["draft"]:
+            final = _release_asset_list(release["id"])
+            if set(final) != wanted:
+                raise ValueError(f"Release upload is incomplete: {tag}")
+            for file in files:
+                _confirm_asset(tag, file, final[file.name], verified=verified[file.name])
+            # No public tag is written until the complete remote batch is verified.
+            if write_tag is not None:
+                write_tag()
+            if batch is not None:
+                _publish_draft(release["id"], tag, snapshot=snapshot, notes=notes)
+            else:
+                _publish_draft(release["id"], tag, snapshot=snapshot)
+        elif snapshot and not strict_batch:
+            _run("gh", "release", "edit", tag, *flags)
+        if strict_batch:
+            public = _release_by_id(release["id"], tag, snapshot=snapshot, draft=False)
+            final = _release_asset_list(public["id"])
+            urls = _download_urls(final, wanted)
+            for file in files:
+                _confirm_asset(tag, file, final[file.name], verified=verified[file.name])
+            return urls
+    except BaseException:
+        # A failed POST may still have created the staging session. Recover its
+        # ID only when its exact batch marker proves ownership.
+        try:
+            if owned_id is None and attempted_create and batch is not None:
+                found = _release_api(tag)
+                if found is not None and _owned_staging(found, commit=target_commitish, batch=batch):
+                    owned_id = found["id"]
+            if owned_id is not None:
+                _discard_staging(owned_id, tag, snapshot=snapshot)
+        except Exception as cleanup_error:
+            # Do not mask the publishing failure. A retry can reclaim an exact
+            # batch marker, but a public release must never be deleted.
+            print(f"WARNING: staging cleanup failed for {tag}: {cleanup_error}", flush=True)
+        raise
 
 
 def _push_data(checkout: Path) -> None:
@@ -641,6 +722,7 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
         reused_dir = Path(scratch)
         for source, target in reused:
             _fetch_reused(source, reused_dir)
+        publication_options = {}
         if production:
             from .release_trigger import publication_tag_candidate, write_publication_tag, git, automatic_publication_allowed
             group = next(iter(groups.values()))
@@ -658,11 +740,10 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
             for record in group:
                 record["publication_tag"] = tag
             catalog.preflight(data_dir, group)
-            # Refuse a release with no matching verified tag before writing anything.
-            if not exists and _release_api(tag) is not None:
-                raise ValueError("Release exists without the expected verified tag")
+            publication_options = {"target_commitish": commit, "batch": batch}
             if not exists:
-                write_publication_tag(tag, commit, batch, release_record=batch_record)
+                publication_options["write_tag"] = lambda: write_publication_tag(
+                    tag, commit, batch, release_record=batch_record)
             groups = {tag: group}
         # Never record success before GitHub accepted all release assets.
         urls_by_tag = {}
@@ -674,7 +755,7 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
             first = group[0]
             urls_by_tag[tag] = _release_assets(tag, sorted(paths), upstream_version=first["version"],
                             snapshot=first.get("channel") == "master" or "-g" in str(first.get("ffmpeg_ref", "")),
-                            strict_batch=True, records=group)
+                            strict_batch=True, records=group, **publication_options)
         for tag, group in groups.items():
             if not isinstance(urls_by_tag[tag], dict):
                 raise ValueError("Missing verified release download URLs")
