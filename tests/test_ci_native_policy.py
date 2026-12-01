@@ -194,7 +194,7 @@ class DynamicCIConfiguration(unittest.TestCase):
                 self.assertIn("--clean-after-build",args)
                 self.assertEqual(1,args.count(ffvcpkg.EXACT_ABI_TOOLS))
             env=dict(line.split("=",1) for line in output.read_text().splitlines())
-            self.assertEqual(set(workflow_defaults()) | {"VCPKG_ROOT","FFBUILD_CACHE_DIR","FFBUILD_REPAIR_DIR"},set(env))
+            self.assertEqual(set(workflow_defaults()) | {"VCPKG_ROOT","VCPKG_DOWNLOADS","FFBUILD_CACHE_DIR","FFBUILD_REPAIR_DIR"},set(env))
             self.assertEqual(temp+"/ffbuild/vcpkg-cache",env["FFBUILD_CACHE_DIR"])
             self.assertEqual("2031.02.03",env["VCPKG_TAG"])
             emitted=dict(line.split("=",1) for line in output.with_suffix(".outputs").read_text().splitlines())
@@ -202,16 +202,17 @@ class DynamicCIConfiguration(unittest.TestCase):
             self.assertEqual(env["VCPKG_ROOT"],emitted["vcpkg_root"])
             self.assertEqual(env["FFBUILD_CACHE_DIR"],emitted["cache_dir"])
             self.assertEqual(temp+"/ffbuild/vcpkg/downloads",emitted["downloads_dir"])
+            self.assertEqual(env["VCPKG_DOWNLOADS"],emitted["downloads_dir"])
             self.assertNotIn("triplets",emitted)
             with patch.dict(os.environ,env):
                 request=ci.cache_request("seed",tag=env["VCPKG_TAG"],triplet="x64-windows",abi="a"*64)
-                prefix="ffbuild-seed-2031.02.03-x64-windows-"
-                self.assertEqual({"key":prefix+"a"*64,"prefix":prefix},request)
-                source=ci.cache_request("downloads",tag=env["VCPKG_TAG"],download_specs="b"*64,recipe_hash="c"*64)
+                prefix="ffbuild-seed-x64-windows-"
+                self.assertEqual({"key":prefix+"a"*16,"prefix":prefix},request)
+                source=ci.cache_request("downloads",tag=env["VCPKG_TAG"],deps_hash="c"*64)
                 prefix="ffbuild-downloads-2031.02.03-"
-                self.assertEqual({"key":prefix+"b"*64+"-"+"c"*64,"prefix":prefix},source)
+                self.assertEqual({"key":prefix+"c"*16,"prefix":prefix},source)
                 with self.assertRaisesRegex(ValueError,"Invalid source download cache identity"):
-                    ci.cache_request("downloads",tag=env["VCPKG_TAG"],recipe_hash="c"*64)
+                    ci.cache_request("downloads",tag=env["VCPKG_TAG"])
 
 
     def test_force_plan_does_not_touch_publication_state(self):
@@ -256,15 +257,16 @@ class DynamicCIConfiguration(unittest.TestCase):
         slots=[s for s in steps if s.get("name","").startswith("Restore native dependency cache")]
         self.assertEqual(len(PE_MACHINE),len(slots))
         for slot in slots:
-            self.assertTrue(slot["with"]["key"].endswith("-"+ "$"+"{{ github.run_id }}-"+ "$"+"{{ github.run_attempt }}"))
+            self.assertTrue(slot["with"]["key"].endswith("-restore"))
+            self.assertIn("previous_prefix",slot["with"]["restore-keys"])
         self.assertFalse(any("npm" in s.get("run","") or "setup-node" in s.get("uses","") for s in steps))
         env={"VCPKG_TAG":"2031.02.03","FFBUILD_CACHE_DIR":"cache",
              "FFBUILD_REPAIR_DIR":"repair"}
         with patch.dict(os.environ,env),patch.object(ci,"patch_arm_sdk"),patch.object(ci,"seed_plans") as plan:
             for chosen in (triplets[:1],triplets[1:3],triplets[::-1]):
-                plan.return_value=({t:"a"*64 for t in chosen},"b"*64)
+                plan.return_value={t:"a"*64 for t in chosen}
                 rows=json.loads(ci.repair_cache_plan(chosen)["seeds"])
-                self.assertEqual([f"ffbuild-seed-2031.02.03-{t}-"+"a"*64 for t in chosen],[r["key"] for r in rows])
+                self.assertEqual([f"ffbuild-seed-{t}-"+"a"*16 for t in chosen],[r["key"] for r in rows])
             for invalid in ([],triplets+triplets[:1],["bad-triplet"]):
                 with self.assertRaises(ValueError):
                     ci.repair_cache_plan(invalid)
@@ -302,8 +304,11 @@ class ManualValidationScope(unittest.TestCase):
         with patch.object(release_trigger, "git", return_value=sha), \
                 patch.object(release_trigger.subprocess, "run"):
             self.assertEqual("false", release_trigger.build_gate(payload, env)["production"])
+            # Explicit branch dispatch validation was enabled independently of cache changes.
+            self.assertEqual("false", release_trigger.build_gate(
+                payload, dict(env, GITHUB_REF="refs/heads/topic"))["production"])
             for change in ({"VALIDATION_ONLY": "false"}, {"SKIP_PUBLISH": "false"},
-                           {"GITHUB_REF": "refs/heads/topic"}, {"TARGET_ARCH": "x64-windows"},
+                           {"GITHUB_REF": "refs/tags/topic"}, {"TARGET_ARCH": "x64-windows"},
                            {"TARGET_LICENSE": "nonfree"}):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     release_trigger.build_gate(payload, dict(env, **change))

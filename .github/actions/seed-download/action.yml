@@ -8,8 +8,12 @@ inputs:
     description: Incremental source cache prefix
     required: true
   plan_artifact:
-    description: Dependency plan artifact for this run
-    required: true
+    description: Optional global dependency plan artifact (generate it on a standalone miss)
+    default: ''
+outputs:
+  download_key:
+    description: Existing or newly populated source cache key
+    value: ${{ steps.populate.outputs.download_key || inputs.download_key }}
 runs:
   using: composite
   steps:
@@ -24,7 +28,7 @@ runs:
       if: steps.download-lookup.outputs.cache-hit != 'true'
       id: config
     - uses: actions/download-artifact@v8
-      if: steps.download-lookup.outputs.cache-hit != 'true'
+      if: steps.download-lookup.outputs.cache-hit != 'true' && inputs.plan_artifact != ''
       with:
         name: ${{ inputs.plan_artifact }}
         path: _work/ffbuild/generated-ports
@@ -37,12 +41,20 @@ runs:
         key: ${{ inputs.download_key }}
         restore-keys: ${{ inputs.download_prefix }}
     - name: Download sources once for all Triplets
+      id: populate
       if: steps.download-lookup.outputs.cache-hit != 'true' && steps.download-cache.outputs.cache-hit != 'true'
+      env:
+        DOWNLOAD_KEY: ${{ inputs.download_key }}
+        DOWNLOAD_MATCHED_KEY: ${{ steps.download-cache.outputs.cache-matched-key }}
+        PLAN_ARTIFACT: ${{ inputs.plan_artifact }}
       shell: pwsh
-      run: python -m ffbuild.ci download
+      run: |
+        $arguments = @('--key', $env:DOWNLOAD_KEY, "--matched-key=$env:DOWNLOAD_MATCHED_KEY")
+        if (!$env:PLAN_ARTIFACT) { $arguments += '--global-plan' }
+        python -m ffbuild.ci download @arguments
     - name: Save consolidated dependency source downloads
-      if: steps.download-lookup.outputs.cache-hit != 'true' && steps.download-cache.outputs.cache-hit != 'true'
+      if: steps.populate.outputs.save_key != ''
       uses: actions/cache/save@v5
       with:
         path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
-        key: ${{ inputs.download_key }}
+        key: ${{ steps.populate.outputs.save_key }}

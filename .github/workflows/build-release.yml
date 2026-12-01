@@ -28,6 +28,9 @@ on:
       shared_seed_attempt:
         type: string
         default: ''
+      shared_download_key:
+        type: string
+        default: ''
       yaml:
         type: string
         required: true
@@ -136,6 +139,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           FFBUILD_SHARED_SEED_ATTEMPT: ${{ inputs.shared_seed_attempt }}
+          FFBUILD_SHARED_DOWNLOAD_KEY: ${{ inputs.shared_download_key }}
           FFBUILD_VERSION: ${{ needs.select.outputs.version }}
           FFBUILD_DATE: ${{ needs.select.outputs.date }}
           FFBUILD_PRODUCTION: ${{ needs.select.outputs.production }}
@@ -148,7 +152,6 @@ jobs:
           FFBUILD_TARGET_LICENSE: ${{ inputs.target_license }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
-          CACHE_RECIPE: ${{ hashFiles('ports/**', '!ports/ffmpeg-tester/**', 'vcpkg-configuration.json') }}
         run: python -m ffbuild.ci plan
       - uses: actions/upload-artifact@v6
         if: ${{ !cancelled() && needs.select.outputs.version == 'master' && needs.select.outputs.commit == '' && hashFiles('ffbuild-source.json') != '' }}
@@ -177,22 +180,24 @@ jobs:
 
   download:
     needs: plan
-    if: ${{ needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' && needs.plan.outputs.shared_seed_attempt == '' }}
+    outputs:
+      download_key: ${{ steps.download.outputs.download_key }}
+    if: ${{ needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' && inputs.shared_seed_attempt == '' }}
     runs-on: windows-2022
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/seed-download
+        id: download
         with:
           download_key: ${{ needs.plan.outputs.download_key }}
           download_prefix: ${{ needs.plan.outputs.download_prefix }}
-          plan_artifact: ffbuild-generated-ports-${{ inputs.yaml }}-a${{ needs.plan.outputs.plan_attempt }}
 
   build:
     name: ${{ matrix.triplet }}
     needs: [plan, download]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' && (needs.download.result == 'success' || (needs.plan.outputs.shared_seed_attempt != '' && needs.download.result == 'skipped')) }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' && (needs.download.result == 'success' || (inputs.shared_seed_attempt != '' && inputs.shared_download_key != '' && needs.download.result == 'skipped')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -208,7 +213,7 @@ jobs:
       seed_key: ${{ matrix.seed_key }}
       seed_prefix: ${{ matrix.prefix }}
       plan_attempt: ${{ needs.plan.outputs.plan_attempt }}
-      download_key: ${{ needs.plan.outputs.download_key }}
+      download_key: ${{ inputs.shared_download_key || needs.download.outputs.download_key }}
       shared_seed_attempt: ${{ needs.plan.outputs.shared_seed_attempt }}
       base_seed_attempt: ${{ inputs.shared_seed_attempt }}
       workers: ${{ toJSON(matrix.jobs) }}

@@ -49,6 +49,7 @@ jobs:
     with:
       yaml: ${{ matrix.version }}
       shared_seed_attempt: ${{ needs.seed-setup.outputs.attempt }}
+      shared_download_key: ${{ needs.seed-setup.outputs.download_key }}
       dry_run: ${{ github.ref != 'refs/heads/main' }}
       skip_publish: ${{ github.ref != 'refs/heads/main' }}
     secrets: inherit

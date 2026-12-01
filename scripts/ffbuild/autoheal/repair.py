@@ -112,8 +112,8 @@ def prepare(report: dict, yaml: str) -> dict:
     source = data["source_snapshot"]
     seed_master = source.get("seed_master")
     pin = snapshot(seed_master) if yaml == "master" or seed_master is not None else None
-    download_specs = source.get("download_specs")
-    if not isinstance(download_specs, str) or not re.fullmatch(r"[0-9a-f]{64}", download_specs):
+    download_deps = source.get("download_deps")
+    if not isinstance(download_deps, str) or not re.fullmatch(r"[0-9a-f]{64}", download_deps):
         raise ValueError("Invalid original source download cache identity")
     if source.get("vcpkg_tag") != os.environ["VCPKG_TAG"]:
         raise ValueError("Failed source uses a different vcpkg version")
@@ -122,7 +122,7 @@ def prepare(report: dict, yaml: str) -> dict:
     contract_file = runtime / "contract.json"
     contract_file.write_text(json.dumps(contract, indent=2), encoding="utf-8")
     return {"base": data["base_sha"], "triplets": json.dumps(data["triplets"]),
-            "download_specs": download_specs,
+            "download_deps": download_deps,
             "context_sha256": hashlib.sha256(Path("agent_context.json").read_bytes()).hexdigest(),
             "contract_sha256": hashlib.sha256(contract_file.read_bytes()).hexdigest()}
 

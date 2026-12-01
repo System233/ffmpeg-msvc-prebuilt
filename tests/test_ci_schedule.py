@@ -40,6 +40,7 @@ class WorkflowReleasePolicyTests(unittest.TestCase):
         self.assertEqual("./.github/workflows/seed-setup.yml", ci["jobs"]["seed-setup"]["uses"])
         self.assertEqual("./.github/workflows/build-release.yml", build["uses"])
         self.assertEqual({"yaml": "${{ matrix.version }}", "shared_seed_attempt": "${{ needs.seed-setup.outputs.attempt }}",
+                          "shared_download_key": "${{ needs.seed-setup.outputs.download_key }}",
                           "dry_run": "${{ github.ref != 'refs/heads/main' }}",
                           "skip_publish": "${{ github.ref != 'refs/heads/main' }}"}, build["with"])
         self.assertEqual("inherit", build["secrets"])

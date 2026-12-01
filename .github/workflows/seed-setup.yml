@@ -5,6 +5,8 @@ on:
     outputs:
       attempt:
         value: ${{ jobs.plan.outputs.attempt }}
+      download_key:
+        value: ${{ jobs.download.outputs.download_key }}
 
 permissions:
   contents: read
@@ -25,12 +27,15 @@ jobs:
 
   download:
     needs: plan
+    outputs:
+      download_key: ${{ steps.download.outputs.download_key }}
     runs-on: windows-2022
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/seed-download
+        id: download
         with:
           download_key: ${{ needs.plan.outputs.download_key }}
           download_prefix: ${{ needs.plan.outputs.download_prefix }}
@@ -55,5 +60,5 @@ jobs:
           seed_key: ${{ matrix.seed_key }}
           seed_prefix: ${{ matrix.prefix }}
           plan_attempt: ${{ needs.plan.outputs.attempt }}
-          download_key: ${{ needs.plan.outputs.download_key }}
+          download_key: ${{ needs.download.outputs.download_key }}
           plan_artifact: ffbuild-seed-plan-global-a${{ needs.plan.outputs.attempt }}

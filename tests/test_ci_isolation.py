@@ -76,11 +76,18 @@ class IsolatedE2ETests(unittest.TestCase):
         self.assertEqual("Verify and package installed vcpkg result", steps[idx+1]["name"])
 
     def test_seed_cache_keys_do_not_depend_on_consumer_source(self):
-        for relative in (".github/workflows/build-release.yml", ".github/actions/prepare-repair/action.yml"):
-            text=(ROOT/relative).read_text(encoding="utf-8")
-            hashes=[line for line in text.splitlines() if "CACHE_RECIPE:" in line and "hashFiles(" in line]
-            self.assertEqual(1,len(hashes))
-            self.assertIn("'!ports/ffmpeg-tester/**'",hashes[0])
+        for relative in (".github/workflows/build-release.yml", ".github/actions/prepare-repair/action.yml",
+                         ".github/actions/seed-plan/action.yml"):
+            text = (ROOT/relative).read_text(encoding="utf-8")
+            self.assertNotIn("CACHE_RECIPE:", text)
+        from ffbuild import ci
+        from unittest.mock import patch
+        import os
+        with patch.dict(os.environ, {"TRIPLETS": "x64-windows"}):
+            self.assertEqual(ci.cache_request("seed", tag="2026.06.01", triplet="x64-windows", abi="a"*64),
+                             ci.cache_request("seed", tag="2026.07.01", triplet="x64-windows", abi="a"*64))
+            self.assertNotEqual(ci.cache_request("downloads", tag="2026.06.01", deps_hash="a"*64),
+                                ci.cache_request("downloads", tag="2026.07.01", deps_hash="a"*64))
 
     def test_workers_select_only_one_version_port_for_stable_ffmpeg(self):
         import os,json
@@ -130,7 +137,7 @@ class IsolatedE2ETests(unittest.TestCase):
         self.assertFalse((ROOT / ".github/workflows/ci-e2e.yml").exists())
         nested = workflow("build-release.yml")
         self.assertIn("inputs.yaml", nested["concurrency"]["group"])
-        self.assertEqual({"yaml", "dry_run", "skip_release", "skip_publish", "force", "target_arch", "target_license", "shared_seed_attempt"},
+        self.assertEqual({"yaml", "dry_run", "skip_release", "skip_publish", "force", "target_arch", "target_license", "shared_seed_attempt", "shared_download_key"},
                          set(nested["on"]["workflow_call"]["inputs"]))
         self.assertNotIn("push", nested["on"])
         from ffbuild.release_trigger import build_gate

@@ -421,12 +421,13 @@ class SharedDependencySeedTests(unittest.TestCase):
         download=yaml.safe_load((ROOT/".github/actions/seed-download/action.yml").read_text(encoding="utf-8"))["runs"]["steps"]
         prepare=yaml.safe_load((ROOT/".github/actions/seed-prepare/action.yml").read_text(encoding="utf-8"))["runs"]["steps"]
         source=next(s for s in download if s.get("uses","").startswith("actions/cache/save@"))
-        self.assertEqual("${{ inputs.download_key }}",source["with"]["key"])
-        self.assertEqual(jobs["download"]["steps"][-1]["with"]["download_key"],jobs["build"]["with"]["download_key"])
+        self.assertEqual("${{ steps.populate.outputs.save_key }}",source["with"]["key"])
+        self.assertEqual("${{ inputs.shared_download_key || needs.download.outputs.download_key }}",jobs["build"]["with"]["download_key"])
         for steps in (prepare,triplet["build"]["steps"]):
             restored=next(s for s in steps if s.get("name")=="Restore shared dependency source downloads")
             self.assertEqual("${{ inputs.download_key }}",restored["with"]["key"])
             self.assertNotIn("fail-on-cache-miss",restored["with"])
+            self.assertIn("vcpkg_tag",restored["with"]["restore-keys"])
         prepared=next(s for s in prepare if s.get("uses","").startswith("actions/cache/save@"))
         self.assertIn("steps.prepare-cache.outputs.save_key", prepared["with"]["key"])
         worker=triplet["build"]["steps"]

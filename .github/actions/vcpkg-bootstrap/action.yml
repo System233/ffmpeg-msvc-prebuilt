@@ -36,3 +36,9 @@ runs:
       with:
         path: ${{ inputs.vcpkg-root }}
         key: ${{ format('vcpkg-root-{0}', inputs.tag) }}
+
+    - name: Ensure explicit source downloads directory exists
+      shell: pwsh
+      env:
+        VCPKG_DOWNLOADS_DIR: ${{ inputs.vcpkg-root }}/downloads
+      run: New-Item -ItemType Directory -Force -Path $env:VCPKG_DOWNLOADS_DIR | Out-Null

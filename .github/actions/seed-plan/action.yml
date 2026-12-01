@@ -19,8 +19,6 @@ runs:
     - uses: ./.github/actions/setup-vcpkg
     - name: Resolve shared native dependency plan
       id: plan
-      env:
-        CACHE_RECIPE: ${{ hashFiles('ports/**', '!ports/ffmpeg-tester/**', 'vcpkg-configuration.json') }}
       shell: pwsh
       run: python -m ffbuild.ci plan-shared-seed
     - uses: actions/upload-artifact@v6

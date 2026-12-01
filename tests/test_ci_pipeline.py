@@ -18,6 +18,11 @@ PIN = {"ref": "n9.2-dev-1-gabcdef0", "commit": "a"*40, "sha512": "b"*128}
 
 
 class ReleasePlan(unittest.TestCase):
+    def setUp(self):
+        recipe = patch.object(ci, "download_recipe", return_value="c"*64)
+        recipe.start()
+        self.addCleanup(recipe.stop)
+
     def env(self, root, **updates):
         return dict({
             "TRIPLETS": "x64-windows arm64-windows", "LICENSES": "lgpl gpl",
@@ -27,7 +32,7 @@ class ReleasePlan(unittest.TestCase):
             "FFBUILD_SHA512": "", "FFBUILD_TARGET_ARCH": "x64-windows",
             "FFBUILD_TARGET_LICENSE": "lgpl", "GITHUB_SHA": "d"*40,
             "GITHUB_RUN_ATTEMPT": "2", "GITHUB_OUTPUT": str(root/"output"),
-            "VCPKG_TAG": "2031.02.03", "CACHE_RECIPE": "c"*64,
+            "VCPKG_TAG": "2031.02.03",
             "FFBUILD_CACHE_DIR": "cache",
         }, **updates)
 
@@ -46,7 +51,7 @@ class ReleasePlan(unittest.TestCase):
                  patch("ffbuild.native_abi.scan_native_abis",side_effect=self.native), \
                  patch("ffbuild.catalog.validate_catalog") as catalog, \
                  patch("ffbuild.state.PublishedState.find_abi",side_effect=AssertionError("forced builds cannot read data")), \
-                 patch.object(ci,"version_seed_plan",return_value=({"x64-windows":"a"*64,"arm64-windows":"b"*64},"f"*64)) as seed:
+                 patch.object(ci,"version_seed_plan",return_value={"x64-windows":"a"*64,"arm64-windows":"b"*64}) as seed:
                 result=ci.plan_release()
                 master.assert_not_called()
                 generate.assert_called_once_with(["8.1.3"], master=None)
@@ -56,7 +61,7 @@ class ReleasePlan(unittest.TestCase):
                 self.assertEqual(result,json.loads(Path("ffbuild-plan.json").read_text()))
                 self.assertNotIn("seed_master",result["request"])
                 self.assertEqual(2,result["request"]["plan_attempt"])
-                self.assertEqual("f"*64,result["request"]["download_specs"])
+                self.assertEqual("c"*64,result["request"]["download_deps"])
                 outputs=dict(line.split("=",1) for line in (root/"output").read_text().splitlines())
                 prepare=json.loads(outputs["matrix"])
                 self.assertEqual(result["jobs"],[job for group in prepare for job in group["jobs"]])
@@ -64,15 +69,15 @@ class ReleasePlan(unittest.TestCase):
                 self.assertEqual("x64-windows",prepare[0]["triplet"])
                 self.assertEqual({"triplet","abi","seed_key","prefix","jobs"},set(prepare[0]))
                 self.assertEqual("ffbuild-downloads-2031.02.03-",outputs["download_prefix"])
-                self.assertEqual("ffbuild-seed-2031.02.03-x64-windows-"+"a"*64,prepare[0]["seed_key"])
+                self.assertEqual("ffbuild-seed-x64-windows-"+"a"*16,prepare[0]["seed_key"])
                 self.assertTrue(all("seed_key" not in j for j in result["jobs"]))
-                self.assertEqual("ffbuild-downloads-2031.02.03-"+"f"*64+"-"+"c"*64,outputs["download_key"])
+                self.assertEqual("ffbuild-downloads-2031.02.03-"+"c"*16,outputs["download_key"])
                 self.assertNotIn("matrix",result)
                 self.assertNotIn("seed_keys",result)
                 self.assertNotIn("download_cache",result)
                 self.assertEqual("2",outputs["plan_attempt"])
                 self.assertNotIn("seed_keys",outputs)
-                self.assertNotIn("download_specs",outputs)
+                self.assertNotIn("download_deps",outputs)
                 self.assertNotIn("count",outputs)
                 self.assertNotIn("triplets",outputs)
 
@@ -96,7 +101,7 @@ class ReleasePlan(unittest.TestCase):
                      patch("ffbuild.native_abi.scan_native_abis",side_effect=self.native), \
                      patch.object(ci,"patch_arm_sdk"), \
                      patch("ffbuild.state.PublishedState",return_value=state), \
-                     patch.object(ci,"version_seed_plan",return_value=(keys,"f"*64)):
+                     patch.object(ci,"version_seed_plan",return_value=keys):
                     result=ci.plan_release()
                 groups=json.loads(dict(line.split("=",1) for line in (root/"output").read_text().splitlines())["matrix"])
                 expected={job["id"]:job for job in result["jobs"]}
@@ -180,7 +185,7 @@ class ReleasePlan(unittest.TestCase):
                      patch("ffbuild.native_abi.scan_native_abis", side_effect=self.native),
                      patch("ffbuild.catalog.validate_catalog") as catalog,
                      patch("ffbuild.state.PublishedState.find_abi", side_effect=AssertionError("forced lookup")),
-                     patch.object(ci, "version_seed_plan", return_value=({"x64-windows":"a"*64,"arm64-windows":"b"*64},"f"*64))):
+                     patch.object(ci, "version_seed_plan", return_value={"x64-windows":"a"*64,"arm64-windows":"b"*64})):
                     result = ci.plan_release()
                     catalog.assert_called_once_with(Path("data"))
                     upstream.assert_not_called()
@@ -249,7 +254,7 @@ class ReleasePlan(unittest.TestCase):
                       patch("ffbuild.versions.generate_ports") as generate,
                       patch("ffbuild.native_abi.scan_native_abis",side_effect=scan) as scanner,
                       patch("ffbuild.master.master_metadata",return_value=PIN) as upstream,
-                      patch.object(ci,"version_seed_plan",return_value=({"x64-windows":"a"*64,"arm64-windows":"b"*64},"f"*64))):
+                      patch.object(ci,"version_seed_plan",return_value={"x64-windows":"a"*64,"arm64-windows":"b"*64})):
                     result=ci.plan_release()
                     self.assertEqual(0 if prior else 1,upstream.call_count)
                     self.assertEqual(2,scanner.call_count)
@@ -280,7 +285,7 @@ class ReleasePlan(unittest.TestCase):
                   patch("ffbuild.native_abi.scan_native_abis", side_effect=self.native),
                   patch("ffbuild.release_trigger.prior_source_pin", return_value=prior) as previous,
                   patch("ffbuild.master.master_metadata") as upstream,
-                  patch.object(ci, "version_seed_plan", return_value=({"x64-windows":"a"*64,"arm64-windows":"b"*64},"f"*64))):
+                  patch.object(ci, "version_seed_plan", return_value={"x64-windows":"a"*64,"arm64-windows":"b"*64})):
                 result = ci.plan_release()
                 previous.assert_called_once()
                 upstream.assert_not_called()
@@ -291,6 +296,7 @@ class SharedSeedReleasePlan(unittest.TestCase):
     """The Build All Seed is consumed, not recomputed, by version plans."""
     env = ReleasePlan.env
     native = staticmethod(ReleasePlan.native)
+    setUp = ReleasePlan.setUp
 
     def test_global_seed_is_prepared_once_without_resolving_upstream_master(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -299,8 +305,7 @@ class SharedSeedReleasePlan(unittest.TestCase):
             with (contextlib.chdir(root), patch.dict(os.environ, env, clear=True),
                   patch("ffbuild.versions.generate_ports", return_value=[root/"ffmpeg-deps"]) as generate,
                   patch("ffbuild.master.master_metadata") as upstream,
-                  patch.object(ci, "aggregate_seed_plans", return_value=(
-                      {"x64-windows": "a"*64, "arm64-windows": "b"*64}, "f"*64)) as seed):
+                  patch.object(ci, "aggregate_seed_plans", return_value={"x64-windows": "a"*64, "arm64-windows": "b"*64}) as seed):
                 ci.plan_shared_seed()
             generate.assert_called_once_with(["deps"])
             seed.assert_called_once()
@@ -319,6 +324,7 @@ class SharedSeedReleasePlan(unittest.TestCase):
                 overlay = root/"generated"
                 env = self.env(root, FFBUILD_PRODUCTION=str(production).lower(), FFBUILD_TARGET_ARCH="",
                                FFBUILD_TARGET_LICENSE="", FFBUILD_SHARED_SEED_ATTEMPT="1",
+                               FFBUILD_SHARED_DOWNLOAD_KEY="ffbuild-downloads-2031.02.03-"+"c"*16,
                                GITHUB_WORKFLOW="Build All", GITHUB_EVENT_NAME="workflow_dispatch",
                                GITHUB_REF="refs/heads/main" if production else "refs/heads/ci/test")
                 plans = {}
@@ -358,7 +364,7 @@ class SharedSeedReleasePlan(unittest.TestCase):
                     self.assertEqual({"b"*64}, set(local["x64-windows"]["batches"][0]["abis"].values()))
                 else:
                     self.assertEqual(1, result["request"]["shared_seed_attempt"])
-                    self.assertEqual(ci.seed_plan_identity(plans)[1], result["request"]["download_specs"])
+                    self.assertEqual("c"*64, result["request"]["download_deps"])
 
     def test_standalone_plan_uses_only_observed_target_graphs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -386,7 +392,7 @@ class SharedSeedReleasePlan(unittest.TestCase):
             plans = json.loads((overlay/"seed-plan.json").read_text())
             self.assertEqual({"x64-windows"}, set(plans))
             self.assertEqual(1, len(plans["x64-windows"]["batches"]))
-            self.assertEqual(ci.seed_plan_identity(plans)[1], result["request"]["download_specs"])
+            self.assertEqual("c"*64, result["request"]["download_deps"])
 
     def test_branch_seed_requires_full_forced_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -400,6 +406,16 @@ class SharedSeedReleasePlan(unittest.TestCase):
                 with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Invalid shared Seed generation"):
                     ci.plan_release(dict(env, **change))
 
+    def test_shared_download_cannot_cross_vcpkg_tags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self.env(Path(tmp), FFBUILD_PRODUCTION="true", FFBUILD_SHARED_SEED_ATTEMPT="1",
+                           GITHUB_WORKFLOW="Build All", FFBUILD_TARGET_ARCH="", FFBUILD_TARGET_LICENSE="")
+            for key in ("", "ffbuild-downloads-2031.02.04-"+"a"*16, "unexpected"):
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Invalid shared Seed download cache identity"):
+                    ci.plan_release(dict(env, FFBUILD_SHARED_DOWNLOAD_KEY=key))
+            with self.assertRaisesRegex(ValueError, "Shared download cache requires a shared Seed"):
+                ci.plan_release(dict(env, FFBUILD_SHARED_SEED_ATTEMPT="", FFBUILD_SHARED_DOWNLOAD_KEY="ffbuild-downloads-2031.02.03-"+"a"*16))
+
     def test_shared_seed_cannot_be_injected_into_manual_or_pr_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = self.env(Path(tmp), FFBUILD_SHARED_SEED_ATTEMPT="1", GITHUB_WORKFLOW="Validate")
@@ -409,14 +425,15 @@ class SharedSeedReleasePlan(unittest.TestCase):
 
 class CacheExecution(unittest.TestCase):
     def test_prepare_incremental_and_repaired_cache_keys(self):
-        base="ffbuild-seed-2031.02.03-x64-windows-"+"a"*64
+        base="ffbuild-seed-x64-windows-"+"a"*16
         env={"FFBUILD_CACHE_DIR":"cache","VCPKG_TAG":"2031.02.03",
              "GITHUB_RUN_ID":"12","GITHUB_RUN_ATTEMPT":"3"}
         for matched,refreshed,expected in (
-            (base,False,""),(base+"-11-1",False,""),
-            ("",True,base+"-12-3"),("ffbuild-seed-2031.02.03-x64-windows-"+"b"*64,True,base+"-12-3"),
-            ("ffbuild-seed-2031.02.03-x64-windows-"+"b"*64,False,""),
-            (base,True,base+"-12-3"),(base+"-11-1",True,base+"-12-3")):
+            (base,False,""),(base+"-repair-11-1",False,""),
+            ("",True,base),("ffbuild-seed-x64-windows-"+"b"*16,True,base),
+            ("ffbuild-seed-x64-windows-"+"b"*16,False,""),
+            ("ffbuild-seed-2031.02.03-x64-windows-"+"a"*64,False,""),
+            (base,True,base+"-repair-12-3"),(base+"-repair-11-1",True,base+"-repair-12-3")):
             with self.subTest(matched=matched,refreshed=refreshed),patch.dict(os.environ,env), \
                  patch("ffbuild.seed.load_seed_plan",return_value={"key":"a"*64}), \
                  patch("ffbuild.seed.populate_cache",return_value=refreshed) as populate, \
@@ -432,21 +449,91 @@ class CacheExecution(unittest.TestCase):
                 ci.prepare_cache("x64-windows","a"*64,matched_key=base)
             prune.assert_not_called()
 
-    def test_older_exact_seed_is_used_only_when_rolling_cache_lacks_abi(self):
-        from ffbuild.seed import CacheUnavailable
-        key="ffbuild-seed-2031.02.03-x64-windows-"+"a"*64
-        other="ffbuild-seed-2031.02.03-x64-windows-"+"b"*64
-        env={"FFBUILD_CACHE_DIR":"cache","VCPKG_TAG":"2031.02.03",
-             "GITHUB_RUN_ID":"12","GITHUB_RUN_ATTEMPT":"3"}
-        with (patch.dict(os.environ,env), patch("ffbuild.seed.load_seed_plan",return_value={}),
-              patch("ffbuild.seed.require_seed_archives") as require,
-              patch("ffbuild.seed.populate_cache",return_value=False)):
-            self.assertFalse(ci.seed_fallback_needed("x64-windows","a"*64,""))
-            self.assertFalse(ci.seed_fallback_needed("x64-windows","a"*64,key+"-11-1"))
-            self.assertFalse(ci.seed_fallback_needed("x64-windows","a"*64,other))
-            require.side_effect=CacheUnavailable("missing")
-            self.assertTrue(ci.seed_fallback_needed("x64-windows","a"*64,other))
-            self.assertEqual(key+"-12-3",ci.prepare_cache("x64-windows","a"*64,matched_key=other,merged_key=key))
+    def test_download_recipe_covers_only_global_dependencies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            port = root / "generated" / "ffmpeg-deps"
+            port.mkdir(parents=True)
+            manifest = {"features": {"x64-windows-1": {"description": "test", "dependencies": ["zlib"]}}}
+            ci.write_json(port / "vcpkg.json", manifest)
+            for name in ("ffmpeg", "ffmpeg-tester", "ffmpeg-deps", "zlib"):
+                overlay = root / "ports" / name
+                overlay.mkdir(parents=True)
+                (overlay / "portfile.cmake").write_text("original")
+            ci.write_json(root / "vcpkg-configuration.json", {"default-registry": {"baseline": "original"}})
+            with patch("ffbuild.versions.source_root", return_value=root):
+                original = ci.download_recipe(port)
+                for name in ("ffmpeg", "ffmpeg-tester", "ffmpeg-deps"):
+                    (root / "ports" / name / "portfile.cmake").write_text("changed")
+                manifest["features"]["x64-windows-1"]["description"] = "changed"
+                ci.write_json(port / "vcpkg.json", manifest)
+                self.assertEqual(original, ci.download_recipe(port))
+                (root / "ports" / "zlib" / "portfile.cmake").write_text("changed")
+                self.assertNotEqual(original, ci.download_recipe(port))
+                (root / "ports" / "zlib" / "portfile.cmake").write_text("original")
+                manifest["features"]["x64-windows-1"]["dependencies"].append("libpng")
+                ci.write_json(port / "vcpkg.json", manifest)
+                self.assertNotEqual(original, ci.download_recipe(port))
+
+    def test_standalone_download_miss_uses_global_dependency_plan(self):
+        from ffbuild.seed import seed_hash
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan_file = root / "seed-plan.json"
+            triplets = ("x64-windows", "arm64-windows")
+            plans = {}
+            for triplet in triplets:
+                batch = {"abis": {f"zlib_{triplet}": "a"*64},
+                         "specs": {f"zlib_{triplet}": f"zlib[core]:{triplet}"}}
+                plans[triplet] = {"triplet": triplet, "batches": [batch], "key": seed_hash([batch])}
+            def aggregate(port, selected, *, evidence, output):
+                self.assertEqual(triplets, selected)
+                ci.write_json(output, plans)
+            with (patch.dict(os.environ, {"TRIPLETS": " ".join(triplets)}),
+                  patch("ffbuild.versions.generate_ports", return_value=[root/"ffmpeg-deps"]) as generate,
+                  patch("ffbuild.seed.DEFAULT_PLAN", plan_file),
+                  patch.object(ci, "aggregate_seed_plans", side_effect=aggregate) as scan,
+                  patch("ffbuild.seed.prepare_seed") as run):
+                ci.download_sources(global_plan=True)
+                generate.assert_called_once_with(["deps"])
+                scan.assert_called_once()
+                self.assertEqual(2, run.call_count)
+                for call, triplet in zip(run.call_args_list, triplets):
+                    self.assertEqual(dict(triplet=triplet, plan=plans[triplet], only_downloads=True), call.kwargs)
+
+    def test_download_cache_saves_only_new_archives_and_reuses_matched_key(self):
+        key = "ffbuild-downloads-2031.02.03-" + "a"*16
+        previous = "ffbuild-downloads-2031.02.03-" + "b"*64 + "-" + "c"*64
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.dict(os.environ, {"VCPKG_DOWNLOADS": directory}):
+                (root/"existing.tar.gz").write_bytes(b"old")
+                with patch.object(ci, "download_sources") as download:
+                    self.assertEqual({"save_key": "", "download_key": previous},
+                                     ci.populate_download_cache(key=key, matched_key=previous, global_plan=True))
+                    download.assert_called_once_with(global_plan=True)
+                    def add(**kwargs):
+                        (root/"new.tar.gz").write_bytes(b"new")
+                    download.side_effect = add
+                    self.assertEqual({"save_key": key, "download_key": key},
+                                     ci.populate_download_cache(key=key, matched_key=previous, global_plan=False))
+                    download.side_effect = None
+                    self.assertEqual({"save_key": key, "download_key": key},
+                                     ci.populate_download_cache(key=key, matched_key="", global_plan=True))
+
+    def test_single_binary_restore_prioritizes_repaired_and_exact_before_fallback(self):
+        import yaml
+        from ffbuild.versions import ROOT
+        steps = yaml.safe_load((ROOT/".github/actions/seed-prepare/action.yml").read_text(encoding="utf8"))["runs"]["steps"]
+        restores = [s for s in steps if s.get("uses", "").startswith("actions/cache/restore@")
+                    and "cache_dir" in s["with"]["path"]]
+        self.assertEqual(1, len(restores))
+        keys = restores[0]["with"]["restore-keys"].splitlines()
+        self.assertEqual("${{ inputs.seed_key }}-repair-", keys[0])
+        self.assertEqual("${{ inputs.seed_key }}", keys[1])
+        self.assertIn("inputs.seed_abi", keys[2])
+        self.assertEqual("${{ inputs.seed_prefix }}", keys[3])
+        self.assertIn("vcpkg_tag", keys[4])
 
     def test_worker_uses_verified_run_artifact_even_if_persistent_cache_evicted(self):
         import yaml
@@ -481,8 +568,10 @@ class CacheExecution(unittest.TestCase):
         self.assertNotIn("restore-keys",lookup["with"])
         self.assertEqual(lookup["with"]["path"],restore["with"]["path"])
         self.assertEqual(lookup["with"]["key"],restore["with"]["key"])
-        for step in steps[steps.index(lookup)+1:]:
+        for step in steps[steps.index(lookup)+1:-1]:
             self.assertIn("steps.download-lookup.outputs.cache-hit != 'true'",step["if"])
+
+        self.assertEqual("steps.populate.outputs.save_key != ''", steps[-1]["if"])
 
     def test_download_uses_only_planned_architectures_without_build(self):
         from ffbuild.seed import seed_hash
@@ -537,7 +626,7 @@ class CurrentCIContract(unittest.TestCase):
                     if step.get("uses","").startswith("actions/cache/restore@"):
                         self.assertLessEqual(set(step["with"]),{"path","key","restore-keys","fail-on-cache-miss","lookup-only"})
                         if "restore-keys" in step["with"]:
-                            self.assertTrue(any(x in step["with"]["restore-keys"] for x in ("prefix","inputs.seed_key")))
+                            self.assertTrue(any(x in step["with"]["restore-keys"] for x in ("prefix","inputs.seed_key","vcpkg_tag")))
         self.assertFalse((ROOT/".github/actions/restore-cache/action.yml").exists())
         self.assertFalse(hasattr(ci,"move_legacy_cache"))
         for name in ("ci.py","autoheal/cli.py","autoheal/repair.py"):
@@ -558,7 +647,7 @@ class CurrentCIContract(unittest.TestCase):
     def test_repair_requires_current_source_and_download_identity(self):
         from ffbuild.autoheal import repair
         from ffbuild.autoheal import build
-        valid={"seed_master":PIN,"download_specs":"c"*64,"vcpkg_tag":"2031.02.03"}
+        valid={"seed_master":PIN,"download_deps":"c"*64,"vcpkg_tag":"2031.02.03"}
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
             for key in valid:
@@ -573,7 +662,7 @@ class CurrentCIContract(unittest.TestCase):
 
     def test_stable_repair_without_master_pin(self):
         from ffbuild.autoheal import repair, build
-        source = {"download_specs": "c"*64, "vcpkg_tag": "2031.02.03"}
+        source = {"download_deps": "c"*64, "vcpkg_tag": "2031.02.03"}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with (contextlib.chdir(root), patch.dict(os.environ, {"VCPKG_TAG":"2031.02.03"}),

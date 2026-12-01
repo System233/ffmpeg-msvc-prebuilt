@@ -28,7 +28,6 @@ runs:
       env:
         GH_TOKEN: ${{ github.token }}
         TARGET_YAML: ${{ inputs.target }}
-        CACHE_RECIPE: ${{ hashFiles('ports/**', '!ports/ffmpeg-tester/**', 'vcpkg-configuration.json') }}
       shell: pwsh
       run: python -m ffbuild autoheal prepare --triage autoheal-triage.json --yaml $env:TARGET_YAML --github-output
     - name: Restore shared dependency downloads
@@ -48,41 +47,49 @@ runs:
       uses: actions/cache/restore@v5
       with:
         path: ${{ inputs.cache-dir }}
-        key: ${{ fromJSON(steps.cache-plan.outputs.seeds)[0].key }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: ${{ fromJSON(steps.cache-plan.outputs.seeds)[0].key }}-restore
         restore-keys: |
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[0].key }}-
+          ${{ fromJSON(steps.cache-plan.outputs.seeds)[0].key }}-repair-
           ${{ fromJSON(steps.cache-plan.outputs.seeds)[0].key }}
+          ${{ fromJSON(steps.cache-plan.outputs.seeds)[0].previous_key }}
           ${{ fromJSON(steps.cache-plan.outputs.seeds)[0].prefix }}
+          ${{ fromJSON(steps.cache-plan.outputs.seeds)[0].previous_prefix }}
     - name: Restore native dependency cache 2
       if: fromJSON(steps.cache-plan.outputs.seeds)[1] != null
       uses: actions/cache/restore@v5
       with:
         path: ${{ inputs.cache-dir }}
-        key: ${{ fromJSON(steps.cache-plan.outputs.seeds)[1].key }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: ${{ fromJSON(steps.cache-plan.outputs.seeds)[1].key }}-restore
         restore-keys: |
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[1].key }}-
+          ${{ fromJSON(steps.cache-plan.outputs.seeds)[1].key }}-repair-
           ${{ fromJSON(steps.cache-plan.outputs.seeds)[1].key }}
+          ${{ fromJSON(steps.cache-plan.outputs.seeds)[1].previous_key }}
           ${{ fromJSON(steps.cache-plan.outputs.seeds)[1].prefix }}
+          ${{ fromJSON(steps.cache-plan.outputs.seeds)[1].previous_prefix }}
     - name: Restore native dependency cache 3
       if: fromJSON(steps.cache-plan.outputs.seeds)[2] != null
       uses: actions/cache/restore@v5
       with:
         path: ${{ inputs.cache-dir }}
-        key: ${{ fromJSON(steps.cache-plan.outputs.seeds)[2].key }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: ${{ fromJSON(steps.cache-plan.outputs.seeds)[2].key }}-restore
         restore-keys: |
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[2].key }}-
+          ${{ fromJSON(steps.cache-plan.outputs.seeds)[2].key }}-repair-
           ${{ fromJSON(steps.cache-plan.outputs.seeds)[2].key }}
+          ${{ fromJSON(steps.cache-plan.outputs.seeds)[2].previous_key }}
           ${{ fromJSON(steps.cache-plan.outputs.seeds)[2].prefix }}
+          ${{ fromJSON(steps.cache-plan.outputs.seeds)[2].previous_prefix }}
     - name: Restore native dependency cache 4
       if: fromJSON(steps.cache-plan.outputs.seeds)[3] != null
       uses: actions/cache/restore@v5
       with:
         path: ${{ inputs.cache-dir }}
-        key: ${{ fromJSON(steps.cache-plan.outputs.seeds)[3].key }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: ${{ fromJSON(steps.cache-plan.outputs.seeds)[3].key }}-restore
         restore-keys: |
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[3].key }}-
+          ${{ fromJSON(steps.cache-plan.outputs.seeds)[3].key }}-repair-
           ${{ fromJSON(steps.cache-plan.outputs.seeds)[3].key }}
+          ${{ fromJSON(steps.cache-plan.outputs.seeds)[3].previous_key }}
           ${{ fromJSON(steps.cache-plan.outputs.seeds)[3].prefix }}
+          ${{ fromJSON(steps.cache-plan.outputs.seeds)[3].previous_prefix }}
     - name: Prepare MSVC and verify exact dependency cache coverage
       env:
         FFBUILD_REPAIR_TARGET: ${{ inputs.target }}

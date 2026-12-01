@@ -13,24 +13,47 @@ from .builder import patch_arm_sdk, submit_dependencies
 
 
 def cache_request(kind: str, *, tag: str, triplet: str = "", abi: str = "",
-                  download_specs: str = "", recipe_hash: str = "") -> dict[str, str]:
-    """Current cache identity and incremental reuse within the same namespace."""
+                  deps_hash: str = "") -> dict[str, str]:
+    """Short cache indexes; full native ABIs remain authoritative."""
     from .targets import configured_triplets
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tag):
         raise ValueError("Invalid VCPKG_TAG for cache identity")
     if kind == "seed":
         if triplet not in configured_triplets() or not re.fullmatch(r"[0-9a-f]{64}", abi):
             raise ValueError("Invalid native Seed ABI cache identity")
-        prefix = f"ffbuild-seed-{tag}-{triplet}-"
-        key = prefix + abi
+        prefix = f"ffbuild-seed-{triplet}-"
+        key = prefix + abi[:16]
     elif kind == "downloads":
-        if not re.fullmatch(r"[0-9a-f]{64}", download_specs) or not re.fullmatch(r"[0-9a-f]{64}", recipe_hash):
+        if not re.fullmatch(r"[0-9a-f]{64}", deps_hash):
             raise ValueError("Invalid source download cache identity")
         prefix = f"ffbuild-downloads-{tag}-"
-        key = f"{prefix}{download_specs}-{recipe_hash}"
+        key = prefix + deps_hash[:16]
     else:
         raise ValueError("Unknown cache kind")
     return {"key": key, "prefix": prefix}
+
+
+def download_recipe(port: Path | None = None) -> str:
+    """Global dependency declarations and overlay recipes, never target ABIs."""
+    import hashlib
+    import tempfile
+    from .versions import generate_ports, source_root
+    from .native_abi import graph_digest
+    if port is None:
+        with tempfile.TemporaryDirectory(prefix="ffbuild-deps-") as directory:
+            port, = generate_ports(["deps"], output=Path(directory) / "ports")
+            return download_recipe(port)
+    manifest = json.loads((port / "vcpkg.json").read_text(encoding="utf-8"))
+    root = source_root()
+    excluded = {"ffmpeg", "ffmpeg-tester", "ffmpeg-deps"}
+    recipes = [root / "vcpkg-configuration.json"]
+    for overlay in sorted((root / "ports").iterdir()):
+        if overlay.is_dir() and overlay.name not in excluded:
+            recipes.extend(path for path in overlay.rglob("*") if path.is_file())
+    files = {path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+             for path in sorted(recipes)}
+    return graph_digest({"profiles": {name: profile["dependencies"] for name, profile in manifest["features"].items()},
+                         "recipes": files})
 
 
 def _cache_outputs(request: dict, path: Path | None = None) -> None:
@@ -46,7 +69,7 @@ def write_json(path: Path, value: dict) -> None:
 
 def seed_plans(triplets, *, evidence: Path, output: Path,
                target_evidence: Path | None = None,
-               dependency_batches: dict | None = None) -> tuple[dict[str, str], str]:
+               dependency_batches: dict | None = None) -> dict[str, str]:
     from .seed import seed_identity, verify_target_coverage
     plans = {}
     for triplet in triplets:
@@ -59,18 +82,15 @@ def seed_plans(triplets, *, evidence: Path, output: Path,
     return seed_plan_identity(plans)
 
 
-def seed_plan_identity(plans: dict) -> tuple[dict[str, str], str]:
+def seed_plan_identity(plans: dict) -> dict[str, str]:
     from .seed import validate_plan
-    from .native_abi import graph_digest
     for triplet, plan in plans.items():
         validate_plan(plan, triplet)
-    specs = sorted({spec for plan in plans.values() for batch in plan["batches"]
-                    for spec in batch["specs"].values()})
-    return {t: plan["key"] for t, plan in plans.items()}, graph_digest({"specs": specs})
+    return {t: plan["key"] for t, plan in plans.items()}
 
 
 def aggregate_seed_plans(port: Path, triplets, *, evidence: Path,
-                         output: Path) -> tuple[dict[str, str], str]:
+                         output: Path) -> dict[str, str]:
     from .deps import dependency_port_profiles
     from .seed import aggregate_seed_identity
     profiles = dependency_port_profiles(port)
@@ -97,10 +117,10 @@ def plan_shared_seed() -> None:
     # The normalized Master recipe is sufficient for dependency discovery.
     # Actual upstream source is resolved only inside the Master pipeline.
     port, = generate_ports(["deps"])
-    keys, downloads = aggregate_seed_plans(port, triplets, evidence=Path("abi-evidence/seed"),
-                                           output=GENERATED_PORTS / "seed-plan.json")
+    keys = aggregate_seed_plans(port, triplets, evidence=Path("abi-evidence/seed"),
+                                output=GENERATED_PORTS / "seed-plan.json")
     download = cache_request("downloads", tag=os.environ["VCPKG_TAG"],
-                             download_specs=downloads, recipe_hash=os.environ["CACHE_RECIPE"])
+                             deps_hash=download_recipe(port))
     matrix = []
     for triplet, abi in keys.items():
         cache = cache_request("seed", tag=os.environ["VCPKG_TAG"], triplet=triplet, abi=abi)
@@ -110,7 +130,7 @@ def plan_shared_seed() -> None:
                     "download_key": download["key"], "download_prefix": download["prefix"]})
 
 
-def version_seed_plan(triplets, batches: dict, evidence: Path, output: Path) -> tuple[dict[str, str], str]:
+def version_seed_plan(triplets, batches: dict, evidence: Path, output: Path) -> dict[str, str]:
     """Plan dependencies using only this version's already observed native ABI graphs."""
     from .seed import select_batches, seed_hash, verify_target_coverage
     plans = {}
@@ -142,6 +162,13 @@ def plan_release(environ=None) -> dict:
                            or env.get("GITHUB_WORKFLOW") != "Build All"
                            or (env["FFBUILD_PRODUCTION"] != "true" and not branch_validation)):
         raise ValueError("Invalid shared Seed generation")
+    shared_download_key = env.get("FFBUILD_SHARED_DOWNLOAD_KEY", "")
+    if shared_attempt:
+        prefix = f"ffbuild-downloads-{env['VCPKG_TAG']}-"
+        if not re.fullmatch(re.escape(prefix) + r"(?:[0-9a-f]{16}|[0-9a-f]{64}-[0-9a-f]{64})", shared_download_key):
+            raise ValueError("Invalid shared Seed download cache identity")
+    elif shared_download_key:
+        raise ValueError("Shared download cache requires a shared Seed")
     if env["FFBUILD_PRODUCTION"] not in ("true", "false") or env["FFBUILD_FORCE"] not in ("true", "false"):
         raise ValueError("Invalid build mode")
     production = env["FFBUILD_PRODUCTION"] == "true"
@@ -217,7 +244,7 @@ def plan_release(environ=None) -> dict:
     if force:
         require_complete_targets(result["jobs"], version=version, targets=targets)
     result["request"] = dict(request, **pin)
-    keys, downloads = {}, ""
+    keys = {}
     if result["jobs"]:
         if master is not None:
             result["request"]["seed_master"] = master
@@ -226,7 +253,7 @@ def plan_release(environ=None) -> dict:
             plans = json.loads(Path("shared-seed/seed-plan.json").read_text(encoding="utf-8"))
             if set(plans) != set(triplets):
                 raise ValueError("Shared Seed triplets differ from current configuration")
-            keys, downloads = seed_plan_identity(plans)
+            keys = seed_plan_identity(plans)
             try:
                 verify_target_coverage(plans, evidence / "targets")
             except SeedCoverageError as exc:
@@ -234,21 +261,21 @@ def plan_release(environ=None) -> dict:
                 # graph from its normalized recipe. Never build from a stale Seed.
                 print(f"Shared Seed coverage differs; preparing version-local dependencies: {exc}", flush=True)
                 shared_attempt = ""
-                keys, downloads = version_seed_plan(target_triplets, dependency_batches,
+                keys = version_seed_plan(target_triplets, dependency_batches,
                     evidence / "targets", GENERATED_PORTS / "seed-plan.json")
             else:
                 result["request"]["shared_seed_attempt"] = int(shared_attempt)
                 print(f"Using verified global Seed from attempt {shared_attempt}", flush=True)
         else:
-            keys, downloads = version_seed_plan(target_triplets, dependency_batches,
+            keys = version_seed_plan(target_triplets, dependency_batches,
                 evidence / "targets", GENERATED_PORTS / "seed-plan.json")
-        result["request"]["download_specs"] = downloads
+        result["request"]["download_deps"] = download_recipe()
     else:
         shared_attempt = ""
     seed_caches = {t: cache_request("seed", tag=env["VCPKG_TAG"], triplet=t, abi=abi)
                    for t, abi in keys.items()}
-    download = (cache_request("downloads", tag=env["VCPKG_TAG"], download_specs=downloads,
-                              recipe_hash=env["CACHE_RECIPE"]) if keys else {})
+    download = (cache_request("downloads", tag=env["VCPKG_TAG"],
+                              deps_hash=result["request"]["download_deps"]) if keys else {})
     # Runner paths are intentionally not part of the immutable release plan.
     write_json(Path("ffbuild-plan.json"), result)
     matrix = [{"triplet": t, "abi": keys[t],
@@ -263,36 +290,53 @@ def plan_release(environ=None) -> dict:
     return result
 
 
-def download_sources() -> None:
+def download_sources(*, global_plan: bool = False) -> None:
     from .targets import configured_triplets
     from .seed import validate_plan, prepare_seed, DEFAULT_PLAN
+    if global_plan:
+        from .versions import generate_ports
+        port, = generate_ports(["deps"])
+        triplets = configured_triplets()
+        if "arm-windows" in triplets:
+            patch_arm_sdk()
+        aggregate_seed_plans(port, triplets, evidence=Path("abi-evidence/download"),
+                             output=DEFAULT_PLAN)
     plans = json.loads(DEFAULT_PLAN.read_text(encoding="utf-8"))
     triplets = tuple(t for t in configured_triplets() if t in plans)
     if not triplets or set(triplets) != set(plans):
         raise ValueError("Invalid source download Seed triplets")
     for triplet in triplets:
         validate_plan(plans[triplet], triplet)
-    if "arm-windows" in triplets:
+    if not global_plan and "arm-windows" in triplets:
         patch_arm_sdk()
     for triplet in triplets:
         prepare_seed(triplet=triplet, plan=plans[triplet], only_downloads=True)
 
 
-def seed_fallback_needed(triplet: str, expected: str, matched_key: str) -> bool:
-    """Use an older exact-plan cache only if the rolling cache lacks required archives."""
-    from .seed import load_seed_plan, require_seed_archives, CacheUnavailable, DEFAULT_PLAN
-    key = cache_request("seed", tag=os.environ["VCPKG_TAG"], triplet=triplet, abi=expected)["key"]
-    if not matched_key or matched_key == key or matched_key.startswith(key + "-"):
-        return False
-    plan = load_seed_plan(DEFAULT_PLAN, triplet, expected)
-    try:
-        require_seed_archives(plan, Path(os.environ["FFBUILD_CACHE_DIR"]))
-    except CacheUnavailable:
-        return True
-    return False
+def download_inventory(root: Path) -> dict[str, int]:
+    """Compare downloaded archive names and sizes, not content or timestamps.
+
+    vcpkg stores source and tool archives in the downloads root. Extracted
+    tools and Git working data are not stable indicators of new downloads.
+    """
+    if not root.is_dir():
+        return {}
+    return {path.name: path.stat().st_size for path in root.iterdir()
+            if path.is_file() and not path.name.endswith((".part", ".lock"))}
 
 
-def prepare_cache(triplet: str, expected: str, *, matched_key: str = "", merged_key: str = "") -> str:
+def populate_download_cache(*, key: str, matched_key: str, global_plan: bool) -> dict[str, str]:
+    root = Path(os.environ["VCPKG_DOWNLOADS"])
+    before = download_inventory(root)
+    download_sources(global_plan=global_plan)
+    changed = before != download_inventory(root)
+    # Keep the recovered snapshot if no new archives were needed.
+    save = not matched_key or changed
+    return {"save_key": key if save else "",
+            "download_key": key if save else matched_key}
+
+
+def prepare_cache(triplet: str, expected: str, *, matched_key: str = "") -> str:
     from .seed import load_seed_plan, populate_cache, DEFAULT_PLAN
     plan = load_seed_plan(DEFAULT_PLAN, triplet, expected)
     cache = Path(os.environ["FFBUILD_CACHE_DIR"])
@@ -301,10 +345,13 @@ def prepare_cache(triplet: str, expected: str, *, matched_key: str = "", merged_
         patch_arm_sdk()
     refreshed = populate_cache(triplet=triplet, plan=plan, cache_dir=cache,
                                evidence=Path("abi-evidence/seed-verified"))
-    # Preserve the rolling union across stable and Master requests.
-    if refreshed or not matched_key or (merged_key and merged_key != matched_key):
-        return f"{key}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
-    return ""
+    if not refreshed:
+        return ""
+    # Actions caches are immutable. Only an actually repaired exact snapshot
+    # needs a unique suffix; ordinary ABI changes use the deterministic key.
+    if matched_key == key or matched_key.startswith(key + "-repair-"):
+        return f"{key}-repair-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+    return key
 
 
 def repair_cache_plan(triplets: list[str]) -> dict:
@@ -317,10 +364,12 @@ def repair_cache_plan(triplets: list[str]) -> dict:
         raise ValueError("Invalid incident Triplets")
     if "arm-windows" in triplets:
         patch_arm_sdk()
-    keys, _ = seed_plans(triplets, evidence=Path(os.environ["FFBUILD_REPAIR_DIR"]) / "abi-evidence/seed",
+    keys = seed_plans(triplets, evidence=Path(os.environ["FFBUILD_REPAIR_DIR"]) / "abi-evidence/seed",
                          output=GENERATED_PORTS / "seed-plan.json")
     tag = os.environ["VCPKG_TAG"]
-    seeds = [cache_request("seed", tag=tag, triplet=t, abi=keys[t]) for t in triplets]
+    seeds = [dict(cache_request("seed", tag=tag, triplet=t, abi=keys[t]),
+                  previous_prefix=f"ffbuild-seed-{tag}-{t}-",
+                  previous_key=f"ffbuild-seed-{tag}-{t}-{keys[t]}") for t in triplets]
     return {"seeds": json.dumps(seeds, separators=(",", ":"))}
 
 
@@ -353,7 +402,10 @@ def main(argv: list[str] | None = None) -> None:
     command.add_parser("configure")
     command.add_parser("plan")
     command.add_parser("plan-shared-seed")
-    command.add_parser("download")
+    download = command.add_parser("download")
+    download.add_argument("--key", required=True)
+    download.add_argument("--matched-key", default="")
+    download.add_argument("--global-plan", action="store_true")
     command.add_parser("worker-build")
     command.add_parser("worker-package")
     repair = command.add_parser("repair-cache-plan")
@@ -362,11 +414,6 @@ def main(argv: list[str] | None = None) -> None:
     seed_prepare.add_argument("--triplet", required=True)
     seed_prepare.add_argument("--expected", required=True)
     seed_prepare.add_argument("--matched-key", default="")
-    seed_prepare.add_argument("--merged-key", default="")
-    fallback = command.add_parser("seed-fallback")
-    fallback.add_argument("--triplet", required=True)
-    fallback.add_argument("--expected", required=True)
-    fallback.add_argument("--matched-key", default="")
     export = command.add_parser("export-seed")
     export.add_argument("--triplet", required=True)
     export.add_argument("--expected", required=True)
@@ -408,8 +455,8 @@ def main(argv: list[str] | None = None) -> None:
         # includes the configured path and compression implementation.
         temp = os.environ["RUNNER_TEMP"]
         root = f"{temp}/ffbuild/vcpkg"
-        values.update(VCPKG_ROOT=root, FFBUILD_CACHE_DIR=f"{temp}/ffbuild/vcpkg-cache",
-                      FFBUILD_REPAIR_DIR=f"{temp}/ffheal")
+        values.update(VCPKG_ROOT=root, VCPKG_DOWNLOADS=f"{root}/downloads",
+                      FFBUILD_CACHE_DIR=f"{temp}/ffbuild/vcpkg-cache", FFBUILD_REPAIR_DIR=f"{temp}/ffheal")
         with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
             for key, value in values.items():
                 if "\n" in value or "\r" in value:
@@ -418,19 +465,17 @@ def main(argv: list[str] | None = None) -> None:
         if "GITHUB_OUTPUT" in os.environ:
             _cache_outputs({"vcpkg_tag": values["VCPKG_TAG"], "vcpkg_root": values["VCPKG_ROOT"],
                             "cache_dir": values["FFBUILD_CACHE_DIR"],
-                            "downloads_dir": f"{root}/downloads",
+                            "downloads_dir": values["VCPKG_DOWNLOADS"],
                             "repair_dir": values["FFBUILD_REPAIR_DIR"]})
     elif args.command == "plan":
         plan_release()
     elif args.command == "plan-shared-seed":
         plan_shared_seed()
     elif args.command == "download":
-        download_sources()
+        _cache_outputs(populate_download_cache(key=args.key, matched_key=args.matched_key,
+                                               global_plan=args.global_plan))
     elif args.command == "prepare-cache":
-        _cache_outputs({"save_key": prepare_cache(args.triplet, args.expected, matched_key=args.matched_key,
-                                                  merged_key=args.merged_key)})
-    elif args.command == "seed-fallback":
-        _cache_outputs({"required": str(seed_fallback_needed(args.triplet, args.expected, args.matched_key)).lower()})
+        _cache_outputs({"save_key": prepare_cache(args.triplet, args.expected, matched_key=args.matched_key)})
     elif args.command == "export-seed":
         from .seed import load_seed_plan, export_seed_archives, DEFAULT_PLAN
         plan = load_seed_plan(DEFAULT_PLAN, args.triplet, args.expected)

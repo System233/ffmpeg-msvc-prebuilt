@@ -84,6 +84,7 @@ jobs:
         with:
           path: ${{ steps.config.outputs.downloads_dir }}
           key: ${{ inputs.download_key }}
+          restore-keys: ffbuild-downloads-${{ steps.config.outputs.vcpkg_tag }}-
       - name: Restore centrally prebuilt dependencies
         uses: actions/download-artifact@v8
         with:

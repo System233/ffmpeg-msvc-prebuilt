@@ -42,29 +42,19 @@ runs:
       with:
         path: ${{ steps.config.outputs.downloads_dir }}
         key: ${{ inputs.download_key }}
+        restore-keys: ffbuild-downloads-${{ steps.config.outputs.vcpkg_tag }}-
     - name: Restore previously prebuilt dependency binaries
       id: seed-cache
       uses: actions/cache/restore@v5
       with:
         path: ${{ steps.config.outputs.cache_dir }}
-        key: ${{ inputs.seed_key }}-${{ github.run_id }}-${{ github.run_attempt }}
-        restore-keys: ${{ inputs.seed_prefix }}
-    - name: Check whether an older exact Seed can supply missing archives
-      id: seed-fallback
-      env:
-        SEED_MATCHED_KEY: ${{ steps.seed-cache.outputs.cache-matched-key }}
-      shell: pwsh
-      run: python -m ffbuild.ci seed-fallback --triplet "${{ inputs.triplet }}" --expected "${{ inputs.seed_abi }}" "--matched-key=$env:SEED_MATCHED_KEY"
-    - name: Restore older exact Seed only when needed
-      id: seed-exact
-      if: steps.seed-fallback.outputs.required == 'true'
-      uses: actions/cache/restore@v5
-      with:
-        path: ${{ steps.config.outputs.cache_dir }}
-        key: ${{ inputs.seed_key }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: ${{ inputs.seed_key }}-restore
         restore-keys: |
-          ${{ inputs.seed_key }}-
+          ${{ inputs.seed_key }}-repair-
           ${{ inputs.seed_key }}
+          ffbuild-seed-${{ steps.config.outputs.vcpkg_tag }}-${{ inputs.triplet }}-${{ inputs.seed_abi }}
+          ${{ inputs.seed_prefix }}
+          ffbuild-seed-${{ steps.config.outputs.vcpkg_tag }}-${{ inputs.triplet }}-
     - name: Restore global Seed for version-local dependency additions
       if: inputs.base_seed_attempt != ''
       uses: actions/download-artifact@v8
@@ -75,9 +65,8 @@ runs:
       id: prepare-cache
       env:
         SEED_MATCHED_KEY: ${{ steps.seed-cache.outputs.cache-matched-key }}
-        SEED_MERGED_KEY: ${{ steps.seed-exact.outputs.cache-matched-key }}
       shell: pwsh
-      run: python -m ffbuild.ci prepare-cache --triplet "${{ inputs.triplet }}" --expected "${{ inputs.seed_abi }}" "--matched-key=$env:SEED_MATCHED_KEY" "--merged-key=$env:SEED_MERGED_KEY"
+      run: python -m ffbuild.ci prepare-cache --triplet "${{ inputs.triplet }}" --expected "${{ inputs.seed_abi }}" "--matched-key=$env:SEED_MATCHED_KEY"
     - uses: actions/upload-artifact@v6
       if: always()
       with:
