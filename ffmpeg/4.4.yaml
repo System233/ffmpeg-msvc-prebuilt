@@ -44,4 +44,5 @@ patches:
   - 4.x/0052-svtav1-3.x-compat-4.4.7.patch
   - 4.x/0001-fix-iconv-link.patch
   - 4.x/0054-fix-vulkan-msvc.patch
+  - 4.x/0055-vulkan-dynamic-loader.patch
 
