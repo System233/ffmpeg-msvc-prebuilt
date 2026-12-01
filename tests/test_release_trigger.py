@@ -247,6 +247,33 @@ class TriggerTests(unittest.TestCase):
             prior.assert_not_called()
             upstream.assert_called_once()
 
+    def test_branch_single_version_dispatch_is_validation_only(self):
+        env = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/ci/test",
+               "GITHUB_WORKFLOW": "Build Release", "GITHUB_SHA": SHA, "TARGET_VERSION": "4.4.8",
+               "VALIDATION_ONLY": "true", "SKIP_PUBLISH": "true"}
+        payload = {"inputs": {"yaml": "4.4.8", "dry_run": "true"}}
+        with (patch.object(trigger, "git", return_value=SHA) as checkout,
+              patch.object(subprocess, "run") as run,
+              patch.object(trigger, "prior_source_pin") as prior,
+              patch.object(trigger, "write_publication_tag") as write):
+            selected = trigger.build_gate(payload, env)
+            self.assertEqual("false", selected["production"])
+            self.assertEqual("4.4.8", selected["version"])
+            for change in ({"VALIDATION_ONLY": "false"}, {"SKIP_PUBLISH": "false"},
+                           {"GITHUB_REF": "refs/tags/test"}, {"GITHUB_EVENT_NAME": "push"},
+                           {"AUTOMATIC": SHA}, {"TARGET_VERSION": "9.1"},
+                           {"TARGET_ARCH": "x64-windows"}, {"TARGET_LICENSE": "lgpl"}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    trigger.build_gate(payload, dict(env, **change))
+            with self.assertRaisesRegex(ValueError, "Validation scope differs"):
+                trigger.build_gate({"inputs": {"yaml": "4.4.8", "dry_run": "false"}}, env)
+            checkout.return_value = "b"*40
+            with self.assertRaisesRegex(ValueError, "Checkout differs"):
+                trigger.build_gate(payload, env)
+            run.assert_not_called()
+            prior.assert_not_called()
+            write.assert_not_called()
+
     def test_automatic_master_defers_source_lookup_until_native_abi_scan(self):
         env={"GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch",
              "TARGET_VERSION":"master","GITHUB_SHA":SHA,"AUTOMATIC":SHA,"GITHUB_WORKFLOW":"Build All"}

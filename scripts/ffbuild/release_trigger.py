@@ -216,8 +216,8 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
         raise ValueError("Unknown validation target architecture")
     if target_license and target_license not in axes["LICENSES"]:
         raise ValueError("Unknown validation target license")
-    manual_validation = (caller == "Build Release" and event_name == "workflow_dispatch" and ref == "refs/heads/main"
-                         and validation and skip)
+    manual_validation = (caller == "Build Release" and event_name == "workflow_dispatch"
+                         and ref.startswith("refs/heads/") and validation and skip)
     maintenance = caller == "Build All" and event_name in ("push", "workflow_dispatch")
     master_entry = caller == "Build Master" and event_name in ("workflow_dispatch", "schedule")
     release_entry = caller == "Build Release" and event_name == "workflow_dispatch"
@@ -255,7 +255,7 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
                 raise ValueError("Not a maintained Build All validation target")
             if environ.get("SKIP_RELEASE", "").lower() == "true":
                 raise ValueError("Build All validation requires complete packaging checks")
-        else:
+        elif production or ref == "refs/heads/main":
             subprocess.run(["git", "merge-base", "--is-ancestor", actual, "origin/main"], check=True)
     elif not validation or not skip:
         raise ValueError("Only explicit main dispatch or scheduled Master may publish")
