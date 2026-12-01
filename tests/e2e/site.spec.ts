@@ -267,7 +267,9 @@ test("mobile navigation, release filters and legacy URLs", async ({ page }) => {
   await page.getByRole("link", { name: "All versions", exact: true }).click();
   await page.getByRole("searchbox").fill(stable.upstream);
   await expect(
-    page.getByRole("link", { name: new RegExp("FFmpeg " + stable.upstream) }),
+    page.locator(
+      '.release-row-target[href$="/releases/' + stable.upstream + '/"]',
+    ),
   ).toBeVisible();
   if (legacy) await page.goto("./en/releases/" + legacyId(legacy) + ".html");
   else await page.goto("./releases/" + stable.upstream + "/");
@@ -1049,6 +1051,13 @@ test("warning icons display one local explanation without changing selection", a
       e.channel === "release" &&
       Object.values(e.variants).some((v) => v.note),
   )!;
+  // Version detail renders the newest build for that upstream version.
+  // Depending on catalog history, the newest build may itself carry the notice.
+  const latestForOldVersion = entries.find(
+    (e) => e.channel === "release" && e.upstream === old.upstream,
+  );
+  const latestHasWarning = !!latestForOldVersion &&
+    Object.values(latestForOldVersion.variants).some((v) => v.note);
   const pop = page.locator(".version-warning-popover");
   for (const lang of ["en", "zh"]) {
     for (const width of [320, 390, 1280]) {
@@ -1125,18 +1134,32 @@ test("warning icons display one local explanation without changing selection", a
       await assertNotice(listUrl);
       await page.keyboard.press("Escape");
       await page.goto(
+        "./" + (lang === "zh" ? "zh/" : "") + "build/" + old.tag + "/",
+      );
+      await expect(
+        page.locator(".build-section > .variant-notice .notice-icon"),
+      ).toBeVisible();
+      await page.goto(
         "./" + (lang === "zh" ? "zh/" : "") + "releases/" + old.upstream + "/",
       );
       const majorUrl = page.url();
       await expect(page.locator(".meta-line .version-warning")).toHaveCount(0);
-      await expect(
-        page.locator(".build-section > .variant-notice .notice-icon"),
-      ).toBeVisible();
+      const currentNotice = page.locator(
+        ".build-section > .variant-notice .notice-icon",
+      );
+      if (latestHasWarning) await expect(currentNotice).toBeVisible();
+      else await expect(currentNotice).toHaveCount(0);
       await expect(page.locator(".page-head .version-warning")).toHaveCount(0);
-      const warningHistory = page.locator("#history .version-warning");
-      if (await warningHistory.count()) {
-        await warningHistory.first().click();
+      const warningHistory = page
+        .locator("#builds .release-row")
+        .filter({ hasText: old.tag })
+        .locator(".version-warning");
+      if (old.tag !== latestForOldVersion?.tag) {
+        await expect(warningHistory).toHaveCount(1);
+        await warningHistory.click();
         await assertNotice(majorUrl);
+      } else {
+        await expect(warningHistory).toHaveCount(0);
       }
     }
   }
@@ -1506,16 +1529,15 @@ test("catalog search exposes every stable release instead of folded representati
       await search.fill(q);
       await expect(rows).toHaveCount(expected.length);
       for (const entry of expected) {
+        const expectedPath = new URL(
+          "releases/" + entry.upstream + "/",
+          baseURL,
+        ).pathname;
         await expect(
-          rows.locator(".release-row-target").filter({
-            hasText: new RegExp(
-              "^FFmpeg " + entry.upstream.replace(/\./g, "\\.") + "$",
-            ),
-          }),
-        ).toHaveAttribute(
-          "href",
-          new URL("releases/" + entry.upstream + "/", baseURL).pathname,
-        );
+          rows.locator(
+            '.release-row-target[href="' + expectedPath + '"]',
+          ),
+        ).toHaveAttribute("href", expectedPath);
       }
     }
   }
