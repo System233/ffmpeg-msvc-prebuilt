@@ -308,7 +308,10 @@ class DatedPublication(unittest.TestCase):
                 if endpoint == f"repos/{repo}/releases/{release_id}":
                     if "--method" in args:
                         self.assertEqual("PATCH", args[args.index("--method")+1])
-                        self.assertEqual({"draft": False}, json.loads(kwargs["input"]))
+                        fields = json.loads(kwargs["input"])
+                        self.assertEqual(False, fields["draft"])
+                        self.assertEqual(False, fields["prerelease"])
+                        self.assertIn("**Source:**", fields["body"])
                         self.assertEqual({file.name}, set(remote))
                         state["draft"] = False
                     return response(release())
@@ -498,9 +501,112 @@ class DatedPublication(unittest.TestCase):
                     publication._release_assets(tag, [file], upstream_version="9.1", strict_batch=True))
                 create.assert_not_called()
                 upload.assert_not_called()
-                finish.assert_called_once_with(42, tag, snapshot=False)
+                finish.assert_called_once()
+                self.assertEqual((42, tag), finish.call_args.args)
+                self.assertFalse(finish.call_args.kwargs["snapshot"])
+                self.assertIn("**Source:**", finish.call_args.kwargs["notes"])
                 self.assertEqual(2, lookup.call_count)
                 self.assertEqual((42, tag), lookup.call_args.args)
+
+    def test_verified_release_publishes_real_download_matrix_then_updates_latest(self):
+        from types import SimpleNamespace
+        from ffbuild import publication
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "ffmpeg-9.1_x64-windows-static-lgpl-261203.zip"
+            file.write_bytes(b"verified-package")
+            tag, commit, batch = "ffmpeg-9.1-261203", "a"*40, "b"*64
+            record = {
+                "triplet": "x64-windows", "linkage": "static", "license": "lgpl",
+                "version": "9.1", "assets": {"binary": {
+                    "file": file.name, "size": file.stat().st_size,
+                    "digest": "sha256:" + hashlib.sha256(file.read_bytes()).hexdigest(),
+                }},
+            }
+            draft = {"id": 42, "tag_name": tag, "draft": True, "prerelease": False}
+            public = dict(draft, draft=False)
+            remote = {file.name: {
+                "name": file.name, "size": file.stat().st_size,
+                "digest": "sha256:" + hashlib.sha256(file.read_bytes()).hexdigest(),
+                "browser_download_url": "https://github.com/test/repo/releases/download/" + tag + "/" + file.name,
+            }}
+            with (
+                patch.dict(os.environ, {"GITHUB_REPOSITORY": "test/repo", "GITHUB_RUN_ID": "123",
+                                        "GITHUB_RUN_ATTEMPT": "1"}),
+                patch.object(publication, "_release_api", return_value=None),
+                patch.object(publication, "_create_draft", return_value=draft),
+                patch.object(publication, "_release_asset_list", side_effect=[{}, remote, remote]),
+                patch.object(publication, "_upload_release_asset") as upload,
+                patch.object(publication, "_publish_draft") as publish_draft,
+                patch.object(publication, "_release_by_id", return_value=public),
+                patch.object(publication, "_reconcile_latest_release", return_value=tag) as latest,
+            ):
+                result = publication._release_assets(
+                    tag, [file], upstream_version="9.1", strict_batch=True,
+                    records=[record], target_commitish=commit, batch=batch,
+                    write_tag=lambda: None,
+                )
+            self.assertEqual({file.name: remote[file.name]["browser_download_url"]}, result)
+            upload.assert_called_once()
+            notes = publish_draft.call_args.kwargs["notes"]
+            self.assertIn("| Architecture | License | Static | Shared | Debug Add-on | Develop |", notes)
+            self.assertIn("[" + f"Download ({file.stat().st_size} B)" + "](" + remote[file.name]["browser_download_url"] + ")", notes)
+            self.assertNotIn("Pending", notes)
+            latest.assert_called_once_with(tag, snapshot=False)
+
+    def test_latest_release_orders_semver_before_build_date_and_revision(self):
+        from ffbuild.publication import _stable_release_order
+        tags = [
+            "ffmpeg-4.4.8-261203",
+            "ffmpeg-9.1-261201",
+            "ffmpeg-9.1-261202R2",
+            "ffmpeg-9.1-261202R10",
+            "ffmpeg-8.1.3-261203",
+            "ffmpeg-9.0.2",
+        ]
+        ordered = sorted(({"tag_name": tag} for tag in tags), key=_stable_release_order)
+        self.assertEqual(tags[3], ordered[-1]["tag_name"])
+        self.assertEqual("ffmpeg-9.1-261202R2", ordered[-2]["tag_name"])
+        self.assertGreater(_stable_release_order({"tag_name": "ffmpeg-9.1-261201"}),
+                           _stable_release_order({"tag_name": "ffmpeg-8.1.3-261203"}))
+        for invalid in ("ffmpeg-master-261203", "ffmpeg-9.1-dev-123-gabcdef0",
+                        "ffmpeg-9.1-261201R1", "other-9.2"):
+            with self.subTest(tag=invalid), self.assertRaises(ValueError):
+                _stable_release_order({"tag_name": invalid})
+
+    def test_latest_release_reconciliation_excludes_drafts_and_prereleases(self):
+        from types import SimpleNamespace
+        from ffbuild import publication
+        releases = [
+            {"id": 1, "tag_name": "ffmpeg-9.1-261201", "draft": False, "prerelease": False},
+            {"id": 2, "tag_name": "ffmpeg-4.4.8-261203", "draft": False, "prerelease": False},
+            {"id": 3, "tag_name": "ffmpeg-99.0-261203", "draft": True, "prerelease": False},
+            {"id": 4, "tag_name": "ffmpeg-master-261203", "draft": False, "prerelease": True},
+        ]
+        calls = []
+        def run(args, **kwargs):
+            calls.append((args, kwargs))
+            if "--paginate" in args:
+                return SimpleNamespace(returncode=0, stdout=json.dumps([releases]), stderr="")
+            fields = json.loads(kwargs["input"])
+            self.assertEqual({"make_latest": "true"}, fields)
+            return SimpleNamespace(returncode=0, stdout=json.dumps(releases[0]), stderr="")
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "test/repo"}), patch.object(publication.subprocess, "run", side_effect=run):
+            self.assertEqual("ffmpeg-9.1-261201",
+                             publication._reconcile_latest_release("ffmpeg-master-261203", snapshot=True))
+        self.assertEqual(2, len(calls))
+        self.assertIn("releases/1", calls[1][0][2])
+
+    def test_publishing_a_snapshot_explicitly_preserves_prerelease(self):
+        from types import SimpleNamespace
+        from ffbuild import publication
+        def run(args, **kwargs):
+            fields = json.loads(kwargs["input"])
+            self.assertEqual({"draft": False, "prerelease": True, "body": "matrix",
+                              "make_latest": "false"}, fields)
+            return SimpleNamespace(stdout=json.dumps({"id": 42, "tag_name": "ffmpeg-master-261203",
+                "draft": False, "prerelease": True}), returncode=0, stderr="")
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "test/repo"}), patch.object(publication.subprocess, "run", side_effect=run):
+            publication._publish_draft(42, "ffmpeg-master-261203", snapshot=True, notes="matrix")
 
     def test_complete_standard_matrix_has_24_unique_zip_names(self):
         files = set()

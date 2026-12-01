@@ -59,6 +59,56 @@ def _release_api(tag: str) -> dict | None:
     return parsed
 
 
+def _stable_release_order(release: dict) -> tuple[tuple[int, ...], str, int, str]:
+    """Order public stable releases by FFmpeg version, then same-version batch."""
+    tag = release.get("tag_name")
+    if not isinstance(tag, str):
+        raise ValueError("Release has no tag")
+    match = re.fullmatch(r"ffmpeg-(\d+(?:\.\d+){1,2})(?:-(\d{6})(?:R([2-9]|[1-9][0-9]+))?|-r([1-9][0-9]*))?", tag)
+    if not match:
+        raise ValueError(f"Release is not a stable version tag: {tag}")
+    version = tuple(int(part) for part in match[1].split("."))
+    version = version + (0,) * (3 - len(version))
+    day = match[2] or "000000"
+    revision = int(match[3] or match[4] or 0)
+    return version, day, revision, tag
+
+
+def _reconcile_latest_release(tag: str, *, snapshot: bool) -> str | None:
+    """Make GitHub's Latest marker follow the highest published stable FFmpeg version."""
+    repo = os.environ["GITHUB_REPOSITORY"]
+    listed = subprocess.run(
+        ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"],
+        capture_output=True, text=True, check=True,
+    )
+    pages = json.loads(listed.stdout)
+    if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+        raise ValueError("Invalid GitHub Release listing while selecting Latest")
+    stable = []
+    for release in (item for page in pages for item in page):
+        if not isinstance(release, dict) or type(release.get("id")) is not int:
+            raise ValueError("Malformed GitHub Release while selecting Latest")
+        if release.get("draft") is not False or release.get("prerelease") is not False:
+            continue
+        try:
+            order = _stable_release_order(release)
+        except ValueError:
+            # Old snapshot/dev tags are never eligible for Latest.
+            continue
+        stable.append((order, release))
+    if not stable:
+        raise ValueError("No published stable FFmpeg Release is available for Latest")
+    winner = max(stable, key=lambda item: item[0])[1]
+    result = _release_write(f"repos/{repo}/releases/{winner['id']}", "PATCH",
+                            {"make_latest": "true"})
+    if (result.get("id") != winner["id"] or result.get("tag_name") != winner["tag_name"]
+            or result.get("draft") is not False or result.get("prerelease") is not False):
+        raise ValueError("GitHub did not confirm the selected stable Latest Release")
+    if snapshot and winner["tag_name"] == tag:
+        raise ValueError("A snapshot was incorrectly selected as Latest")
+    return winner["tag_name"]
+
+
 def _release_write(endpoint: str, method: str, fields: dict) -> dict:
     """Use the REST response directly, including the identity of a new draft."""
     result = subprocess.run(
@@ -101,8 +151,11 @@ def _create_draft(tag: str, title: str, notes: str, *, snapshot: bool,
                   target_commitish: str | None = None, batch: str | None = None) -> dict:
     """Create a transient upload session, never a build placeholder."""
     repo = os.environ["GITHUB_REPOSITORY"]
+    snapshot_tag = tag.startswith("ffmpeg-master-") or "-g" in tag or "-dev-" in tag
+    if snapshot != snapshot_tag:
+        raise ValueError("Snapshot tag and prerelease state must agree")
     fields = {"tag_name": tag, "name": title, "body": notes,
-              "draft": True, "prerelease": snapshot}
+              "draft": True, "prerelease": bool(snapshot)}
     if target_commitish is None:
         # Legacy callers must use a pre-existing tag.
         result = subprocess.run(
@@ -151,7 +204,7 @@ def _upload_release_asset(release_id: int, file: Path) -> None:
 
 def _publish_draft(release_id: int, tag: str, *, snapshot: bool, notes: str | None = None) -> None:
     repo = os.environ["GITHUB_REPOSITORY"]
-    fields = {"draft": False}
+    fields = {"draft": False, "prerelease": bool(snapshot)}
     if notes is not None:
         fields["body"] = notes
     if snapshot:
@@ -294,10 +347,21 @@ def _release_assets(tag: str, files: list[Path], *, upstream_version: str,
             # No public tag is written until the complete remote batch is verified.
             if write_tag is not None:
                 write_tag()
-            if batch is not None:
-                _publish_draft(release["id"], tag, snapshot=snapshot, notes=notes)
+            final_urls = _download_urls(final, wanted)
+            from .messages import release_message
+            final_title, final_notes = release_message(
+                tag, upstream_version, snapshot=snapshot, records=records,
+                asset_urls=final_urls, repo=os.environ.get("GITHUB_REPOSITORY", ""),
+                run_id=os.environ.get("GITHUB_RUN_ID", ""),
+                attempt=os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+            )
+            if final_title != title and title:
+                raise ValueError("Release title changed while finalizing the verified download matrix")
+            if release["draft"]:
+                _publish_draft(release["id"], tag, snapshot=snapshot, notes=final_notes)
             else:
-                _publish_draft(release["id"], tag, snapshot=snapshot)
+                _release_write(f"repos/{repo}/releases/{release['id']}", "PATCH",
+                               {"body": final_notes, "prerelease": bool(snapshot)})
         elif snapshot and not strict_batch:
             _run("gh", "release", "edit", tag, *flags)
         if strict_batch:
@@ -306,6 +370,8 @@ def _release_assets(tag: str, files: list[Path], *, upstream_version: str,
             urls = _download_urls(final, wanted)
             for file in files:
                 _confirm_asset(tag, file, final[file.name], verified=verified[file.name])
+            if records is not None:
+                _reconcile_latest_release(tag, snapshot=snapshot)
             return urls
     except BaseException:
         # A failed POST may still have created the staging session. Recover its

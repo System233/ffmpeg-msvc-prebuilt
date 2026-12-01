@@ -12,8 +12,8 @@ PROPOSAL_END = "<!-- ffbuild-proposal:end -->"
 
 
 def release_message(tag: str, version: str, *, snapshot: bool = False,
-                    records: list[dict] | None = None, repo: str = "",
-                    run_id: str = "", attempt: str = "") -> tuple[str, str]:
+                    records: list[dict] | None = None, asset_urls: dict[str, str] | None = None,
+                    repo: str = "", run_id: str = "", attempt: str = "") -> tuple[str, str]:
     from .release_trigger import parse_tag
     version = normalize_version(version)
     title = f"FFmpeg {version} (MSVC Prebuilt)"
@@ -28,24 +28,50 @@ def release_message(tag: str, version: str, *, snapshot: bool = False,
         title += " — " + day + (" " + rev[0] if rev else "")
     downloads = ""
     if records:
-        arch = {r["triplet"].removesuffix("-windows") for r in records}
-        licenses = {r["license"].upper() for r in records}
-        linkages = {r["linkage"] for r in records}
-        packages = []
-        if "static" in linkages:
-            packages.append("| Static | Standalone FFmpeg executables |")
-        if "shared" in linkages:
-            packages.append("| Shared | Executables, DLLs and release SDK |")
-        if any("debug" in r.get("assets", {}) for r in records):
-            packages.append("| Debug Add-on | Debug libraries and Release/Debug PDBs; extract over matching Shared Binary |")
-        if any("develop" in r.get("assets", {}) for r in records):
-            packages.append("| Develop | Release SDK, debug libraries and symbols |")
-        architectures = ", ".join(a.upper() if a.startswith("arm") else a
-                                  for a in ("x86", "x64", "arm", "arm64") if a in arch)
-        downloads = "\n".join([
-            "", "## Downloads", "", "| Package | Contents |", "| --- | --- |", *packages,
-            "", f"**Architectures:** {architectures}",
-            "**Licenses:** " + " / ".join(l for l in ("LGPL", "GPL") if l in licenses),
+        arch_order = ("x86", "x64", "arm", "arm64")
+        licenses_order = ("lgpl", "gpl", "nonfree")
+        architectures = sorted({r["triplet"].removesuffix("-windows") for r in records},
+                               key=arch_order.index)
+        licenses = sorted({r["license"] for r in records}, key=licenses_order.index)
+        slots = {(r["triplet"].removesuffix("-windows"), r["license"], r["linkage"]): r
+                 for r in records}
+        labels = {"binary": "Download", "debug": "Download", "develop": "Download"}
+
+        def cell(record: dict | None, kind: str) -> str:
+            if record is None or kind not in record.get("assets", {}):
+                return "—"
+            asset = record["assets"][kind]
+            filename = asset["file"]
+            url = (asset_urls or {}).get(filename)
+            if asset_urls is not None and not url:
+                raise ValueError(f"Missing verified Release URL for {filename}")
+            if not url:
+                return "Pending"
+            size = asset.get("size")
+            if type(size) is int and size > 0:
+                readable = (f"{size} B" if size < 1024 else
+                            f"{size / 1024:.1f} KiB" if size < 1048576 else
+                            f"{size / 1048576:.1f} MiB")
+                label = labels[kind] + f" ({readable})"
+            else:
+                label = labels[kind]
+            return f"[{label}]({url})"
+
+        lines = ["", "## Downloads", "",
+                 "| Architecture | License | Static | Shared | Debug Add-on | Develop |",
+                 "| --- | --- | --- | --- | --- | --- |"]
+        for arch in architectures:
+            for license_ in licenses:
+                static = slots.get((arch, license_, "static"))
+                shared = slots.get((arch, license_, "shared"))
+                if static is None and shared is None:
+                    continue
+                lines.append("| " + " | ".join((
+                    arch.upper(), license_.upper(),
+                    cell(static, "binary"), cell(shared, "binary"),
+                    cell(shared, "debug"), cell(shared, "develop"),
+                )) + " |")
+        downloads = "\n".join(lines + [
             "", "License notices and an SPDX SBOM are included in each archive.",
             "", "## Source and build", "",
         ])
