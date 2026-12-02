@@ -22,10 +22,36 @@ test("legacy English URL redirects preserving query and fragment", async ({
 }) => {
   await page.goto("./en/?arch=x64#download");
   await expect(page).toHaveURL(baseURL + "?arch=x64#download");
-  await page.getByRole("link", { name: "中文", exact: true }).click();
+  await page.locator(".language-menu summary").click();
+  await page.getByRole("link", { name: "简体中文", exact: true }).click();
   await expect(page).toHaveURL(baseURL + "zh/?arch=x64#download");
   await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
-  await page.getByRole("link", { name: "EN", exact: true }).click();
+  await page.locator(".language-menu summary").click();
+  await page.getByRole("link", { name: "English", exact: true }).click();
   await expect(page).toHaveURL(baseURL + "?arch=x64#download");
   await expect(page.locator("html")).toHaveAttribute("lang", "en");
+});
+
+test("FAQ content and answers follow client-side language switches", async ({
+  page,
+  baseURL,
+}) => {
+  await page.goto("./?arch=arm64#faq");
+  const question = page.locator(".home-faq .faq-item summary").first();
+  const answer = page.locator(".home-faq .faq-answer").first();
+  await expect(question).toContainText("Which FFmpeg version should I choose?");
+  await expect(answer).toContainText("For a new installation");
+
+  await page.locator(".language-menu summary").click();
+  await page.getByRole("link", { name: "简体中文", exact: true }).click();
+  await expect(page).toHaveURL(baseURL + "zh/?arch=arm64#faq");
+  await expect(question).toContainText("如何选择 FFmpeg 版本？");
+  await expect(answer).toContainText("首次使用建议");
+  await expect(answer).not.toContainText("For a new installation");
+
+  await page.locator(".language-menu summary").click();
+  await page.getByRole("link", { name: "English", exact: true }).click();
+  await expect(page).toHaveURL(baseURL + "?arch=arm64#faq");
+  await expect(question).toContainText("Which FFmpeg version should I choose?");
+  await expect(answer).toContainText("For a new installation");
 });

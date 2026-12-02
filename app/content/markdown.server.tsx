@@ -5,6 +5,7 @@ import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { HighlightedCode } from "../components/HighlightedCode";
 import { localized } from "../i18n/routing";
+import { t } from "../i18n";
 import type { Language } from "../i18n";
 function LocalizedMarkdown({
   lang,
@@ -99,6 +100,14 @@ export function loadDocument(lang: Language, name: string) {
       lang={lang}
       markdown={markdown}
       components={{
+        pre: ({ children }) => (
+          <div className="doc-code">
+            <button type="button" className="doc-copy" data-code-copy="">
+              {t(lang, "doc.copyCode")}
+            </button>
+            <pre>{children}</pre>
+          </div>
+        ),
         h2: ({ node, children }) => (
           <h2 id={id(node?.position?.start.line)}>{children}</h2>
         ),

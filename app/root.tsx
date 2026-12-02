@@ -10,7 +10,7 @@ import {
 import { useEffect, useState, type ReactNode } from "react";
 import { ErrorPage, type ErrorTheme } from "./components/ErrorPage";
 import { pathLanguage, stripLanguage, localized } from "./i18n/routing";
-import { locale } from "./i18n";
+import { locale, languageRegistry, languages } from "./i18n";
 import { type Language } from "./i18n";
 import "./styles.css";
 const themeInit =
@@ -29,8 +29,14 @@ export function Layout({ children }: { children: ReactNode }) {
         <script dangerouslySetInnerHTML={{ __html: themeInit }} />
         <link rel="icon" href={base + "favicon.svg"} />
         <link rel="canonical" href={site + localized(lang, path)} />
-        <link rel="alternate" hrefLang="en" href={site + path} />
-        <link rel="alternate" hrefLang="zh-CN" href={site + "/zh" + path} />
+        {languages.map((code) => (
+          <link
+            key={code}
+            rel="alternate"
+            hrefLang={languageRegistry[code].locale}
+            href={site + localized(code, path)}
+          />
+        ))}
         <link rel="alternate" hrefLang="x-default" href={site + path} />
         <Meta />
         <Links />

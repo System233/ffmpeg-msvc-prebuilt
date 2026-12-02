@@ -1,12 +1,19 @@
 import { VersionWarningNotice } from "../components/VersionWarning";
 import { Tooltip } from "@base-ui/react/tooltip";
 import { SiteHistory } from "../lib/site-history";
-import { Outlet, NavLink, useParams, useLocation, Link } from "react-router";
-import { Github, Menu, Monitor, Sun, Moon, Check } from "lucide-react";
+import { Outlet, useParams, useLocation, Link } from "react-router";
+import {
+  Github,
+  Menu,
+  Monitor,
+  Sun,
+  Moon,
+  Check,
+  Languages,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { stripLanguage } from "../i18n/routing";
-import { alternateLanguage } from "../i18n";
-import { language, t } from "../i18n";
+import { language, languageRegistry, languages, t } from "../i18n";
 import { localized } from "../i18n/routing";
 type Theme = "system" | "light" | "dark";
 export default function Site() {
@@ -15,6 +22,9 @@ export default function Site() {
   const [theme, setTheme] = useState<Theme>("system"),
     [open, setOpen] = useState(false);
   const menu = useRef<HTMLDetailsElement>(null);
+  const languageMenu = useRef<HTMLDetailsElement>(null);
+  const navigation = useRef<HTMLElement>(null);
+  const menuButton = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     try {
       const s = localStorage.getItem("theme");
@@ -24,11 +34,19 @@ export default function Site() {
   useEffect(() => {
     setOpen(false);
     if (menu.current) menu.current.open = false;
+    if (languageMenu.current) languageMenu.current.open = false;
   }, [pathname]);
   useEffect(() => {
     function dismiss(e: PointerEvent) {
       if (menu.current && !menu.current.contains(e.target as Node))
         menu.current.open = false;
+      if (
+        languageMenu.current &&
+        !languageMenu.current.contains(e.target as Node)
+      )
+        languageMenu.current.open = false;
+      if (navigation.current && !navigation.current.contains(e.target as Node))
+        setOpen(false);
     }
     function escape(e: KeyboardEvent) {
       if (e.key === "Escape") {
@@ -36,6 +54,12 @@ export default function Site() {
           menu.current.open = false;
           menu.current.querySelector("summary")?.focus();
         }
+        if (languageMenu.current?.open) {
+          languageMenu.current.open = false;
+          languageMenu.current.querySelector("summary")?.focus();
+        }
+        if (document.activeElement?.closest(".nav-links"))
+          menuButton.current?.focus();
         setOpen(false);
       }
     }
@@ -70,7 +94,6 @@ export default function Site() {
     /^\/(guide|integration|packages|licenses|reference|self-build|history)(?:\/|$)/.test(
       route,
     );
-  const alternate = alternateLanguage(lang);
   const nav = [
     ["/", t(lang, "common.download"), route === "/"],
     ["/releases/", t(lang, "nav.releases"), isRelease],
@@ -98,14 +121,18 @@ export default function Site() {
             FFmpeg <span>MSVC</span>
           </Link>
           <button
+            ref={menuButton}
             className="icon-button mobile-menu"
             aria-label={t(lang, "nav.menu")}
             aria-expanded={open}
+            aria-controls="site-navigation"
             onClick={() => setOpen(!open)}
           >
             <Menu size={20} />
           </button>
           <nav
+            ref={navigation}
+            id="site-navigation"
             className={open ? "nav-links open" : "nav-links"}
             aria-label={t(lang, "nav.main")}
           >
@@ -115,18 +142,49 @@ export default function Site() {
                 className={active ? "active" : undefined}
                 aria-current={active ? "page" : undefined}
                 to={localized(lang, path)}
+                onClick={() => setOpen(false)}
               >
                 {label}
               </Link>
             ))}
+            <a
+              className="nav-github"
+              href={import.meta.env.VITE_GITHUB_REPO_URL}
+            >
+              GitHub
+            </a>
           </nav>
           <div className="nav-actions">
-            <Link
-              to={localized(alternate, route) + search + hash}
-              className="small-link"
-            >
-              {t(lang, "nav.languageSwitch")}
-            </Link>
+            <details ref={languageMenu} className="language-menu">
+              <summary
+                className="language-trigger"
+                aria-label={
+                  t(lang, "nav.languageSwitch") +
+                  ": " +
+                  languageRegistry[lang].name
+                }
+              >
+                <Languages size={18} aria-hidden="true" />
+                <span>{languageRegistry[lang].name}</span>
+              </summary>
+              <div className="language-options">
+                {languages.map((code) => (
+                  <Link
+                    key={code}
+                    lang={languageRegistry[code].locale}
+                    to={localized(code, route) + search + hash}
+                    aria-current={lang === code ? "true" : undefined}
+                    onClick={() => {
+                      if (languageMenu.current)
+                        languageMenu.current.open = false;
+                    }}
+                  >
+                    <span>{languageRegistry[code].name}</span>
+                    {lang === code && <Check size={16} aria-hidden="true" />}
+                  </Link>
+                ))}
+              </div>
+            </details>
             <details ref={menu} className="theme-menu">
               <summary
                 className="icon-button"
@@ -154,7 +212,7 @@ export default function Site() {
             </details>
             <a
               aria-label="GitHub"
-              className="icon-button"
+              className="icon-button header-github"
               href={import.meta.env.VITE_GITHUB_REPO_URL}
             >
               <Github size={20} />

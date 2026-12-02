@@ -1,6 +1,6 @@
 import { ArrowLeft, ArrowRight, Github } from "lucide-react";
 import { localized } from "../i18n/routing";
-import { alternateLanguage, t, type Language } from "../i18n";
+import { languageRegistry, languages, t, type Language } from "../i18n";
 
 export type ErrorTheme = "system" | "light" | "dark";
 
@@ -22,7 +22,6 @@ export function ErrorPage({
   onThemeChange?: (theme: ErrorTheme) => void;
 }) {
   const href = (path: string) => base + localized(lang, "/" + path).slice(1);
-  const alternate = alternateLanguage(lang);
   const mainId = "error-main-" + lang;
   return (
     <div className="error-page">
@@ -35,21 +34,35 @@ export function ErrorPage({
             FFmpeg <span>MSVC</span>
           </a>
           <div className="nav-actions">
-            <a
-              className="small-link"
-              href={base + localized(alternate, "/").slice(1)}
-              data-error-language-switch={alternate}
-              onClick={
+            <select
+              className="error-language"
+              aria-label={t(lang, "nav.languageSwitch")}
+              data-error-language-select=""
+              value={onLanguageChange ? lang : undefined}
+              defaultValue={onLanguageChange ? undefined : lang}
+              onChange={
                 onLanguageChange
-                  ? (e) => {
-                      e.preventDefault();
-                      onLanguageChange(alternate);
-                    }
+                  ? (e) => onLanguageChange(e.target.value as Language)
                   : undefined
               }
             >
-              {t(lang, "nav.languageSwitch")}
-            </a>
+              {languages.map((code) => (
+                <option key={code} value={code}>
+                  {languageRegistry[code].name}
+                </option>
+              ))}
+            </select>
+            {!onLanguageChange && (
+              <noscript>
+                <span className="error-language-noscript">
+                  {languages.map((code) => (
+                    <a key={code} href={base + localized(code, "/").slice(1)}>
+                      {languageRegistry[code].name}
+                    </a>
+                  ))}
+                </span>
+              </noscript>
+            )}
             <select
               className="error-theme"
               aria-label={t(lang, "theme.label")}

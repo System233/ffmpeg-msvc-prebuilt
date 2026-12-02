@@ -1,9 +1,11 @@
 import hljs from "highlight.js/lib/core";
 import powershell from "highlight.js/lib/languages/powershell";
 import cmake from "highlight.js/lib/languages/cmake";
+import c from "highlight.js/lib/languages/c";
 
 hljs.registerLanguage("powershell", powershell);
 hljs.registerLanguage("cmake", cmake);
+hljs.registerLanguage("c", c);
 
 export function HighlightedCode({
   code,

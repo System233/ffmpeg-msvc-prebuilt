@@ -1,5 +1,8 @@
 import { loadFAQ } from "../content/markdown.server";
-import type { LoaderFunctionArgs } from "react-router";
+import type {
+  LoaderFunctionArgs,
+  ShouldRevalidateFunctionArgs,
+} from "react-router";
 import { VersionPicker } from "../components/VersionPicker";
 import { HomeFAQ } from "../components/HomeFAQ";
 import { useHydrated } from "../lib/hydration";
@@ -25,6 +28,16 @@ import { language, linkageLabel, t } from "../i18n";
 import { optionMeaning } from "../lib/option-copy";
 export function loader({ params }: LoaderFunctionArgs) {
   return { ...latest(), faq: loadFAQ(language(params.lang)) };
+}
+export function shouldRevalidate({
+  currentParams,
+  nextParams,
+  defaultShouldRevalidate,
+}: ShouldRevalidateFunctionArgs) {
+  return (
+    language(currentParams.lang) !== language(nextParams.lang) ||
+    defaultShouldRevalidate
+  );
 }
 export const meta = ({
   params,

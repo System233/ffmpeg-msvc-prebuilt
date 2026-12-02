@@ -72,7 +72,8 @@ test("home config is shareable and language switch preserves it", async ({
     "href",
     /arm64-windows/,
   );
-  await page.getByRole("link", { name: "中文", exact: true }).click();
+  await page.locator(".language-menu summary").click();
+  await page.getByRole("link", { name: "简体中文", exact: true }).click();
   await expect(page).toHaveURL(/\/zh\/\?arch=arm64/);
   await expect(page.locator("a.download-link").first()).toHaveAttribute(
     "href",

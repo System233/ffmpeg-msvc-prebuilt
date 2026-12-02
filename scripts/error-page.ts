@@ -1,20 +1,20 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ErrorPage } from "../app/components/ErrorPage";
-import { t } from "../app/i18n";
+import { t, languageRegistry, languages, defaultLanguage } from "../app/i18n";
 import { base, repo } from "./site-config";
 
 // Render the same recovery UI as the React error boundary, without a router
 // manifest or hydration payload. GitHub Pages serves it at arbitrary URLs.
 export function errorPage(stylesheets: string[]) {
-  const markup = ["en", "zh"]
+  const markup = languages
     .map((lang) =>
       renderToStaticMarkup(
         createElement(
           "div",
-          { "data-error-language": lang, hidden: lang === "zh" },
+          { "data-error-language": lang, hidden: lang !== defaultLanguage },
           createElement(ErrorPage, {
-            lang: lang === "zh" ? "zh" : "en",
+            lang,
             base,
             repo,
           }),
@@ -30,23 +30,23 @@ export function errorPage(stylesheets: string[]) {
       document.querySelectorAll("[data-error-theme]").forEach(n=>n.value=theme);
     }
     function setLanguage(lang){
-      document.documentElement.lang=lang==="zh"?"zh-CN":"en";
+      if(!Object.hasOwn(__LOCALES__,lang))lang=__DEFAULT__;
+      document.documentElement.lang=__LOCALES__[lang];
       document.title=__TITLES__[lang]+" | FFmpeg MSVC";
       document.querySelectorAll("[data-error-language]").forEach(n=>n.hidden=n.dataset.errorLanguage!==lang);
+      document.querySelectorAll("[data-error-language-select]").forEach(n=>n.value=lang);
     }
     let theme="system";
     try{const stored=localStorage.getItem("theme");if(stored==="light"||stored==="dark")theme=stored}catch{}
     setTheme(theme);
     const path=location.pathname.startsWith(base)?location.pathname.slice(base.length):"";
-    setLanguage(/^zh(?:\/|$)/.test(path)?"zh":"en");
-    document.addEventListener("click",e=>{
-      const link=e.target.closest("[data-error-language-switch]");
-      if(!link||e.button!==0||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;
-      e.preventDefault();
-      setLanguage(link.dataset.errorLanguageSwitch);
-      document.querySelector('[data-error-language="'+link.dataset.errorLanguageSwitch+'"] [data-error-language-switch]')?.focus();
-    });
+    setLanguage(path.split("/")[0]);
     document.addEventListener("change",e=>{
+      if(e.target.matches("[data-error-language-select]")){
+        setLanguage(e.target.value);
+        document.querySelector('[data-error-language="'+e.target.value+'"] [data-error-language-select]')?.focus();
+        return;
+      }
       if(!e.target.matches("[data-error-theme]"))return;
       const theme=e.target.value;
       setTheme(theme);
@@ -54,12 +54,22 @@ export function errorPage(stylesheets: string[]) {
     });
   })()`
     .replace("__BASE__", JSON.stringify(base).replace(/</g, "\\u003c"))
+    .replace("__DEFAULT__", JSON.stringify(defaultLanguage))
+    .replaceAll(
+      "__LOCALES__",
+      JSON.stringify(
+        Object.fromEntries(
+          languages.map((code) => [code, languageRegistry[code].locale]),
+        ),
+      ),
+    )
     .replace(
       "__TITLES__",
-      JSON.stringify({
-        en: t("en", "errorPage.pageNotFound"),
-        zh: t("zh", "errorPage.pageNotFound"),
-      }).replace(/</g, "\\u003c"),
+      JSON.stringify(
+        Object.fromEntries(
+          languages.map((code) => [code, t(code, "errorPage.pageNotFound")]),
+        ),
+      ).replace(/</g, "\\u003c"),
     );
   const links = stylesheets
     .map((href) =>

@@ -46,7 +46,8 @@ test("deep links and client-side navigation work under the deployment base", asy
   await expect(page.getByRole("heading", { name: "Snapshots" })).toBeVisible();
   await page.reload();
   await expect(page.getByRole("heading", { name: "Snapshots" })).toBeVisible();
-  await page.getByRole("link", { name: "中文", exact: true }).click();
+  await page.locator(".language-menu summary").click();
+  await page.getByRole("link", { name: "简体中文", exact: true }).click();
   await expect(page.getByRole("heading", { name: "快照版本" })).toBeVisible();
   expect(errors).toEqual([]);
 });
@@ -80,7 +81,8 @@ test("unprefixed docs and localized docs are genuine pages", async ({
   await expect(
     page.getByRole("heading", { name: "Guide", exact: true }),
   ).toBeVisible();
-  await page.getByRole("link", { name: "中文", exact: true }).click();
+  await page.locator(".language-menu summary").click();
+  await page.getByRole("link", { name: "简体中文", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "使用指南", exact: true }),
   ).toBeVisible();
@@ -1056,7 +1058,8 @@ test("warning icons display one local explanation without changing selection", a
   const latestForOldVersion = entries.find(
     (e) => e.channel === "release" && e.upstream === old.upstream,
   );
-  const latestHasWarning = !!latestForOldVersion &&
+  const latestHasWarning =
+    !!latestForOldVersion &&
     Object.values(latestForOldVersion.variants).some((v) => v.note);
   const pop = page.locator(".version-warning-popover");
   for (const lang of ["en", "zh"]) {
@@ -1534,9 +1537,7 @@ test("catalog search exposes every stable release instead of folded representati
           baseURL,
         ).pathname;
         await expect(
-          rows.locator(
-            '.release-row-target[href="' + expectedPath + '"]',
-          ),
+          rows.locator('.release-row-target[href="' + expectedPath + '"]'),
         ).toHaveAttribute("href", expectedPath);
       }
     }
@@ -1615,8 +1616,8 @@ test("static 404 has localized recovery navigation, themes and no missing assets
         "light",
       );
       await page
-        .getByRole("link", { name: lang === "zh" ? "EN" : "中文", exact: true })
-        .click();
+        .getByRole("combobox", { name: lang === "zh" ? "语言" : "Language" })
+        .selectOption(lang === "zh" ? "en" : "zh");
       await expect(
         page.getByRole("heading", {
           name: lang === "zh" ? "Page not found" : "页面不存在",
@@ -1665,7 +1666,7 @@ test("404 recovery works without JavaScript", async ({ browser, baseURL }) => {
       .click();
     await expect(page).toHaveURL(baseURL + "");
     await page.goto("./missing/");
-    await page.getByRole("link", { name: "中文", exact: true }).click();
+    await page.getByRole("link", { name: "简体中文", exact: true }).click();
     await expect(page).toHaveURL(baseURL + "zh/");
   } finally {
     await ctx.close();

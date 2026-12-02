@@ -3,7 +3,11 @@ import zh from "./messages/zh";
 import { locale, type Language } from "./config";
 export * from "./config";
 export type { MessageKey };
-const messages = { en, zh };
+// Every registered language must provide the complete message contract.
+export const messages = { en, zh } satisfies Record<
+  Language,
+  Record<MessageKey, string>
+>;
 type Slots<S extends string> = S extends `${string}{${infer P}}${infer Rest}`
   ? P | Slots<Rest>
   : never;

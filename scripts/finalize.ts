@@ -9,8 +9,8 @@ import {
 import { resolve } from "node:path";
 import { base, siteUrl } from "./site-config";
 import { enumerateRoutes, enumerateLocalizedPages } from "./static-routes";
-import { localized } from "../app/i18n/routing";
-import { t } from "../app/i18n";
+import { localized, pathLanguage } from "../app/i18n/routing";
+import { t, languages } from "../app/i18n";
 import { errorPage } from "./error-page";
 import {
   legacyId,
@@ -90,12 +90,12 @@ function redirect(oldPath: string, newPath: string, script = "") {
       base +
       newPath.slice(1) +
       '">' +
-      t(newPath.startsWith("/zh/") ? "zh" : "en", "common.continue") +
+      t(pathLanguage(newPath), "common.continue") +
       "</a></html>",
   );
 }
 for (const p of paths) redirect("/en" + p + "index.html", p);
-for (const l of ["en", "zh"]) {
+for (const l of languages) {
   for (const p of paths.filter((p) => p !== "/" && !p.startsWith("/build/")))
     redirect("/" + l + p.slice(0, -1) + ".html", localized(l, p));
   for (const [key, s] of Object.entries(shards)) {

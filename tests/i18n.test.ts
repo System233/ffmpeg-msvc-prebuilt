@@ -1,8 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
 import en, { type MessageKey } from "../app/i18n/messages/en";
-import zh from "../app/i18n/messages/zh";
-import { t, countLabel, languages } from "../app/i18n";
+import { t, countLabel, languages, messages } from "../app/i18n";
 import { localized, pathLanguage, stripLanguage } from "../app/i18n/routing";
 import { loadFAQ, loadDocument } from "../app/content/markdown.server";
 import {
@@ -12,13 +11,20 @@ import {
 import { base } from "../scripts/site-config";
 
 describe("translation contract", () => {
-  it("requires matching keys and interpolation slots in both languages", () => {
-    expect(Object.keys(zh).sort()).toEqual(Object.keys(en).sort());
+  it("requires matching keys and interpolation slots in every registered language", () => {
     const slots = (value: string) =>
       [...value.matchAll(/\{(\w+)\}/g)].map((x) => x[1]).sort();
-    for (const key of Object.keys(en) as MessageKey[]) {
-      expect(zh[key].trim(), key).not.toBe("");
-      expect(slots(zh[key]), key).toEqual(slots(en[key]));
+    for (const lang of languages) {
+      const translations = messages[lang];
+      expect(Object.keys(translations).sort(), lang).toEqual(
+        Object.keys(en).sort(),
+      );
+      for (const key of Object.keys(en) as MessageKey[]) {
+        expect(translations[key].trim(), lang + "." + key).not.toBe("");
+        expect(slots(translations[key]), lang + "." + key).toEqual(
+          slots(en[key]),
+        );
+      }
     }
     expect(t("en", "build.backToVersion", { version: "9.1" })).toBe(
       "Back to FFmpeg 9.1",
@@ -82,6 +88,18 @@ describe("localized content and SSG", () => {
           );
         }
       }
+    }
+  });
+  it("highlights main.c in both localized integration documents", () => {
+    for (const lang of languages) {
+      const { html } = loadDocument(lang, "integration");
+      expect(html).toContain('class="hljs language-c"');
+      const cBlock = html.match(
+        /<code class="hljs language-c">([\s\S]*?)<\/code>/,
+      )?.[1];
+      expect(cBlock, lang).toBeDefined();
+      expect(cBlock, lang).toContain("hljs-");
+      expect(cBlock, lang).toContain("av_version_info");
     }
   });
 });
