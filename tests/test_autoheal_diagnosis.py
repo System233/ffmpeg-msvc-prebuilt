@@ -9,7 +9,6 @@ import unittest
 from unittest import mock
 
 from ffbuild.autoheal import delivery, policy, repair, triage
-from ffbuild.autoheal.ledger import MAX_REPAIR_ROUNDS, next_round
 from test_autoheal import artifact, job, plan_row, run_data, SOURCE_LOG, SHA
 
 
@@ -187,11 +186,11 @@ class RepairEvidenceContract(unittest.TestCase):
                     with mock.patch.object(repair, "_git", side_effect=fake_git), \
                          mock.patch.object(repair.github, "download_artifact") as download, \
                          mock.patch.object(repair.subprocess, "run", side_effect=inspect_context), \
-                         mock.patch.object(repair, "require_ready"), mock.patch.object(repair, "check_worktree") as check:
+                         mock.patch.object(repair, "require_ready"), mock.patch.object(repair, "check_worktree", return_value=[]) as check:
                         repair.prepare_context(report, target)
                         repair.repair(report, target, Path("out"))
                         self.assertEqual(2, download.call_count)
-                        check.assert_not_called()
+                        check.assert_called_once()
                         self.assertFalse(Path("out/repair.patch").exists())
                 finally:
                     os.chdir(old)
@@ -203,8 +202,7 @@ class DeclineContract(unittest.TestCase):
         self.report = triage.analyze(run_data(), 1, [job(row)], [artifact(row)],
                                      {"jobs": [row]}, logs={artifact(row)["name"]: "configure: unsupported option"})
         self.report["trusted_repair_source"] = True
-        self.identity = {"schema": 1, "decision": "no_safe_fix", "yaml": "master",
-                         "signature": self.report["groups"][0]["signature"],
+        self.identity = {"schema": 3, "decision": "no_safe_fix", "yaml": "master",
                          "run_id": self.report["source"]["run_id"],
                          "run_attempt": 1, "base_sha": SHA}
 
@@ -213,18 +211,18 @@ class DeclineContract(unittest.TestCase):
             out = Path(temp)
             (out / "manifest.json").write_text(json.dumps(self.identity), encoding="utf-8")
             with mock.patch.object(delivery, "run") as run, mock.patch.object(delivery, "git") as git, \
-                 mock.patch.object(delivery.github, "api") as api, mock.patch.object(delivery, "find_pr") as pr:
+                 mock.patch.object(delivery.github, "api") as api:
                 delivery.deliver(self.report, "master", out)
-                for action in (run, git, api, pr):
+                for action in (run, git, api):
                     action.assert_not_called()
                 (out / "repair.patch").write_bytes(b"unexpected")
-                with self.assertRaisesRegex(ValueError, "Invalid safe-decline"):
+                with self.assertRaisesRegex(ValueError, "Decline must not contain|Candidate does not match"):
                     delivery.deliver(self.report, "master", out)
                 (out / "repair.patch").unlink()
                 (out / "manifest.json").write_text(json.dumps(dict(self.identity, run_id=999)), encoding="utf-8")
-                with self.assertRaisesRegex(ValueError, "Invalid safe-decline"):
+                with self.assertRaisesRegex(ValueError, "Decline must not contain|Candidate does not match"):
                     delivery.deliver(self.report, "master", out)
-                for action in (run, git, api, pr):
+                for action in (run, git, api):
                     action.assert_not_called()
 
     def test_repair_worker_emits_only_decline_artifact(self):
@@ -240,29 +238,20 @@ class DeclineContract(unittest.TestCase):
                 with mock.patch.object(repair, "_git", side_effect=git), \
                      mock.patch.object(repair.github, "download_artifact"), \
                      mock.patch.object(repair.subprocess, "run", return_value=mock.Mock(returncode=3)), \
-                     mock.patch.object(repair, "require_ready"), mock.patch.object(repair, "check_worktree") as scope:
+                     mock.patch.object(repair, "require_ready"), mock.patch.object(repair, "check_worktree", return_value=[]) as scope:
                     out = Path("out")
                     repair.repair(self.report, "master", out)
                     self.assertEqual(self.identity, json.loads((out / "manifest.json").read_text(encoding="utf-8")))
                     self.assertTrue((out / "repair-report.md").is_file())
                     self.assertFalse((out / "repair.patch").exists())
-                    scope.assert_not_called()
+                    scope.assert_called_once()
                     # A declaration cannot hide a tracked modification.
-                    def dirty(*args):
-                        if args[0] == "status":
-                            return " M ffmpeg/master.yaml"
-                        return git(*args)
-                    with mock.patch.object(repair, "_git", side_effect=dirty):
-                        with self.assertRaises(ValueError):
-                            repair.repair(self.report, "master", Path("invalid"))
+                    scope.return_value = ["ffmpeg/master.yaml"]
+                    with self.assertRaises(ValueError):
+                        repair.repair(self.report, "master", Path("invalid"))
             finally:
                 os.chdir(old)
 
-    def test_round_budget_unmodified(self):
-        self.assertEqual(2, MAX_REPAIR_ROUNDS)
-        self.assertEqual(2, next_round(1))
-        with self.assertRaises(ValueError):
-            next_round(2)
 
 
 if __name__ == "__main__":

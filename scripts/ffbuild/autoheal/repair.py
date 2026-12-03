@@ -1,4 +1,4 @@
-"""Unprivileged repair worker; prepares and verifies one source-bound candidate."""
+"""Unprivileged repair worker; prepares and exports one source-bound candidate."""
 from __future__ import annotations
 
 import hashlib
@@ -11,25 +11,12 @@ from pathlib import Path
 
 from . import github
 from .models import validate_triage
-from .ledger import native_validation_summary
-from ..markdown import render_template
 from .scope import check_worktree
 
 
 def _git(*args: str, cwd: Path | None = None) -> str:
     result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", check=True)
     return result.stdout.strip()
-
-
-def _changed(commit: str = "HEAD") -> list[tuple[str, str]]:
-    rows = _git("diff-tree", "--no-commit-id", "--name-status", "-r", commit).splitlines()
-    result = []
-    for row in rows:
-        parts = row.split("\t")
-        if len(parts) != 2:
-            raise ValueError("Rename / nonstandard file delta rejected")
-        result.append((parts[0], parts[1]))
-    return result
 
 
 def repair_base(report: dict) -> str:
@@ -180,169 +167,73 @@ def redact(text: str) -> str:
     return text.replace(key, "[redacted]") if key else text
 
 
-def candidate_report(path: Path, target: str) -> dict[str, str]:
-    """Validate only the public report contract, not the semantic checklist."""
-    from ..messages import repair_title
+def candidate_report(path: Path) -> str:
+    """A human-readable report, not a validation or authorization protocol."""
     if not path.is_file() or path.is_symlink() or path.stat().st_size > 65536:
-        raise ValueError("Missing bounded fix_report.md")
-    report = redact(path.read_text(encoding="utf-8"))
-    result = {}
-    fields = {"Decision": ("decision", 20), "Title": ("subject", 120),
-              "Root cause": ("root_cause_hypothesis", 300), "Repair rationale": ("repair_rationale", 1200)}
-    for label, (key, limit) in fields.items():
-        values = re.findall(r"(?m)^" + re.escape(label) + r":[ \t]*([^\r\n]*)$", report)
-        if len(values) != 1 or not values[0].strip() or len(values[0].strip()) > limit:
-            raise ValueError(f"Report must include one bounded {label} field")
-        result[key] = values[0].strip()
-    if result.pop("decision") != "candidate":
-        raise ValueError("Candidate report must declare Decision: candidate")
-    if repair_title(target, result["subject"]) != result["subject"]:
-        raise ValueError("Report title must be a valid target-specific fix commit subject")
-    return result
+        raise ValueError("Missing repair report")
+    report = redact(path.read_text(encoding="utf-8")).strip()
+    if not report or re.search(r"(?m)^Decision: no_safe_fix[ \t]*$", report):
+        raise ValueError("Missing candidate repair report")
+    return report
 
 
-def write_candidate(output: Path, manifest: dict, patch: bytes, report: dict, yaml: str) -> None:
-    """Write a report based on the validation evidence supplied by its controller."""
-    incident = validate_triage(report, yaml)
-    source = report["source"]
-    output.mkdir(parents=True, exist_ok=True)
-    (output / "repair.patch").write_bytes(patch)
-    (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    validation = "\n".join(f"- {line}" for line in native_validation_summary(manifest["validation"]))
-    if origin := manifest.get("verification_origin"):
-        validation = (f"Fresh Windows Verify Runner: run {origin['run_id']}, attempt {origin['run_attempt']}.\n\n" + validation)
-    else:
-        validation = "In-session supervisor results; isolated verification is pending.\n\n" + validation
-    markdown = render_template("repair-report.md", target=incident.yaml, source_run=source.get("url", source["run_id"]),
-                               failed_units="\n".join(f"- {job['triplet']} / {job['variant_id']}" for job in incident.jobs),
-                               hypothesis=manifest["root_cause_hypothesis"], rationale=manifest["repair_rationale"],
-                               changes="\n".join(f"- {path}" for path in manifest["paths"]),
-                               validation=validation)
-    (output / "repair-report.md").write_text(markdown + "\n", encoding="utf-8")
+def step_summary(text: str) -> None:
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(path, "a", encoding="utf-8") as stream:
+            stream.write(text + "\n")
 
 
 def repair(report: dict, yaml: str, output: Path) -> None:
-    """Run the Pi session after preflight, then export only verified changes."""
+    """Run the Agent, then export only its scoped diff. CI verifies it later."""
     from . import build as native
     incident = validate_triage(report, yaml)
     source = report["source"]
     data = incident_context(report, yaml)
-    base_sha = data["base_sha"]
+    base = data["base_sha"]
     require_ready(data)
-    env = {**os.environ, "FFBUILD_REPAIR_TARGET": incident.yaml, "FFBUILD_REPAIR_BASE": base_sha}
+    output.mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, "FFBUILD_REPAIR_TARGET": incident.yaml, "FFBUILD_REPAIR_BASE": base}
     env.pop("GH_TOKEN", None)
     env.pop("GITHUB_TOKEN", None)
-    result = subprocess.run(
-        [sys.executable, "-m", "ffbuild.autoheal.runner"], env=env, check=False,
-    )
+    result = subprocess.run([sys.executable, "-m", "ffbuild.autoheal.runner"], env=env, check=False)
+    identity = {"schema": 3, "yaml": yaml, "run_id": source["run_id"],
+                "run_attempt": source["run_attempt"], "base_sha": base}
     if result.returncode == 3:
-        if (_git("rev-parse", "HEAD").lower() != base_sha.lower() or
-                _git("status", "--porcelain", "--untracked-files=no")):
+        if _git("rev-parse", "HEAD") != base or check_worktree(yaml, base, Path.cwd(), allow_empty=True):
             raise ValueError("Declined repair must leave the source unchanged")
-        report_path = Path("fix_report.md")
-        if not report_path.is_file() or report_path.is_symlink() or report_path.stat().st_size > 65536:
-            raise ValueError("Missing safe-decline report")
-        report_text = redact(report_path.read_text(encoding="utf-8", errors="replace"))
-        if not re.search(r"(?m)^Decision: no_safe_fix[ \t]*$", report_text):
-            raise ValueError("Missing explicit safe-decline decision")
-        output.mkdir(parents=True, exist_ok=True)
-        (output / "manifest.json").write_text(json.dumps({
-            "schema": 1, "decision": "no_safe_fix", "yaml": yaml,
-            "signature": incident.signature, "run_id": source["run_id"],
-            "run_attempt": source["run_attempt"], "base_sha": base_sha,
-        }, indent=2) + "\n", encoding="utf-8")
-        (output / "repair-report.md").write_text(report_text, encoding="utf-8")
-        print("Diagnosis completed without an authorized repair candidate.")
+        text = redact(Path("fix_report.md").read_text(encoding="utf-8"))
+        (output / "manifest.json").write_text(json.dumps(dict(identity, decision="no_safe_fix")), encoding="utf-8")
+        (output / "repair-report.md").write_text(text, encoding="utf-8")
+        step_summary("## Repair\nNo safe fix proposed. See the repair report.")
         return
     if result.returncode:
-        reason = {5: "environment_failed"}.get(result.returncode, "agent_failed")
-        raise RuntimeError(f"Pi repair ended without verified candidate: {reason}")
-    paths = check_worktree(incident.yaml, base_sha, Path.cwd())
-    changes = _changed()
-    if (_git("status", "--porcelain", "--untracked-files=no") or
-            _git("rev-list", "--count", f"{base_sha}..HEAD") != "1" or
-            set(paths) != {path for _, path in changes}):
-        raise ValueError("Supervisor must commit the complete verified candidate exactly once")
-    evidence = json.loads((native.runtime_dir() / "verification.json").read_text(encoding="utf-8"))
-    native.validate_evidence(evidence, data)
-    if (evidence["candidate"] != _git("rev-parse", "HEAD")
-            or evidence["tree"] != _git("rev-parse", "HEAD^{tree}")):
-        raise ValueError("Verified candidate tree differs from the submitted commit")
-    patch = subprocess.check_output(["git", "format-patch", "-1", "--stdout", "--binary"])
-    if not patch or b"diff --git " not in patch:
-        raise ValueError("Missing candidate Git patch")
+        raise RuntimeError(f"Agent ended without a candidate (exit {result.returncode})")
+    paths = sorted(check_worktree(yaml, base, Path.cwd()))
+    if _git("rev-parse", "HEAD") != base:
+        raise ValueError("Agent must leave a worktree candidate")
+    _git("add", "--", *paths)
+    _git("diff", "--cached", "--check")
+    tree = _git("write-tree")
+    if _git("diff", "--name-only"):
+        raise ValueError("Candidate has unstaged tracked changes")
+    patch = subprocess.check_output(["git", "diff", "--cached", "--binary", "--full-index", "--no-ext-diff", base])
     key = os.environ.get("OPENAI_API_KEY")
-    if key and key.encode("utf-8") in patch:
-        raise ValueError("Refusing to publish a patch containing the API key")
-    for check in evidence["checks"]:
-        check["reason"] = redact(check["reason"])
-    paths = [path for _, path in changes]
-    fields = candidate_report(Path("fix_report.md"), incident.yaml)
-    if fields["subject"] != _git("show", "-s", "--format=%s", "HEAD"):
-        raise ValueError("Report title differs from verified candidate commit")
-    manifest = {
-        "schema": 2, "yaml": incident.yaml, "signature": incident.signature,
-        "run_id": source["run_id"], "run_attempt": source["run_attempt"],
-        "base_sha": base_sha, "patch_sha256": hashlib.sha256(patch).hexdigest(),
-        "paths": paths, **fields, "validation": evidence,
-    }
-    write_candidate(output, manifest, patch, report, yaml)
-
-
-def verify_proposal(report: dict, yaml: str, proposal: Path, output: Path, *, inspect: bool = False) -> bool:
-    """Fresh Runner gate: replay only the patch and regenerate native evidence.
-
-    The input manifest and original validation claims are untrusted. A decline
-    is a no-op. A candidate must build in this separately prepared checkout.
-    """
-    from .audit import candidate_identity, check_contract, check_source_patches, require_static_binding
-    from . import build as native
-    from ..versions import ROOT, source_root
-    candidate = source_root() if source_root() != ROOT else Path.cwd()
-    binding, manifest, patch = candidate_identity(report, yaml, proposal, require_independent=False)
-    require_static_binding(binding)
-    if patch is None:
-        output.mkdir(parents=True, exist_ok=True)
-        (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        return False
-    if inspect:
-        return True
-    data = incident_context(report, yaml)
-    require_ready(data)
-    plan = native.validate_plan({"checks": [{key: item[key] for key in ("spec", "jobs", "reason")}
-                                               for item in manifest["validation"]["checks"]]}, data)
-    # Replay a private copy of the exact authenticated input bytes, never the
-    # Agent's working directory, generated ports, binaries, or dependency cache.
-    import tempfile
-    with tempfile.TemporaryDirectory(prefix="ffbuild-verify-") as tmp:
-        patch_path = Path(tmp) / "candidate.patch"
-        patch_path.write_bytes(patch)
-        _git("apply", "--index", "--check", str(patch_path), cwd=candidate)
-        _git("apply", "--index", str(patch_path), cwd=candidate)
-    base = binding["base_sha"]
-    tree = _git("write-tree", cwd=candidate)
-    paths = check_worktree(yaml, base, candidate)
-    if tree != binding["candidate_tree"] or set(paths) != set(manifest["paths"]):
-        raise ValueError("Proposal tree/scope differs from declared candidate")
-    check_source_patches(candidate, paths)
-    from .scope import _tree
-    with tempfile.TemporaryDirectory(prefix="ffbuild-verify-baseline-") as tmp:
-        before = Path(tmp) / "baseline"
-        _tree(candidate, base, before)
-        original, _ = check_contract(yaml, before, candidate, data)
-        native.validate_evidence(manifest["validation"], data, configuration=original)
-    checks = []
-    for item in plan:
-        result = native.build(item["spec"], clean=True)
-        checks.append(dict(result, jobs=item["jobs"], reason=item["reason"]))
-    if (_git("write-tree", cwd=candidate) != tree or _git("diff", "--name-only", cwd=candidate) or
-            _git("rev-parse", "HEAD", cwd=candidate) != base or
-            set(check_worktree(yaml, base, candidate)) != set(paths)):
-        raise ValueError("Candidate changed during isolated verification")
-    evidence = {"schema": 1, "candidate": manifest["validation"]["candidate"], "tree": tree, "checks": checks}
-    native.validate_evidence(evidence, data)
-    origin = {"kind": "isolated_runner", "run_id": int(os.environ["GITHUB_RUN_ID"]),
-              "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"])}
-    verified = dict(manifest, validation=evidence, verification_origin=origin)
-    write_candidate(output, verified, patch, report, yaml)
-    return True
+    if not patch or (key and key.encode("utf-8") in patch):
+        raise ValueError("Empty or credential-containing candidate")
+    description = candidate_report(Path("fix_report.md"))
+    # Local feedback is not independent verification. It is supplied to the
+    # reviewer as supporting evidence, never used to authorize a merge.
+    feedback = json.loads((native.runtime_dir() / "last-result.json").read_text(encoding="utf-8"))
+    if feedback.get("tree") != tree:
+        raise ValueError("Final candidate differs from the local build feedback")
+    text = description + "\n\nFull independent PR CI: pending.\n"
+    report_bytes = text.encode("utf-8")
+    manifest = dict(identity, decision="candidate", tree=tree, paths=paths,
+                    patch_sha256=hashlib.sha256(patch).hexdigest(),
+                    report_sha256=hashlib.sha256(report_bytes).hexdigest(),
+                    local_feedback=json.loads(redact(json.dumps(feedback))))
+    (output / "repair.patch").write_bytes(patch)
+    (output / "repair-report.md").write_bytes(report_bytes)
+    (output / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(f"[Repair] Candidate ready: {len(paths)} changed files; independent PR CI pending.", flush=True)
+    step_summary(f"## Repair: FFmpeg {yaml}\n\nCandidate exported; {len(paths)} changed files. Full PR CI pending.")

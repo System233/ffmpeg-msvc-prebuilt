@@ -1,4 +1,4 @@
-"""Pi session supervisor. Only a clean native build of the candidate can succeed."""
+"""Pi session supervisor. Stream repair actions and collect a candidate for independent audit."""
 from __future__ import annotations
 
 import argparse
@@ -43,7 +43,7 @@ def configure_pi(directory: Path) -> tuple[list[str], dict]:
         command = [executable]
     env = dict(os.environ)
     for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
-                "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STEP_SUMMARY",
+                "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_STATE",
                 "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"):
         env.pop(key, None)
     env["OPENAI_API_KEY"] = config.key
@@ -53,6 +53,64 @@ def configure_pi(directory: Path) -> tuple[list[str], dict]:
     return command, env
 
 
+def public_progress(event: dict) -> str:
+    """Show actions and outcomes, not private reasoning or arbitrary tool payloads."""
+    kind = event.get("type")
+    tool = event.get("toolName", "")
+    if kind == "tool_execution_start" and tool in ("read", "write", "edit", "powershell", "bash"):
+        args = event.get("args") or {}
+        path = args.get("path", "")
+        command = args.get("command", "")
+        if isinstance(path, str) and re.fullmatch(r"(?:ffmpeg|patches|error_logs)/[A-Za-z0-9_./+-]+", path):
+            return f"[Agent] {tool} {path}"
+        if isinstance(command, str):
+            match = re.fullmatch(r"python -m ffbuild autoheal (build|test|smoke|status)(?: [\x22\x27]?((?:ffmpeg\[all-(?:gpl|lgpl|nonfree)(?:,static)?\]:[a-z0-9-]+)))?[\x22\x27]?(?: --clean)?", command.strip())
+            if match:
+                return "[Agent] " + " ".join(part for part in match.groups() if part)
+        return f"[Agent] {tool}"
+    if kind == "tool_execution_end" and tool in ("read", "write", "edit", "powershell", "bash"):
+        return f"[Agent] {tool}: {'failed' if event.get('isError') else 'completed'}"
+    if kind == "agent_start":
+        return "[Agent] Session started"
+    if kind == "agent_end":
+        return "[Agent] Turn completed"
+    return ""
+
+
+def build_progress(event: dict, active: dict[str, str]) -> str:
+    """Expose bounded native build feedback from Pi's streamed tool results."""
+    call = event.get("toolCallId")
+    if not isinstance(call, str):
+        return ""
+    kind = event.get("type")
+    if kind == "tool_execution_start":
+        message = public_progress(event)
+        if message.startswith(("[Agent] build ", "[Agent] test ", "[Agent] smoke ")):
+            active[call] = ""
+        return ""
+    if call not in active or kind not in ("tool_execution_update", "tool_execution_end"):
+        return ""
+    result = event.get("partialResult") if kind == "tool_execution_update" else event.get("result")
+    text = "\n".join(item.get("text", "") for item in (result or {}).get("content", [])
+                     if isinstance(item, dict) and item.get("type") == "text")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    latest = "\n".join(lines[-4:])[-1200:]
+    previous = active[call]
+    active[call] = latest
+    if kind == "tool_execution_end":
+        active.pop(call, None)
+    if not latest or previous == latest:
+        return ""
+    # Pi emits a cumulative tail; publish only the newly observed suffix.
+    old_lines, new_lines = previous.splitlines(), latest.splitlines()
+    overlap = next((n for n in range(min(len(old_lines), len(new_lines)), 0, -1)
+                    if old_lines[-n:] == new_lines[:n]), 0)
+    latest = "\n".join(new_lines[overlap:])
+    # Prefix each line and neutralize Actions commands/control characters.
+    return "\n".join("[Build] " + re.sub(r"[\x00-\x1f\x7f]", " ", line).replace("::", ": :")
+                     for line in latest.splitlines())
+
+
 def run_pi(command: list[str], env: dict, prompt: str, *, resume: bool) -> int:
     args = [*command, "--print", "--mode", "json", "--provider", "autoheal",
             "--model", env["OPENAI_MODEL"], "--no-extensions",
@@ -60,31 +118,55 @@ def run_pi(command: list[str], env: dict, prompt: str, *, resume: bool) -> int:
             "--no-approve", "--offline",
             "--no-context-files", "--no-skills", "--no-prompt-templates",
             "--tools", "read,write,edit,powershell" if os.name == "nt" else "read,write,edit,bash", *(["--continue"] if resume else [])]
-    # The prompt is stdin rather than an argument (Windows length/escaping limits).
-    result = subprocess.run(args, env=env, input=prompt, encoding="utf-8", errors="replace",
-                            check=False, capture_output=True)
-    # Keep the session in the private runtime directory. Do not emit raw tool arguments
-    # or provider responses to the public CI log.
-    log = Path(env["PI_CODING_AGENT_DIR"]) / "last-events.jsonl"
+    directory = Path(env["PI_CODING_AGENT_DIR"])
     key = env["OPENAI_API_KEY"]
-    log.write_text((result.stdout or "").replace(key, "[redacted]"), encoding="utf-8")
-    log.with_name("last-stderr.log").write_text((result.stderr or "").replace(key, "[redacted]"), encoding="utf-8")
-    # Pi can exit normally even when the model response failed. Require a completed turn.
-    events = []
-    for line in (result.stdout or "").splitlines():
+    completed = False
+    active_builds = {}
+    # Raw session data stays private. Public CI receives only safe action summaries.
+    with (directory / "last-events.jsonl").open("w", encoding="utf-8") as raw, \
+         (directory / "last-stderr.log").open("w", encoding="utf-8") as stderr, \
+         (directory / "progress.log").open("a", encoding="utf-8") as progress, \
+         subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=stderr, encoding="utf-8", errors="replace", bufsize=1) as proc:
         try:
-            events.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    completed = any(event.get("type") == "agent_end" and any(
-        msg.get("role") == "assistant" and msg.get("stopReason") in ("stop", "toolUse")
-        for msg in event.get("messages", [])[-1:]) for event in events if isinstance(event, dict))
-    if not result.returncode and not completed:
-        print("Pi did not complete a Responses turn", flush=True)
-        return 1
-    if result.returncode:
-        print(f"Pi exited with status {result.returncode}", flush=True)
-    return result.returncode
+            proc.stdin.write(prompt)
+            proc.stdin.close()
+        except BrokenPipeError:
+            # An early Pi startup failure must still report stderr and exit status.
+            pass
+        for line in proc.stdout:
+            raw.write(line.replace(key, "[redacted]"))
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            for message in (public_progress(event), build_progress(event, active_builds)):
+                if message:
+                    message = message.replace(key, "[redacted]")
+                    print(message, flush=True)
+                    progress.write(message + "\n")
+                    progress.flush()
+            if event.get("type") == "agent_end":
+                completed = any(msg.get("role") == "assistant" and msg.get("stopReason") in ("stop", "toolUse")
+                                for msg in event.get("messages", [])[-1:])
+        code = proc.wait()
+    stderr_path = directory / "last-stderr.log"
+    stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace").replace(key, "[redacted]")
+    stderr_path.write_text(stderr_text, encoding="utf-8")
+    if code or not completed:
+        # The failure tail is useful to operators; never publish transcripts.
+        message = f"[Agent] Pi did not complete a turn (exit {code})"
+        lines = [message]
+        lines.extend("[Pi stderr] " + re.sub(r"[\x00-\x1f\x7f]", " ", line).replace("::", ": :")
+                     for line in stderr_text[-4000:].splitlines()[-20:])
+        with (directory / "progress.log").open("a", encoding="utf-8") as progress:
+            for line in lines:
+                print(line, flush=True)
+                progress.write(line + "\n")
+        return code or 1
+    return 0
 
 
 def _declined(base: str) -> bool:
@@ -97,6 +179,7 @@ def _declined(base: str) -> bool:
 
 
 def supervise() -> int:
+    """Let the Agent build and iterate; the standard PR CI owns final acceptance."""
     data = native.context()
     base, target = data["base_sha"], data["target_yaml"]
     root = Path.cwd()
@@ -104,67 +187,34 @@ def supervise() -> int:
         raise ValueError("Repair must start on the exact clean failed source")
     directory = native.runtime_dir()
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / "verification.json").unlink(missing_ok=True)
+    (directory / "last-result.json").unlink(missing_ok=True)
     command, env = configure_pi(directory / "pi")
     prompt = Path("scripts/ffbuild/autoheal/prompts/repair.md").read_text(encoding="utf-8")
-    resume = False
-    agent_failures = 0
-    while True:
-        rc = run_pi(command, env, prompt, resume=resume)
-        resume = True
-        if rc:
-            agent_failures += 1
-            if agent_failures >= 3:
-                return 6
-            prompt = "The last Pi invocation failed. Continue the same incident if possible."
+    # Bounded continuation handles incomplete turns, not a second build system.
+    for turn in range(3):
+        if run_pi(command, env, prompt, resume=bool(turn)):
+            prompt = "The previous Pi turn failed. Continue the same incident if possible."
             continue
-        agent_failures = 0
         try:
             if _declined(base):
                 if check_worktree(target, base, root, allow_empty=True):
                     raise ValueError("A declined repair cannot leave candidate changes")
                 return 3
-            paths = check_worktree(target, base, root)
-            plan_file = Path("validation-plan.json")
-            if not plan_file.is_file() or plan_file.is_symlink() or plan_file.stat().st_size > 65536:
-                raise ValueError("Missing bounded validation-plan.json")
-            raw = json.loads(plan_file.read_text(encoding="utf-8"))
-            plan = native.validate_plan(raw, data)
-            from .repair import candidate_report
-            fields = candidate_report(Path("fix_report.md"), target)
-            # Keep the candidate available to the Agent on failure. The final commit
-            # is made only after independently rebuilding its exact staged tree.
+            check_worktree(target, base, root)
             if git("rev-parse", "HEAD") != base:
-                git("reset", "--soft", base)
-            git("add", "--", *paths)
-            git("diff", "--cached", "--check")
-            tree = git("write-tree")
-            if git("diff", "--name-only"):
-                raise ValueError("Candidate has unstaged tracked modifications")
-            results = []
-            for item in plan:
-                result = native.build(item["spec"], clean=True)
-                results.append(dict(result, jobs=item["jobs"], reason=item["reason"]))
-            if (git("write-tree") != tree or git("diff", "--name-only")
-                    or set(check_worktree(target, base, root)) != set(paths)):
-                raise ValueError("Candidate changed during independent verification")
-            if candidate_report(Path("fix_report.md"), target) != fields:
-                raise ValueError("Repair report changed during verification")
-            native.validate_evidence({"schema": 1, "candidate": base, "tree": tree, "checks": results}, data)
-            git("-c", "user.name=ffmpeg-dev[bot]", "-c", "user.email=ffmpeg-dev@users.noreply.github.com",
-                "-c", "commit.gpgsign=false", "commit", "-m", fields["subject"])
-            candidate = git("rev-parse", "HEAD")
-            evidence = {"schema": 1, "candidate": candidate, "tree": tree, "checks": results}
-            (directory / "verification.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")
+                raise ValueError("Leave the candidate in the worktree; do not commit")
+            from .repair import candidate_report
+            candidate_report(Path("fix_report.md"))
+            result = json.loads((directory / "last-result.json").read_text(encoding="utf-8"))
+            if (result.get("tree") != native.candidate_tree(data) or
+                    any(result.get(key) != "passed" for key in ("ffmpeg_build", "consumer_compile_link", "binary_inspection"))):
+                raise ValueError("No successful representative native build recorded")
+            print("[Repair] Candidate and local feedback ready; full PR CI is pending", flush=True)
             return 0
-        except native.EnvironmentFailure as exc:
-            print(f"Repair environment failed: {exc}", flush=True)
-            return 5
-        except (native.BuildFailure, ValueError, OSError, KeyError, subprocess.CalledProcessError) as exc:
-            # An Agent exit is never the success criterion. Resume with actual feedback.
-            prompt = ("The independent verification failed. Continue modifying the same candidate; "
-                      "do not disable features or change tests.\n" + str(exc)[-4000:])
-            print(prompt, flush=True)
+        except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as exc:
+            prompt = "Finish the repair within scope and run a representative native build. " + str(exc)[-1000:]
+            print("[Repair] " + prompt, flush=True)
+    return 6
 
 
 def main() -> None:

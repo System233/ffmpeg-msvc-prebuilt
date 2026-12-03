@@ -18,7 +18,7 @@ class PiResponsesIntegration(unittest.TestCase):
     def test_search_tool_execution_and_resume(self):
         requests = []
         tool_name = "powershell" if os.name == "nt" else "bash"
-        tool_command = "Write-Output 'responses-native-tool-ok'" if os.name == "nt" else "printf 'responses-native-tool-ok'"
+        tool_command = 'python -m ffbuild autoheal build "ffmpeg[all-gpl]:x64-windows"'
         source_url = "https://ffmpeg.org/documentation.html"
 
         class Handler(BaseHTTPRequestHandler):
@@ -87,12 +87,25 @@ class PiResponsesIntegration(unittest.TestCase):
                 directory = Path(tmp) / "pi"
                 os.chdir(tmp)
                 try:
+                    # Exercise real Pi streaming with a local fixture executable,
+                    # not an actual FFmpeg build or a remote model call.
+                    stub = Path(tmp) / "ffbuild"
+                    stub.mkdir()
+                    (stub / "__init__.py").touch()
+                    (stub / "__main__.py").write_text(
+                        "import time\nprint('fixture-stream-marker',flush=True)\n"
+                        "time.sleep(0.5)\nprint('responses-native-tool-ok',flush=True)\n",
+                        encoding="utf-8")
                     command, env = runner.configure_pi(directory)
                     for i in range(2):
                         rc = runner.run_pi(command, env, "test prompt " + str(i), resume=bool(i))
                         diagnostic = "\n".join((directory / name).read_text(encoding="utf-8")[-3500:]
                                                for name in ("last-stderr.log", "last-events.jsonl"))
                         self.assertEqual(0, rc, diagnostic)
+                    progress = (directory / "progress.log").read_text(encoding="utf-8")
+                    self.assertIn("[Agent] build ffmpeg[all-gpl]:x64-windows", progress)
+                    self.assertEqual(1, progress.count("[Build] fixture-stream-marker"))
+                    self.assertIn("[Build] responses-native-tool-ok", progress)
                     self.assertEqual(3, len(requests))
                     for path, body, authorization in requests:
                         self.assertEqual("/v1/responses", path)

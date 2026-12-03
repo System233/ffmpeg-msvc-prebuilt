@@ -36,28 +36,20 @@ def build_parser() -> argparse.ArgumentParser:
         if action == "build":
             command.add_argument("--clean", action="store_true")
     commands.add_parser("status", help="Show current candidate and target runtime capabilities")
-    repair = commands.add_parser("repair", help="Generate a locally build-verified version-scoped candidate patch")
+    repair = commands.add_parser("repair", help="Investigate and generate a scoped candidate patch")
     repair.add_argument("--triage", type=Path, required=True)
     repair.add_argument("--yaml", required=True)
     repair.add_argument("--output", type=Path, default=Path("repair-output"))
-    verify = commands.add_parser("verify", help="Rebuild an exact repair proposal on a separate prepared Runner")
-    verify.add_argument("--triage", type=Path, required=True)
-    verify.add_argument("--yaml", required=True)
-    verify.add_argument("--proposal", type=Path, required=True)
-    verify.add_argument("--output", type=Path, required=True)
-    verify.add_argument("--inspect", action="store_true")
-    verify.add_argument("--github-output", action="store_true")
-    for name in ("audit", "audit-gate", "static-audit"):
+    for name in ("audit", "audit-gate"):
         audit = commands.add_parser(name, help="Independently audit or require approval for a candidate")
         audit.add_argument("--triage", type=Path, required=True)
         audit.add_argument("--yaml", required=True)
         audit.add_argument("--output", type=Path, default=Path("repair-output"))
         audit.add_argument("--audit-output", type=Path, default=Path("audit-output"))
-        if name in ("audit", "audit-gate"):
-            audit.add_argument("--proposal", type=Path)
-        if name in ("audit-gate", "static-audit"):
-            audit.add_argument("--github-output", action="store_true")
-    deliver = commands.add_parser("deliver", help="Validate, push and synchronize a bot PR")
+        audit.add_argument("--github-output", action="store_true")
+        if name == "audit":
+            audit.add_argument("--logs", type=Path)
+    deliver = commands.add_parser("deliver", help="Deliver an independently audited candidate")
     deliver.add_argument("--triage", type=Path, required=True)
     deliver.add_argument("--yaml", required=True)
     deliver.add_argument("--output", type=Path, default=Path("repair-output"))
@@ -67,7 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--base", required=True)
     check.add_argument("--head", required=True)
     commands.add_parser("check-worktree", help="Check the current Agent candidate against its bound version and base")
-    sync = commands.add_parser("sync-pr", help="Synchronize bot PR message with CI result")
+    sync = commands.add_parser("merge", help="Merge a bot PR after independent full CI and audit")
     sync.add_argument("--triage", type=Path, required=True)
     return parser
 
@@ -85,11 +77,20 @@ def main(argv: list[str] | None = None) -> None:
                 output.write("repair_target=" + report["repair_target"] + "\n")
                 bot = (report["pr"] if report.get("pr") and
                        report["pr"]["author"] == "ffmpeg-dev[bot]" and
-                       report.get("automatic_version_pr") else None)
+                       report.get("verified_version_ci") else None)
                 output.write("bot_pr=" + str(bot["number"] if bot else "") + "\n")
-                output.write("bot_target=" + ((bot["head"].split("/")[1] if bot["head"].startswith("autoheal/") else bot["head"].removeprefix("auto/ffmpeg-")) if bot else "") + "\n")
-        print(json.dumps({"groups": len(report["groups"]), "repairable": int(bool(report["repair_target"])),
-                          "run_id": args.run_id}))
+                output.write("bot_target=" + ((report["source"].get("request") or {}).get("yaml", "") if bot else report["repair_target"]) + "\n")
+        from .repair import step_summary
+        lines = [f"## Triage — CI {args.run_id}, attempt {report['source']['run_attempt']}"]
+        for group in report["groups"]:
+            lines.append(f"- FFmpeg {group['yaml']}: {len(group['jobs'])} failed targets, {group['classification']}; "
+                         + ("repair eligible" if group["repairable"] else group.get("decision", "not eligible")))
+        for item in report["diagnostics"]:
+            lines.append(f"- Non-repairable job: {item['phase']} / {item['classification']}")
+        lines.append("Next: " + ("Repair " + report["repair_target"] if report["repair_target"] else
+                                 "Merge full verified PR" if report.get("verified_version_ci") else "No candidate repair"))
+        print("\n".join(lines), flush=True)
+        step_summary("\n".join(lines))
     elif args.action == "check-worktree":
         from .scope import check_worktree
         from ..versions import ROOT
@@ -113,8 +114,9 @@ def main(argv: list[str] | None = None) -> None:
             elif args.action == "status":
                 print(json.dumps(native.status(), indent=2))
             else:
-                result = (native.build(args.spec, clean=args.clean) if args.action == "build"
-                          else native.test(args.spec, rebuild_tester=args.action == "test"))
+                result = native.record_feedback(args.action, args.spec, lambda: (
+                    native.build(args.spec, clean=args.clean) if args.action == "build"
+                    else native.test(args.spec, rebuild_tester=args.action == "test")))
                 print(json.dumps(result, indent=2))
         except native.EnvironmentFailure as exc:
             print(f"environment_failed: {exc}")
@@ -150,47 +152,22 @@ def main(argv: list[str] | None = None) -> None:
             validate_triage(report, args.yaml)
             from .repair import repair
             repair(report, args.yaml, args.output)
-        elif args.action == "verify":
-            if not report.get("trusted_repair_source"):
-                raise ValueError("Untrusted source cannot enter verification")
-            from .repair import verify_proposal
-            candidate = verify_proposal(report, args.yaml, args.proposal, args.output, inspect=args.inspect)
-            if args.github_output:
-                with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
-                    file.write("has_candidate=" + str(candidate).lower() + "\n")
-        elif args.action in ("audit", "audit-gate", "static-audit"):
+        elif args.action in ("audit", "audit-gate"):
             if not report.get("trusted_repair_source"):
                 raise ValueError("Untrusted source cannot enter audit")
-            from .audit import audit, verify_delivery, static_check, require_same_proposal
-            if args.action == "static-audit":
-                from .audit import candidate_identity
-                static_check(report, args.yaml, args.output)
-                if args.github_output:
-                    binding, _, _ = candidate_identity(report, args.yaml, args.output, require_independent=False)
-                    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
-                        file.write("binding=" + json.dumps(binding, separators=(",", ":")) + "\n")
-                print("Static candidate audit completed")
-                return
-            if os.environ.get("GITHUB_JOB") in ("audit", "deliver") and args.proposal is None:
-                raise ValueError("Original proposal is required for independent audit/delivery")
-            if args.proposal is not None:
-                require_same_proposal(report, args.yaml, args.proposal, args.output)
-            if args.action == "audit":
-                audit(report, args.yaml, args.output, args.audit_output)
-            else:
-                approved = verify_delivery(report, args.yaml, args.output, args.audit_output)
-                if approved:
-                    static_check(report, args.yaml, args.output, require_independent=True)
-                if args.github_output:
-                    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
-                        file.write("approved=" + str(approved).lower() + "\n")
-                print("Audit gate:", "approved" if approved else "no candidate")
+            from .audit import audit, verify_delivery
+            approved = (audit(report, args.yaml, args.output, args.audit_output, logs=args.logs) if args.action == "audit"
+                        else verify_delivery(report, args.yaml, args.output, args.audit_output))
+            if args.github_output:
+                with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
+                    file.write("approved=" + str(approved).lower() + "\n")
+            print("Audit:", "approved" if approved else "not approved")
         elif args.action == "deliver":
             if not report.get("trusted_repair_source"):
                 raise ValueError("Untrusted source cannot execute Delivery")
             validate_triage(report, args.yaml)
             from .delivery import deliver
             deliver(report, args.yaml, args.output, args.audit_output)
-        elif args.action == "sync-pr":
-            from .delivery import sync_status
-            sync_status(report)
+        elif args.action == "merge":
+            from .delivery import merge
+            merge(report)

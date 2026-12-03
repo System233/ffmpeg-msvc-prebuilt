@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 from . import github
-from .ledger import branch_name, branch_matches
 from .models import commit_sha, version_name
 from .policy import classify, patch_failure_key
 
@@ -395,57 +394,18 @@ def triage_run(run_id: int, attempt: int | None = None, *,
     if pr and pr["head"]["sha"].lower() != run["head_sha"].lower():
         trusted = False
         result["stale_pr_head"] = True
-    if pr and trusted and selected[1] == "new":
-        # New version PRs keep their original proposal commit and are
-        # repaired in-place, never by a competing PR against main.
-        from .pr_history import load_new_version_rounds
-        try:
-            history = load_new_version_rounds(pr)
-            for group in result["groups"]:
-                if group["yaml"] != selected[0] or len(history) >= 2:
-                    group["repairable"] = False
-                else:
-                    if history:
-                        group["observed_signature"] = group["signature"]
-                        group["signature"] = history[0].incident
-                    group["branch"] = pr["head"]["ref"]
-        except ValueError as exc:
-            trusted = False
-            result["bot_pr_invalid_history"] = str(exc)
-    if pr and trusted and selected[1] == "repair":
-        # The PR's repair history comes from all bot commits, never the
-        # last-written PR body or the latest Agent message.
-        from .pr_history import incident_from_pr, load_rounds
-        branch = pr["head"]["ref"]
-        parts = branch.split("/")
-        try:
-            incident = incident_from_pr(pr)
-            if len(parts) != 3 or not branch_matches(branch, parts[1], incident):
-                raise ValueError("Bot repair branch/incident mismatch")
-            history = load_rounds(pr, incident)
-            if branch != branch_name(parts[1], incident) and \
-               branch != branch_name(parts[1], incident, history[0].source_run):
-                raise ValueError("Bot repair occurrence does not match original source run")
-            authoritative_round = history[-1].number
-            import re as regex
-            old_round = regex.search(
-                r"(?m)^\*\*Repair round:\*\* ([0-9]+)/2$",
-                pr.get("body") or "")
-            if not old_round or authoritative_round != int(old_round[1]):
-                result["pr_body_out_of_sync"] = True
-        except ValueError as exc:
-            trusted = False
-            result["bot_pr_invalid_history"] = str(exc)
-        if trusted:
-            target = parts[1]
-            for group in result["groups"]:
-                if group["yaml"] != target or authoritative_round >= 2:
-                    group["repairable"] = False
-                    group["decision"] = "not bot target or repair round limit reached"
-                else:
-                    group["observed_signature"] = group["signature"]
-                    group["signature"] = incident
-                    group["branch"] = branch
+    if pr and trusted:
+        # PR history is not a repair authorization protocol. Only count actual
+        # repair commits for the retry budget; ordinary main merges are neutral.
+        from .pr_state import repair_count
+        rounds = repair_count(pr) if run.get("conclusion") == "failure" and result["groups"] else 0
+        for group in result["groups"]:
+            if group["yaml"] != selected[0] or rounds >= 2:
+                group["repairable"] = False
+                group["decision"] = "not bot target or repair round limit reached"
+            else:
+                group["branch"] = pr["head"]["ref"]
+        result["repair_rounds"] = rounds
     if not pr and run.get("event") == "pull_request":
         trusted = False
     if not pr and not request:
@@ -481,34 +441,16 @@ def triage_run(run_id: int, attempt: int | None = None, *,
     if not trusted:
         for group in result["groups"]:
             group["repairable"] = False
-    # Do not burn another Agent round when an earlier run already owns a bot
-    # PR for the same version/signature. Continue only from that PR's own CI.
     if trusted and not pr:
-        owner = repo.split("/", 1)[0]
+        from .pr_state import open_repairs, repair_branch
         for group in result["groups"]:
             if not group["repairable"]:
                 continue
-            from .duplicates import open_repairs
-            if open_repairs(group["yaml"], group["signature"]):
+            if open_repairs(group["yaml"]):
                 group["repairable"] = False
-                group["decision"] = "incident already has an open repair PR"
-                continue
-            branch = branch_name(group["yaml"], group["signature"])
-            active = github.api(
-                f"repos/{repo}/pulls?head={owner}:{branch}&state=all&per_page=100")
-            if active:
-                if any(item.get("state") == "open" for item in active):
-                    group["repairable"] = False
-                    group["decision"] = "incident already has an open repair PR"
-                else:
-                    branch = branch_name(group["yaml"], group["signature"],
-                                         result["source"]["run_id"])
-                    again = github.api(
-                        f"repos/{repo}/pulls?head={owner}:{branch}&state=all&per_page=100")
-                    if again:
-                        group["repairable"] = False
-                        group["decision"] = "this source run already has a repair PR"
-            group["branch"] = branch
+                group["decision"] = "version already has an open automatic PR"
+            else:
+                group["branch"] = repair_branch(group["yaml"], run_id, attempt)
     eligible = [group for group in result["groups"] if group["repairable"]]
     if len(eligible) > 1:
         raise ValueError("Expected one repair target per authorized source run")

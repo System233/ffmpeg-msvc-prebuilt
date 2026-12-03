@@ -72,26 +72,25 @@ class StaticCandidateGate(unittest.TestCase):
             with self.subTest(name=name):
                 proposal = self.proposal({"ffmpeg/8.1.1.yaml": recipe, name: "inert unauthorized change\n"}, f"bad-{i}")
                 with mock.patch.object(audit, "responses") as model, self.assertRaisesRegex(ValueError, "Out of scope"):
-                    audit.static_check(self.report, "8.1.1", proposal, root=self.repo)
+                    audit.audit(self.report, "8.1.1", proposal, self.folder/"audit-bad", root=self.repo)
                 model.assert_not_called()
         good = self.proposal({"ffmpeg/8.1.1.yaml": recipe}, "good")
-        self.assertTrue(audit.static_check(self.report, "8.1.1", good, root=self.repo))
+        from test_autoheal_audit import APPROVE
+        with mock.patch.object(audit, "api_config", return_value=mock.Mock(model="fixture")), mock.patch.object(audit, "review", return_value=(APPROVE, "resp_fixture")):
+            self.assertTrue(audit.audit(self.report, "8.1.1", good, self.folder/"audit-good", root=self.repo))
         self.assertEqual(self.base, self.git("rev-parse", "HEAD"))
 
-    def test_binding_prevents_verifier_replacing_original(self):
+    def test_audit_cannot_be_reused_for_another_candidate(self):
+        from test_autoheal_audit import APPROVE, write_verdict
         recipe = (self.repo / "ffmpeg/8.1.1.yaml").read_text(encoding="utf-8")
         first = self.proposal({"ffmpeg/8.1.1.yaml": recipe + "\n# first\n"}, "first")
         second = self.proposal({"ffmpeg/8.1.1.yaml": recipe + "\n# second\n"}, "second")
-        binding, _, _ = audit.candidate_identity(self.report, "8.1.1", first, require_independent=False)
-        value = json.loads((second / "manifest.json").read_text(encoding="utf-8"))
-        value["verification_origin"] = {"kind": "isolated_runner", "run_id": 1, "run_attempt": 1}
-        (second / "manifest.json").write_text(json.dumps(value), encoding="utf-8")
-        with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "GITHUB_JOB": "audit",
-                "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1", "FFBUILD_STATIC_BINDING": json.dumps(binding)}):
-            with self.assertRaisesRegex(ValueError, "changed original proposal|changed the candidate"):
-                audit.require_same_proposal(self.report, "8.1.1", first, second)
-            with self.assertRaisesRegex(ValueError, "independent static audit"):
-                audit.require_static_binding(dict(binding, candidate_tree="e"*40))
+        binding, _, _ = audit.candidate_identity(self.report, "8.1.1", first)
+        out = self.folder/"approval"
+        write_verdict(out, binding, APPROVE)
+        self.assertTrue(audit.verify_delivery(self.report, "8.1.1", first, out))
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            audit.verify_delivery(self.report, "8.1.1", second, out)
 
 
 class RecipeAndPatchGuard(unittest.TestCase):
