@@ -97,6 +97,8 @@ def _reconcile_latest_release(tag: str, *, snapshot: bool) -> str | None:
             continue
         stable.append((order, release))
     if not stable:
+        if snapshot:
+            return None  # a snapshot-only repository has no eligible Latest
         raise ValueError("No published stable FFmpeg Release is available for Latest")
     winner = max(stable, key=lambda item: item[0])[1]
     result = _release_write(f"repos/{repo}/releases/{winner['id']}", "PATCH",
@@ -344,9 +346,6 @@ def _release_assets(tag: str, files: list[Path], *, upstream_version: str,
                 raise ValueError(f"Release upload is incomplete: {tag}")
             for file in files:
                 _confirm_asset(tag, file, final[file.name], verified=verified[file.name])
-            # No public tag is written until the complete remote batch is verified.
-            if write_tag is not None:
-                write_tag()
             final_urls = _download_urls(final, wanted)
             from .messages import release_message
             final_title, final_notes = release_message(
@@ -357,6 +356,9 @@ def _release_assets(tag: str, files: list[Path], *, upstream_version: str,
             )
             if final_title != title and title:
                 raise ValueError("Release title changed while finalizing the verified download matrix")
+            # Validate URLs and final release notes before the irreversible tag write.
+            if write_tag is not None:
+                write_tag()
             if release["draft"]:
                 _publish_draft(release["id"], tag, snapshot=snapshot, notes=final_notes)
             else:
