@@ -32,11 +32,45 @@ def _changed(commit: str = "HEAD") -> list[tuple[str, str]]:
     return result
 
 
+def repair_base(report: dict) -> str:
+    """Use the authenticated merge checkout for PR build reproduction.
+
+    The PR head is a delivery parent, not necessarily the tree that failed.
+    Historical reports without merge evidence retain their old replay semantics.
+    """
+    from .models import commit_sha
+    source = report["source"]
+    pr = report.get("pr")
+    if not pr:
+        return commit_sha(source["head_sha"])
+    head = commit_sha(pr["head_sha"])
+    request = source.get("request") or {}
+    if "pr_head" not in request and "pr_base" not in request:
+        if source.get("run_name") == "Validate":
+            raise ValueError("Missing authenticated PR merge checkout")
+        return head
+    if commit_sha(request["pr_head"]) != head or head != commit_sha(source["head_sha"]):
+        raise ValueError("Failed build does not match the PR head")
+    commit_sha(request["pr_base"])
+    return commit_sha(request["repository_commit"])
+
+
+def require_merge_checkout(report: dict, *, root: Path | None = None) -> None:
+    """Authenticate the exact two parents of the recorded GitHub merge commit."""
+    base = repair_base(report)
+    request = report["source"].get("request") or {}
+    if not report.get("pr") or "pr_base" not in request:
+        return
+    parents = _git("rev-list", "--parents", "-n", "1", base, cwd=root).split()
+    if parents != [base, request["pr_base"], request["pr_head"]]:
+        raise ValueError("Failed PR checkout is not the recorded merge of base and head")
+
+
 def incident_context(report: dict, yaml: str) -> dict:
     from ..versions import TRIPLETS
     incident = validate_triage(report, yaml)
     source = report["source"]
-    base = report["pr"]["head_sha"] if report.get("pr") else source["head_sha"]
+    base = repair_base(report)
     triplets = sorted({job["triplet"] for job in incident.jobs})
     if not triplets or not set(triplets).issubset(TRIPLETS):
         raise ValueError("Invalid incident target architectures")
@@ -66,6 +100,7 @@ def prepare_context(report: dict, yaml: str) -> dict:
     base = data["base_sha"]
     trusted = _git("rev-parse", "HEAD")
     _git("fetch", "origin", base)
+    require_merge_checkout(report)
     # Check before changing any checkout. Verify never changes its trusted root.
     # Workflow code is from trusted main. An older/incompatible failed run must
     # be rebuilt with current tools, not execute different code with Agent secrets.
