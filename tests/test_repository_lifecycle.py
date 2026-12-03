@@ -15,7 +15,7 @@ from unittest.mock import patch, Mock
 import yaml
 
 from ffbuild import catalog, publication, updates, run_artifacts
-from ffbuild.autoheal import duplicates, github, ledger
+from ffbuild.autoheal import pr_state, github
 from ffbuild.autoheal.scope import check_pr
 from ffbuild.identity import archive_name, variant_name, record_release_tag
 from ffbuild.native_abi import build_requests
@@ -60,7 +60,7 @@ def records(rows, tag=None):
 def pr(number, head, *, master=False, author=BOT):
     version = "master" if master else "8.1.3"
     return {"number":number,"state":"open","user":{"login":author},
-            "head":{"ref":ledger.branch_name(version,SIG,number),"sha":head,"repo":{"full_name":REPO}},
+            "head":{"ref":pr_state.repair_branch(version,number,1),"sha":head,"repo":{"full_name":REPO}},
             "base":{"ref":"main","sha":"f"*40},"labels":[{"name":"version:"+version}]}
 
 
@@ -222,20 +222,20 @@ class DuplicateLifecycle(unittest.TestCase):
     def test_all_occurrences_filter_human_prs(self):
         first, second, human = pr(1,SHA),pr(2,"c"*40),pr(3,"d"*40,author="human")
         with patch.dict(os.environ,{"GITHUB_REPOSITORY":REPO}),patch.object(github,"collection",return_value=[first,second,human]):
-            self.assertEqual([1,2],[x["number"] for x in duplicates.open_repairs("8.1.3",SIG)])
+            self.assertEqual([1,2],[x["number"] for x in pr_state.open_repairs("8.1.3")])
 
     def test_report_without_patch_cannot_trigger_delivery(self):
         from ffbuild.autoheal.delivery import deliver
         source={"schema":1,"trusted_repair_source":True,"automatic_version_pr":True,
                 "source":{"run_id":100,"run_attempt":1,"head_sha":SHA},
-                "pr":{"number":1,"head":ledger.branch_name("8.1.3",SIG),"head_sha":SHA},
+                "pr":{"number":1,"head":pr_state.repair_branch("8.1.3",100,1),"head_sha":SHA},
                 "groups":[{"yaml":"8.1.3","signature":SIG,"phase":"build","repairable":True,
                            "jobs":[{"variant_id":"a","abi_hash":"d"*64}]}]}
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             (root/"manifest.json").write_text(json.dumps({"schema":1,"mode":"duplicate-only"}))
             with patch("ffbuild.autoheal.delivery.run") as run:
-                with self.assertRaisesRegex(ValueError,"Repair artifact or manifest missing"):
+                with self.assertRaisesRegex(ValueError,"Candidate does not match"):
                     deliver(source,"8.1.3",root)
                 run.assert_not_called()
 

@@ -275,7 +275,7 @@ def check_worktree(target: str, base: str, root: Path, *, allow_new: bool = Fals
     for status, path in staged:
         if path not in delta:
             raise ValueError(f"Staged change hidden by worktree: {path}")
-    runtime_files = {"agent_context.json", "failed_steps_hint.txt", "fix_report.md", "autoheal-triage.json", "validation-plan.json"}
+    runtime_files = {"agent_context.json", "failed_steps_hint.txt", "fix_report.md", "autoheal-triage.json"}
     runtime_dirs = {"error_logs"}
     for path in _git(root, "ls-files", "--others", "--exclude-standard", "-z").decode("utf-8").split("\0"):
         if not path or path in runtime_files or path.split("/")[0] in runtime_dirs:

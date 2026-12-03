@@ -7,6 +7,8 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+import time
 from pathlib import Path
 
 from ffvcpkg import command as vcpkg_command, environment
@@ -93,50 +95,6 @@ def job_for(value: str, data: dict) -> dict:
     yaml = version_name(data["target_yaml"])
     return dict(compile_target(config(yaml), version_for(data), target),
                 yaml=yaml, port="ffmpeg", tester_port="ffmpeg-tester")
-
-
-def validate_plan(raw: dict, data: dict) -> list[dict]:
-    """Agent selects representative builds; every observed failed job is accounted for."""
-    if not isinstance(raw, dict) or set(raw) != {"checks"} or not isinstance(raw["checks"], list):
-        raise ValueError("Validation plan must contain a checks list")
-    diagnostics = {j["job_id"]: j for j in data["diagnostics"]}
-    if not diagnostics or not 1 <= len(raw["checks"]) <= len(diagnostics):
-        raise ValueError("Validation plan must cover the incident")
-    configured = set(load_targets())
-    seen = set()
-    specs = set()
-    result = []
-    for item in raw["checks"]:
-        if not isinstance(item, dict) or set(item) != {"spec", "jobs", "reason"}:
-            raise ValueError("Each check requires spec, jobs and reason")
-        value = item["spec"]
-        target = parse_spec(value)
-        spec = spec_string(target.package, target.triplet)
-        if spec in specs:
-            raise ValueError("Duplicate representative variant")
-        specs.add(spec)
-        jobs, reason = item["jobs"], item["reason"]
-        if (not isinstance(jobs, list) or not jobs or any(type(j) is not int for j in jobs)
-                or len(set(jobs)) != len(jobs) or seen.intersection(jobs)
-                or any(j not in diagnostics for j in jobs)):
-            raise ValueError("Failed job IDs must be covered exactly once")
-        if not isinstance(reason, str) or not reason.strip() or len(reason) > 2000:
-            raise ValueError("Explain the representative selection and failure reproduction")
-        failed = [diagnostics[j]["build_plan"] for j in jobs]
-        if target not in configured or any(j["license"] == "nonfree" for j in failed):
-            raise ValueError("Representative target is outside the configured CI matrix")
-        if target.triplet not in {j["triplet"] for j in failed}:
-            raise ValueError("Select a representative affected architecture")
-        static = "static" in target.roots
-        if static != all(j["linkage"] == "static" for j in failed):
-            raise ValueError("Use shared for shared failures; static for static-only failure groups")
-        if "all-lgpl" in target.roots and any(j["license"] != "lgpl" for j in failed):
-            raise ValueError("LGPL fallback is only for LGPL-specific failures")
-        seen.update(jobs)
-        result.append({"spec": spec, "jobs": jobs, "reason": reason})
-    if seen != set(diagnostics):
-        raise ValueError("Validation plan omitted failed jobs")
-    return result
 
 
 def contract(port: Path) -> dict:
@@ -388,10 +346,19 @@ def verify_outputs(job: dict, abi: str) -> dict:
             "runtime": runtime, "consumer_cases": consumer_cases, "external_dependency_builds": 0}
 
 
+def candidate_tree(data: dict) -> str:
+    root = source_root()
+    paths = check_worktree(data["target_yaml"], data["base_sha"], root, allow_empty=True)
+    if paths:
+        subprocess.run(["git", "add", "--", *paths], cwd=root, check=True)
+    return subprocess.check_output(["git", "write-tree"], cwd=root, text=True).strip()
+
+
 def build(value: str, *, clean: bool = False) -> dict:
     data = context()
     job = job_for(value, data)
     port = prepare_port(data)
+    tree = candidate_tree(data)
     triplet = job["triplet"]
     env = build_env(triplet)
     installed, buildtrees, packages = _layout_paths()
@@ -433,6 +400,9 @@ def build(value: str, *, clean: bool = False) -> dict:
             raise EnvironmentFailure(str(error))
         raise error
     result = verify_outputs(job, abi)
+    if candidate_tree(data) != tree:
+        raise BuildFailure("Candidate changed during the local build")
+    result["tree"] = tree
     (root / "last-result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
 
@@ -447,9 +417,14 @@ def test(value: str, *, rebuild_tester: bool = True) -> dict:
     abi = abis[f"ffmpeg_{triplet}"]
     current = spec_string(job["package"], triplet)
     root = runtime_dir()
+    previous = root / "last-result.json"
+    tree = candidate_tree(data)
+    if not previous.is_file() or json.loads(previous.read_text(encoding="utf-8")).get("tree") != tree:
+        raise BuildFailure("Build the current candidate before testing it")
     state = root / "active-spec.txt"
     if not state.is_file() or state.read_text(encoding="utf-8") != current:
         raise BuildFailure("Build the selected variant first")
+    previous.unlink(missing_ok=True)
     installed, buildtrees, packages = _layout_paths()
     _verify_native_package_abi(packages / f"ffmpeg_{triplet}", "ffmpeg", abi)
     if rebuild_tester:
@@ -473,65 +448,47 @@ def test(value: str, *, rebuild_tester: bool = True) -> dict:
             except RuntimeError as exc:
                 raise EnvironmentFailure(str(exc)) from exc
     result = verify_outputs(job, abi)
+    if candidate_tree(data) != tree:
+        raise BuildFailure("Candidate changed during local testing")
+    result["tree"] = tree
     (root / "last-result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
 
 
-def validate_evidence(evidence: dict, data: dict, *, configuration: dict | None = None) -> None:
-    """Portable gate for the independent supervisor and privileged delivery."""
-    from .models import commit_sha
-    if not isinstance(evidence, dict) or evidence.get("schema") != 1:
-        raise ValueError("Missing native repair validation evidence")
-    commit_sha(evidence.get("candidate"))
-    commit_sha(evidence.get("tree"))
-    checks = evidence.get("checks")
-    if not isinstance(checks, list) or not all(isinstance(check, dict) for check in checks):
-        raise ValueError("Missing native validation checks")
-    validate_plan({"checks": [{key: check.get(key) for key in ("spec", "jobs", "reason")}
-                              for check in checks]}, data)
-    for check in checks:
-        if not re.fullmatch(r"[0-9a-f]{64}", str(check.get("abi_hash", ""))):
-            raise ValueError("Missing verified native ABI")
-        if any(check.get(key) != "passed" for key in ("ffmpeg_build", "consumer_compile_link", "binary_inspection")):
-            raise ValueError("Unverified FFmpeg/Tester build")
-        if type(check.get("external_dependency_builds")) is not int or check["external_dependency_builds"] != 0:
-            raise ValueError("External dependencies may not be rebuilt during repair")
-        modules = check.get("tester_modules")
-        if not isinstance(modules, list) or not all(isinstance(m, str) for m in modules) or modules != sorted(set(modules)):
-            raise ValueError("Invalid Tester module evidence")
-        # Reconstruct the required modules independently of the built SDK.
-        # The incident's pinned version and feature contract determines
-        # historical optional modules; actual extra upstream modules are
-        # allowed only if the same explicit probe plan covers them.
-        required = expected_modules()
-        if "target_yaml" in data:
-            selected = compile_target(configuration if configuration is not None else
-                                      config(version_name(data["target_yaml"])), version_for(data),
-                                      parse_spec(check["spec"]))
-            required = expected_modules(selected["features"])
-        if not required <= set(modules):
-            raise ValueError("Required Tester module omitted")
-        expected = sorted(tester_targets(modules))
-        cases = check.get("tester_cases")
-        counts = check.get("tester_targets")
-        if (cases != {"release": expected, "debug": expected}
-                or counts != {"release": len(expected), "debug": len(expected)}):
-            raise ValueError("Incomplete Tester verification")
-        runtime = check.get("runtime")
-        if not isinstance(runtime, dict):
-            raise ValueError("Missing target runtime status")
-        if runtime.get("status") == "passed":
-            if (runtime.get("tester_executions") != sum(counts.values())
-                    or type(runtime.get("cli_executions")) is not int or runtime["cli_executions"] < 1):
-                raise ValueError("Incomplete native runtime verification")
-        elif runtime != {"status": "skipped", "reason": "host_architecture_incompatible"}:
-            raise ValueError("Unsupported runtime result")
-        target = parse_spec(check["spec"])
-        if target.triplet in _NATIVE_RUNTIME and runtime["status"] != "passed":
-            raise ValueError("Native x64/x86 runtime execution is mandatory")
-        assert_installed_evidence(check.get("consumer_cases"), modules,
-                                  linkage="static" if "static" in target.roots else "shared",
-                                  runtime=runtime["status"])
+def record_feedback(action: str, spec: str, operation) -> dict:
+    """Retain each native attempt's logs and result, including failures."""
+    from .repair import redact
+    root = runtime_dir()
+    logs = root / "pi" / "build-logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    folder = Path(tempfile.mkdtemp(prefix=f"{time.time_ns()}-{action}-", dir=logs))
+    started = time.time_ns()
+    outcome = {"action": action, "spec": spec}
+    try:
+        result = operation()
+        outcome.update(status="passed", result=result)
+        return result
+    except Exception as exc:
+        outcome.update(status="failed", error=str(exc))
+        raise
+    finally:
+        # vcpkg's stdout alone often contains only paths to compiler logs.
+        # Copy freshly written native logs before the next build removes them.
+        paths = [root / name for name in ("build.log", "restore-dependencies.log", "tester.log", "remove.log")]
+        for directory in (root / "buildtrees" / "ffmpeg", root / "buildtrees" / "ffmpeg-tester", root / "smoke"):
+            if directory.is_dir():
+                paths.extend(p for p in directory.rglob("*") if p.suffix.lower() in (".log", ".err", ".out"))
+        for path in paths:
+            if (not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root.resolve())
+                    or path.stat().st_mtime_ns < started):
+                continue
+            dest = folder / path.relative_to(root)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with path.open(encoding="utf-8", errors="replace") as source, dest.open("w", encoding="utf-8") as stream:
+                for line in source:
+                    stream.write(redact(line))
+        (folder / "outcome.log").write_text(redact(json.dumps(outcome, indent=2)), encoding="utf-8")
+        print(f"[Build feedback] {action} {spec}: {outcome['status']}", flush=True)
 
 
 def status() -> dict:

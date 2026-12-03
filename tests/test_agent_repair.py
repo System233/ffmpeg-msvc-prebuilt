@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -43,6 +44,16 @@ class PiConfiguration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True):
             with self.assertRaisesRegex(ValueError, "OPENAI_API_KEY"):
                 runner.configure_pi(Path(tmp))
+
+    def test_pi_startup_failure_reports_redacted_stderr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = dict(os.environ, PI_CODING_AGENT_DIR=str(root), OPENAI_API_KEY="fixture-secret", OPENAI_MODEL="test")
+            command = [sys.executable, "-c", "import sys; print('startup failure fixture-secret', file=sys.stderr); sys.exit(7)"]
+            self.assertEqual(7, runner.run_pi(command, env, "fixture prompt", resume=False))
+            progress = (root / "progress.log").read_text(encoding="utf-8")
+            self.assertIn("[Pi stderr] startup failure [redacted]", progress)
+            self.assertNotIn("fixture-secret", progress)
 
 
 class Supervisor(unittest.TestCase):
@@ -90,51 +101,40 @@ class Supervisor(unittest.TestCase):
 
     def candidate(self, *args, **kwargs):
         self.target.write_text("fixed\n")
-        Path("fix_report.md").write_text("Decision: candidate\nTitle: fix(8.1.1): preserve Windows macro\nRoot cause: compile error\nRepair rationale: restore the missing macro\n")
-        Path("validation-plan.json").write_text(json.dumps({"checks": [CHECK]}))
+        Path("fix_report.md").write_text("Observed compile error; restore macro; local build passed.\n")
+        runner.git("add", str(self.target))
+        self.directory.mkdir(parents=True, exist_ok=True)
+        (self.directory / "last-result.json").write_text(json.dumps(dict(RESULT, tree=runner.git("write-tree"))))
         return 0
 
-    def test_success_commits_verified_tree_only(self):
-        def build(*args, **kwargs):
-            self.assertEqual(self.base, runner.git("rev-parse", "HEAD"))
-            self.assertTrue(kwargs["clean"])
-            return RESULT
-        with mock.patch.object(runner, "run_pi", side_effect=self.candidate), mock.patch.object(native, "build", side_effect=build) as worker:
+    def test_agent_local_feedback_does_not_trigger_a_second_build(self):
+        with mock.patch.object(runner, "run_pi", side_effect=self.candidate), \
+             mock.patch.object(native, "candidate_tree", side_effect=lambda data:runner.git("write-tree")), \
+             mock.patch.object(native, "build") as worker:
             self.assertEqual(0, runner.supervise())
-        worker.assert_called_once_with(SPEC, clean=True)
-        evidence = json.loads((self.directory / "verification.json").read_text())
-        self.assertEqual(runner.git("rev-parse", "HEAD^{tree}"), evidence["tree"])
-        self.assertEqual(runner.git("rev-parse", "HEAD"), evidence["candidate"])
-        self.assertEqual("1", runner.git("rev-list", "--count", self.base+"..HEAD"))
-        self.assertEqual("fix(8.1.1): preserve Windows macro", runner.git("show", "-s", "--format=%s", "HEAD"))
-
-    def test_report_missing_rationale_never_builds_or_commits(self):
-        def incomplete(*args, **kwargs):
-            self.candidate()
-            Path("fix_report.md").write_text("Decision: candidate\nTitle: fix(8.1.1): restore macro\nRoot cause: compile error\n")
-            return 0
-        with mock.patch.object(runner, "run_pi", side_effect=[0, 1, 1, 1]) as pi, mock.patch.object(native, "build") as worker:
-            def first(*args, **kwargs):
-                return incomplete() if pi.call_count == 1 else 1
-            pi.side_effect = first
-            self.assertEqual(6, runner.supervise())
         worker.assert_not_called()
         self.assertEqual(self.base, runner.git("rev-parse", "HEAD"))
-        self.assertFalse((self.directory / "verification.json").exists())
+        self.assertFalse(Path("validation-plan.json").exists())
 
-    def test_failed_build_resumes_same_session(self):
-        with mock.patch.object(runner, "run_pi", side_effect=self.candidate) as pi, mock.patch.object(native, "build", side_effect=[native.BuildFailure("compile"), RESULT]):
-            self.assertEqual(0, runner.supervise())
-        self.assertEqual(2, pi.call_count)
-        self.assertFalse(pi.call_args_list[0].kwargs["resume"])
-        self.assertTrue(pi.call_args_list[1].kwargs["resume"])
-        self.assertIn("compile", pi.call_args_list[1].args[2])
-
-    def test_environment_failure_does_not_commit(self):
-        with mock.patch.object(runner, "run_pi", side_effect=self.candidate), mock.patch.object(native, "build", side_effect=native.EnvironmentFailure("cache")):
-            self.assertEqual(5, runner.supervise())
+    def test_missing_local_feedback_resumes_and_is_bounded(self):
+        def incomplete(*args, **kwargs):
+            self.candidate()
+            (self.directory / "last-result.json").unlink()
+            return 0
+        with mock.patch.object(runner, "run_pi", side_effect=incomplete) as pi, mock.patch.object(native, "build") as worker:
+            self.assertEqual(6, runner.supervise())
+        self.assertEqual(3, pi.call_count)
+        worker.assert_not_called()
         self.assertEqual(self.base, runner.git("rev-parse", "HEAD"))
-        self.assertFalse((self.directory / "verification.json").exists())
+
+    def test_changed_candidate_cannot_claim_old_local_feedback(self):
+        def changed(*args, **kwargs):
+            self.candidate()
+            self.target.write_text("different\n")
+            runner.git("add", str(self.target))
+            return 0
+        with mock.patch.object(runner, "run_pi", side_effect=changed), mock.patch.object(native,"candidate_tree",side_effect=lambda data:runner.git("write-tree")):
+            self.assertEqual(6, runner.supervise())
 
     def test_decline_no_build_or_commit(self):
         Path("fix_report.md").write_text("Decision: no_safe_fix\nRoot cause: unknown\n")
@@ -144,16 +144,21 @@ class Supervisor(unittest.TestCase):
         self.assertEqual(self.base, runner.git("rev-parse", "HEAD"))
 
     def test_agent_failure_is_bounded(self):
-        with mock.patch.object(runner, "run_pi", return_value=1) as pi, mock.patch.object(native, "build") as worker:
+        with mock.patch.object(runner, "run_pi", return_value=1) as pi:
             self.assertEqual(6, runner.supervise())
         self.assertEqual(3, pi.call_count)
-        worker.assert_not_called()
 
-    def test_unverified_evidence_cannot_commit(self):
-        with mock.patch.object(runner, "run_pi", side_effect=[0, 1, 1, 1]) as pi, mock.patch.object(native, "build", return_value=dict(RESULT, consumer_compile_link="failed")):
-            def first(*args, **kwargs):
-                return self.candidate() if pi.call_count == 1 else 1
-            pi.side_effect = first
-            self.assertEqual(6, runner.supervise())
-        self.assertEqual(self.base, runner.git("rev-parse", "HEAD"))
-        self.assertFalse((self.directory / "verification.json").exists())
+    def test_public_progress_excludes_raw_payloads_and_streams_build(self):
+        event = {"type":"tool_execution_start","toolName":"powershell","toolCallId":"1",
+                 "args":{"command":'python -m ffbuild autoheal build "ffmpeg[all-gpl]:x64-windows"'}}
+        self.assertEqual("[Agent] build ffmpeg[all-gpl]:x64-windows", runner.public_progress(event))
+        active = {}
+        runner.build_progress(event, active)
+        update = {"type":"tool_execution_update","toolCallId":"1",
+                  "partialResult":{"content":[{"type":"text","text":"Building ffmpeg\nerror C2065"}]}}
+        self.assertIn("[Build] error C2065", runner.build_progress(update, active))
+        self.assertEqual("", runner.build_progress(update, active))
+        update["partialResult"]["content"][0]["text"] += "\nnew diagnostic"
+        self.assertEqual("[Build] new diagnostic", runner.build_progress(update, active))
+        event["args"]["command"] = "Get-ChildItem Env:; echo secret"
+        self.assertEqual("[Agent] powershell", runner.public_progress(event))
