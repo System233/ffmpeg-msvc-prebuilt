@@ -82,6 +82,10 @@ def classify(job: dict, log_text: str) -> tuple[str, str, bool]:
     if job.get("conclusion") == "timed_out" or any(
             s.get("conclusion") == "timed_out" for s in job.get("steps", [])):
         return ("environment", "timeout", False)
+    if any(step == "validate independent installed sdk consumers" for step in failed):
+        return ("sdk", "installed_consumer", False)
+    if any(step == "validate extracted public sdk and cli" for step in failed):
+        return ("sdk", "distribution_consumer", False)
     if any("verify and package" in step for step in failed):
         return ("package", "packaging", False)
     if any("verify worker vcpkg abi" in step for step in failed):

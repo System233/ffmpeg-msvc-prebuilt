@@ -82,7 +82,7 @@ def round_from_commit(raw: dict[str, Any], incident: str) -> RepairRound:
         if ((raw.get("author") or {}).get("login") != BOT or
                 (raw.get("committer") or {}).get("login") != BOT):
             raise ValueError("Audit trailer is not from the authorized bot")
-        if commit_sha((raw.get("commit", {}).get("tree") or {}).get("sha")) != audit.tree:
+        if commit_sha((raw.get("commit", {}).get("tree") or {}).get("sha")) != (audit.delivery_tree or audit.tree):
             raise ValueError("Audit trailer does not match repair commit tree")
     details = RepairDetails.from_trailer(values["Details"]) if "Details" in values else None
     if details is not None and audit is None:

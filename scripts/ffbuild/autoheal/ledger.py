@@ -54,12 +54,15 @@ class AuditReport:
     tree: str
     patch_sha256: str
     summary: str
+    delivery_tree: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.run_id) is not int or self.run_id < 1 or type(self.attempt) is not int or self.attempt < 1:
             raise ValueError("Invalid audit workflow provenance")
         if not isinstance(self.tree, str) or not _SHA.fullmatch(self.tree):
             raise ValueError("Invalid audited candidate tree")
+        if self.delivery_tree is not None and (not isinstance(self.delivery_tree, str) or not _SHA.fullmatch(self.delivery_tree)):
+            raise ValueError("Invalid delivered candidate tree")
         if not isinstance(self.patch_sha256, str) or not _SIGNATURE.fullmatch(self.patch_sha256):
             raise ValueError("Invalid audited patch digest")
         if not isinstance(self.summary, str) or not self.summary.strip() or len(self.summary) > 8000:
@@ -67,7 +70,10 @@ class AuditReport:
 
     def trailer(self) -> str:
         # Encode untrusted model text: it must never inject a commit trailer.
-        raw = json.dumps(asdict(self), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        payload = asdict(self)
+        if self.delivery_tree is None:
+            del payload["delivery_tree"]  # preserve existing authenticated trailers
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         return base64.urlsafe_b64encode(raw).decode("ascii")
 
     @classmethod

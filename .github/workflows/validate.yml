@@ -4,6 +4,12 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
 
+# PR creation and labeling can arrive together; only the latest event should
+# continue validation. Label changes still recheck the authorization gate.
+concurrency:
+  group: ffbuild-validate-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
   pull-requests: read

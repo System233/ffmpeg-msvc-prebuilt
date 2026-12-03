@@ -459,18 +459,32 @@ class CacheExecution(unittest.TestCase):
             for name in ("ffmpeg", "ffmpeg-tester", "ffmpeg-deps", "zlib"):
                 overlay = root / "ports" / name
                 overlay.mkdir(parents=True)
-                (overlay / "portfile.cmake").write_text("original")
+                ci.write_json(overlay / "vcpkg.json", {"name": name, "version": "1.0"})
+                (overlay / "portfile.cmake").write_text("SHA512 " + "a"*128 + "\n")
             ci.write_json(root / "vcpkg-configuration.json", {"default-registry": {"baseline": "original"}})
-            with patch("ffbuild.versions.source_root", return_value=root):
+            with patch("ffbuild.versions.source_root", side_effect=AssertionError("Download identity must not inspect the source tree")):
                 original = ci.download_recipe(port)
                 for name in ("ffmpeg", "ffmpeg-tester", "ffmpeg-deps"):
                     (root / "ports" / name / "portfile.cmake").write_text("changed")
                 manifest["features"]["x64-windows-1"]["description"] = "changed"
                 ci.write_json(port / "vcpkg.json", manifest)
                 self.assertEqual(original, ci.download_recipe(port))
-                (root / "ports" / "zlib" / "portfile.cmake").write_text("changed")
-                self.assertNotEqual(original, ci.download_recipe(port))
-                (root / "ports" / "zlib" / "portfile.cmake").write_text("original")
+                recipe = root / "ports" / "zlib" / "portfile.cmake"
+                recipe.write_bytes(("SHA512 " + "a"*128 + "\r\n# build-only change\r\n").encode())
+                self.assertEqual(original, ci.download_recipe(port))
+                (recipe.parent / "fix.patch").write_bytes(b"changed source patch")
+                ci.write_json(recipe.parent / "vcpkg.json", {"name":"zlib", "version":"1.0", "port-version": 2})
+                self.assertEqual(original, ci.download_recipe(port))
+                recipe.write_text("SHA512 " + "b"*128 + "\n")
+                self.assertEqual(original, ci.download_recipe(port))
+                ci.write_json(recipe.parent / "vcpkg.json", {"name":"zlib", "version":"2.0"})
+                ci.write_json(root / "vcpkg-configuration.json", {"default-registry":{"baseline":"updated"}})
+                self.assertEqual(original, ci.download_recipe(port))
+                recipe.write_text("SHA512 " + "a"*128 + "\n")
+                self.assertEqual(original, ci.download_recipe(port))
+                manifest["features"]["arm64-windows-1"] = {"dependencies":[{"name":"zlib"}, "zlib"]}
+                ci.write_json(port / "vcpkg.json", manifest)
+                self.assertEqual(original, ci.download_recipe(port))
                 manifest["features"]["x64-windows-1"]["dependencies"].append("libpng")
                 ci.write_json(port / "vcpkg.json", manifest)
                 self.assertNotEqual(original, ci.download_recipe(port))
@@ -506,12 +520,18 @@ class CacheExecution(unittest.TestCase):
         previous = "ffbuild-downloads-2031.02.03-" + "b"*64 + "-" + "c"*64
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with patch.dict(os.environ, {"VCPKG_DOWNLOADS": directory}):
+            with patch.dict(os.environ, {"VCPKG_DOWNLOADS": directory, "VCPKG_TAG":"2031.02.03"}):
                 (root/"existing.tar.gz").write_bytes(b"old")
                 with patch.object(ci, "download_sources") as download:
                     self.assertEqual({"save_key": "", "download_key": previous},
                                      ci.populate_download_cache(key=key, matched_key=previous, global_plan=True))
                     download.assert_called_once_with(global_plan=True)
+                    previous_short = "ffbuild-downloads-2031.02.03-" + "b"*16
+                    self.assertEqual({"save_key":"", "download_key":previous_short},
+                                     ci.populate_download_cache(key=key, matched_key=previous_short, global_plan=True))
+                    for invalid in ("ffbuild-downloads-2031.02.04-"+"b"*16, "unexpected"):
+                        with self.assertRaisesRegex(ValueError, "Invalid source download cache identity"):
+                            ci.populate_download_cache(key=key, matched_key=invalid, global_plan=True)
                     def add(**kwargs):
                         (root/"new.tar.gz").write_bytes(b"new")
                     download.side_effect = add
@@ -566,6 +586,7 @@ class CacheExecution(unittest.TestCase):
         restore=next(s for s in steps if s.get("id")=="download-cache")
         self.assertTrue(lookup["with"]["lookup-only"])
         self.assertNotIn("restore-keys",lookup["with"])
+        self.assertEqual("${{ inputs.download_prefix }}", restore["with"]["restore-keys"])
         self.assertEqual(lookup["with"]["path"],restore["with"]["path"])
         self.assertEqual(lookup["with"]["key"],restore["with"]["key"])
         for step in steps[steps.index(lookup)+1:-1]:

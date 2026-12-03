@@ -190,6 +190,12 @@ class AuditGate(unittest.TestCase):
         with mock.patch.dict(os.environ, {"GITHUB_JOB": "audit", "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "2"}):
             with self.assertRaisesRegex(ValueError, "different workflow attempt"):
                 audit.candidate_identity(self.report, "8.1.1", self.candidate)
+            # A partial retry consumes the successful Verify producer's own attempt.
+            with mock.patch.dict(os.environ, {"FFBUILD_VERIFY_ATTEMPT": "1"}):
+                audit.candidate_identity(self.report, "8.1.1", self.candidate)
+            with mock.patch.dict(os.environ, {"FFBUILD_VERIFY_ATTEMPT": "2"}):
+                with self.assertRaisesRegex(ValueError, "different workflow attempt"):
+                    audit.candidate_identity(self.report, "8.1.1", self.candidate)
 
     def test_fresh_verifier_replays_exact_tree_and_replaces_agent_evidence(self):
         from ffbuild.autoheal import repair, build
