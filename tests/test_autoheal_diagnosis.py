@@ -77,6 +77,23 @@ class DiagnosisPolicy(unittest.TestCase):
         j["steps"].append({"name": "Unrecognized failed cleanup", "conclusion": "failure"})
         self.assertFalse(policy.classify(j, SOURCE_LOG)[2])
 
+    def test_sdk_failures_are_classified_and_report_evidence_is_retained(self):
+        row = plan_row()
+        report_name = f"sdk-consumer-a1-{row['id']}"
+        for step, category in (
+                ("Validate independent installed SDK consumers", "installed_consumer"),
+                ("Validate extracted public SDK and CLI", "distribution_consumer")):
+            failed = job(row, step=step)
+            self.assertEqual(("sdk", category, False), policy.classify(failed, SOURCE_LOG))
+            evidence = "public-sdk-tests.json: unresolved exported symbol"
+            result = triage.analyze(run_data(), 1, [failed], [artifact(row), {"name":report_name}],
+                                    {"jobs":[row]}, logs={artifact(row)["name"]:SOURCE_LOG},
+                                    sdk_logs={report_name:evidence})
+            entry = result["groups"][0]["jobs"][0]
+            self.assertEqual(report_name, entry["sdk_artifact"])
+            self.assertEqual(evidence, entry["diagnostic"])
+            self.assertFalse(result["groups"][0]["repairable"])
+
     def test_sixteen_workers_same_patch_one_stable_incident(self):
         rows = [plan_row("master", f"variant-{i}", triplet)
                 for i, triplet in enumerate(

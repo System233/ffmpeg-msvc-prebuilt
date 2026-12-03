@@ -325,9 +325,16 @@ class NativeValidation(unittest.TestCase):
         import yaml
         from ffbuild.versions import ROOT
         jobs=yaml.safe_load((ROOT/".github/workflows/auto-heal.yml").read_text(encoding="utf-8"))["jobs"]
-        for job in jobs.values():
+        for job_name, job in jobs.items():
             for step in job.get("steps",[]):
-                if step.get("uses","").startswith(("actions/upload-artifact","actions/download-artifact")):
-                    name=step.get("with",{}).get("name","")
-                    if name.startswith("autoheal-"):
-                        self.assertIn("a${{ github.run_attempt }}",name)
+                name=step.get("with",{}).get("name","")
+                if step.get("uses","").startswith("actions/upload-artifact") and name.startswith("autoheal-"):
+                    self.assertIn("a${{ github.run_attempt }}",name)
+                    self.assertEqual(name, job["outputs"]["artifact"])
+                if step.get("uses","").startswith("actions/download-artifact"):
+                    producer = name.removeprefix("${{ needs.").removesuffix(".outputs.artifact }}")
+                    self.assertIn(producer, job["needs"])
+                    self.assertIn("artifact", jobs[producer]["outputs"])
+        for job_name in ("audit", "deliver"):
+            self.assertEqual("${{ needs.verify.outputs.attempt }}", jobs[job_name]["env"]["FFBUILD_VERIFY_ATTEMPT"])
+        self.assertEqual("${{ needs.audit.outputs.attempt }}", jobs["deliver"]["env"]["FFBUILD_AUDIT_ATTEMPT"])

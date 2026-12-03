@@ -57,13 +57,3 @@ jobs:
           python -m ffbuild.data_git \
             --message 'retention: cleanup old builds' \
             --directory data
-
-  # ── Trigger pages rebuild ─────────────────────────────────────────────────
-  trigger-pages:
-    needs: cleanup
-    if: success()
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    uses: ./.github/workflows/pages.yml
