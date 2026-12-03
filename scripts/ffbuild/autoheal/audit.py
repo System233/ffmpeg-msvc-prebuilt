@@ -15,7 +15,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler, urlopen
 from .api import APIConfig, api_config
 from .build import validate_evidence, version_for, pin_args
 from .models import commit_sha, validate_triage
-from .repair import incident_context
+from .repair import incident_context, repair_base, require_merge_checkout
 from .scope import check_worktree, _tree
 from ..spec import read_spec, resolve_features, load_recipe, validate_repair_declaration
 from ..port import manifest_for, _policy_script
@@ -69,7 +69,7 @@ def candidate_identity(report: dict, yaml: str, output: Path, *, require_indepen
         raise ValueError("Empty repair patch")
     identity = {"yaml": yaml, "signature": incident.signature,
                 "run_id": report["source"]["run_id"], "run_attempt": report["source"]["run_attempt"],
-                "base_sha": commit_sha(report["pr"]["head_sha"] if report.get("pr") else report["source"]["head_sha"])}
+                "base_sha": repair_base(report)}
     binding = dict(identity, manifest_sha256=hashlib.sha256(raw).hexdigest())
     if manifest.get("decision") == "no_safe_fix":
         if manifest != dict(identity, schema=1, decision="no_safe_fix") or (output / "repair.patch").exists():
@@ -98,7 +98,7 @@ def candidate_identity(report: dict, yaml: str, output: Path, *, require_indepen
         # Also reject any receipt carrying a different run/attempt identity.
         if os.environ.get("GITHUB_JOB") in ("audit", "deliver"):
             if (origin["run_id"] != int(os.environ["GITHUB_RUN_ID"]) or
-                    origin["run_attempt"] != int(os.environ["GITHUB_RUN_ATTEMPT"])):
+                    origin["run_attempt"] != int(os.environ.get("FFBUILD_VERIFY_ATTEMPT", os.environ["GITHUB_RUN_ATTEMPT"]))):
                 raise ValueError("Isolated verification belongs to a different workflow attempt")
     evidence = manifest.get("validation")
     try:
@@ -378,6 +378,7 @@ def checked_candidate(report: dict, yaml: str, binding: dict, manifest: dict, pa
     """Replay inert bytes under trusted code, before any candidate execution."""
     base = binding["base_sha"]
     git(root, "fetch", "origin", base)
+    require_merge_checkout(report, root=root)
     with tempfile.TemporaryDirectory(prefix="ffbuild-static-audit-") as temp:
         scratch = Path(temp)
         before, after = scratch / "baseline", scratch / "candidate"

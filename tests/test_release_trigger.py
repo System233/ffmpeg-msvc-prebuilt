@@ -115,14 +115,19 @@ class TriggerTests(unittest.TestCase):
             maintained_versions(["4.4.7","4.4.8","7.0.2","7.1.5","7.2","9.0.2","9.1","9.1.2","9.2","master"]))
 
     def test_maintenance_enumerates_without_dispatch(self):
+        # Use a fixed source inventory, not the evolving repository versions.
+        inventory = ["3.4.14", "4.4.8", "5.1.10", "6.1.6", "7.1.5", "7.1.6",
+                     "8.1.3", "8.1.4", "9.1", "9.2"]
         env = {"GITHUB_EVENT_NAME":"push","GITHUB_REF":"refs/heads/main",
                "GITHUB_SHA":SHA,"GITHUB_REPOSITORY":REPO}
         payload = {"before":"b"*40,"after":SHA}
         with (patch.object(trigger,"git",return_value=SHA),
               patch.object(trigger,"main_head",return_value=SHA),
+              patch("ffbuild.versions.versions", return_value=inventory),
+              patch("ffbuild.versions.has_source", side_effect=lambda v: v != "9.2"),
               patch.object(subprocess,"run") as dispatch):
             result=trigger.maintained_targets(payload,env)
-            self.assertEqual(["3.4.14","4.4.8","5.1.10","6.1.6","7.1.5","8.1.3","9.1","master"],result)
+            self.assertEqual(["3.4.14","4.4.8","5.1.10","6.1.6","7.1.6","8.1.4","9.1","master"],result)
             dispatch.assert_not_called()
         with self.assertRaises(ValueError):
             trigger.maintained_targets(payload,dict(env,GITHUB_REF="refs/heads/feature"))

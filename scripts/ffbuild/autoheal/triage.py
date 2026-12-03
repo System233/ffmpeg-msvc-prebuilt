@@ -71,6 +71,26 @@ def _sample_log(run_id: int, artifact: str) -> str:
         return "\n".join(fragments)
 
 
+def _sample_sdk(run_id: int, artifact: str) -> str:
+    """Read the exact consumer acceptance report, not unrelated compiler logs."""
+    with tempfile.TemporaryDirectory(prefix="autoheal-sdk-") as temporary:
+        directory = Path(temporary)
+        github.download_artifact(run_id, artifact, directory)
+        reports = []
+        for name in ("installed-sdk-tests.json", "public-sdk-tests.json"):
+            file = directory / name
+            if not file.is_file() or file.is_symlink() or file.stat().st_size > 2_000_000:
+                continue
+            try:
+                report = json.loads(file.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, ValueError):
+                continue
+            if (isinstance(report, dict) and report.get("schema") == 1
+                    and report.get("passed") is False and isinstance(report.get("error"), str)):
+                reports.append(name + ": " + report["error"][-8000:])
+        return "\n".join(reports)
+
+
 def _signature(phase: str, classification: str, log: str, step: str) -> str:
     # Match a failed source patch by its identity, not volatile Hunk offsets.
     patch_key = patch_failure_key(log) if classification == "source_patch" else None
@@ -115,7 +135,8 @@ def _plan_from_artifact(run_id: int, attempt: int,
 
 
 def analyze(run: dict, attempt: int, jobs: list[dict], artifacts: list[dict],
-            plan: dict | None, *, logs: dict[str, str] | None = None) -> dict:
+            plan: dict | None, *, logs: dict[str, str] | None = None,
+            sdk_logs: dict[str, str] | None = None) -> dict:
     """Pure analysis of already-fetched evidence; logs keyed by artifact name."""
     if run.get("name") not in BUILD_WORKFLOWS:
         raise ValueError("Not an allowlisted FFmpeg build workflow")
@@ -140,6 +161,9 @@ def analyze(run: dict, attempt: int, jobs: list[dict], artifacts: list[dict],
         artifact = f"build-logs-a{attempt}-{plan_row['yaml']}-{plan_row['id']}"
         log_text = log_overrides.get(artifact, "")
         phase, reason, repairable = classify(job, log_text)
+        sdk_artifact = f"sdk-consumer-a{attempt}-{plan_row['id']}"
+        if phase == "sdk" and sdk_artifact in available:
+            log_text = (sdk_logs or {}).get(sdk_artifact, "") or log_text
         if job.get("conclusion") == "timed_out":
             phase, reason, repairable = "environment", "timeout", False
         failed_steps = [step.get("name", "") for step in job.get("steps", [])
@@ -154,6 +178,8 @@ def analyze(run: dict, attempt: int, jobs: list[dict], artifacts: list[dict],
             "signature": _signature(phase, reason, log_text, "; ".join(failed_steps)),
             "diagnostic": "\n".join(log_text.splitlines()[-20:])[-2000:],
         }
+        if phase == "sdk":
+            entry["sdk_artifact"] = sdk_artifact if sdk_artifact in available else ""
         by_yaml[plan_row["yaml"]].append(entry)
     groups = []
     for yaml_name, units in sorted(by_yaml.items()):
@@ -332,6 +358,7 @@ def triage_run(run_id: int, attempt: int | None = None, *,
                 raise ValueError("Cross-version plan rejected")
             jobs = [job for job in jobs if _matching_job(job, plan["jobs"]) is not None]
     samples: dict[str, str] = {}
+    sdk_samples: dict[str, str] = {}
     if plan is not None:
         available = _artifact_names(artifacts)
         for job in jobs:
@@ -341,9 +368,13 @@ def triage_run(run_id: int, attempt: int | None = None, *,
             if not matched:
                 continue
             artifact = f"build-logs-a{attempt}-{matched['yaml']}-{matched['id']}"
+            if classify(job, "")[0] == "sdk":
+                sdk_artifact = f"sdk-consumer-a{attempt}-{matched['id']}"
+                if sdk_artifact in available and sdk_artifact not in sdk_samples:
+                    sdk_samples[sdk_artifact] = _sample_sdk(run_id, sdk_artifact)
             if artifact in available and artifact not in samples:
                 samples[artifact] = _sample_log(run_id, artifact)
-    result = analyze(run, attempt, jobs, artifacts, plan, logs=samples)
+    result = analyze(run, attempt, jobs, artifacts, plan, logs=samples, sdk_logs=sdk_samples)
     result["pr"] = ({"number": pr["number"], "head": pr["head"]["ref"],
                      "head_sha": pr["head"]["sha"], "author": pr["user"]["login"]}
                     if pr else None)
@@ -419,6 +450,10 @@ def triage_run(run_id: int, attempt: int | None = None, *,
         trusted = False
     if not pr and not request:
         trusted = False
+    # Keep the successful PR's build provenance too; the merge gate must
+    # compare the exact tested tree with the current merge candidate.
+    if pr and trusted and plan is not None and isinstance(plan.get("request"), dict):
+        result["source"]["request"] = plan["request"]
     # Successful PRs may merge only after the complete target matrix ran.
     from ..release_trigger import complete_pr_build
     verification_jobs = jobs
@@ -443,10 +478,6 @@ def triage_run(run_id: int, attempt: int | None = None, *,
     if attempt != int(run["run_attempt"]):
         trusted = False  # never repair stale attempts
     result["trusted_repair_source"] = trusted
-    # PR diagnostics also need the pinned upstream snapshot. This is evidence
-    # from the matched plan, not a new authorization condition.
-    if trusted and pr and plan is not None and isinstance(plan.get("request"), dict):
-        result["source"]["request"] = plan["request"]
     if not trusted:
         for group in result["groups"]:
             group["repairable"] = False

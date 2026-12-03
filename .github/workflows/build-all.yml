@@ -16,6 +16,17 @@ permissions:
   pull-requests: read
 
 jobs:
+  validate:
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch')
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python
+      - run: python -m unittest discover -s tests
+
   scan:
     if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch')
     runs-on: ubuntu-latest
@@ -33,7 +44,7 @@ jobs:
         run: python -m ffbuild.release_trigger maintained --github-output
 
   seed-setup:
-    needs: scan
+    needs: [scan, validate]
     if: needs.scan.outputs.versions != '[]'
     uses: ./.github/workflows/seed-setup.yml
 

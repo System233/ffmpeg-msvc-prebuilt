@@ -28,13 +28,21 @@ class WorkflowReleasePolicyTests(unittest.TestCase):
                           "retention-cleanup.yml": ["0 0 * * 0"]}, schedules)
         self.assertNotIn("schedule", workflow("build-all.yml")["on"])
 
+    def test_retention_only_pushes_data_and_pages_follows_data_push(self):
+        self.assertEqual({"cleanup"}, set(workflow("retention-cleanup.yml")["jobs"]))
+        self.assertIn("data", workflow("pages.yml")["on"]["push"]["branches"])
+
     def test_build_all_native_matrix_and_separate_pr_validation(self):
         ci = workflow("build-all.yml")
         self.assertEqual({"push", "workflow_dispatch"}, set(ci["on"]))
         self.assertEqual({"parallel"}, set(ci["on"]["workflow_dispatch"]["inputs"]))
         self.assertEqual("number", ci["on"]["workflow_dispatch"]["inputs"]["parallel"]["type"])
         self.assertEqual("0", ci["on"]["workflow_dispatch"]["inputs"]["parallel"]["default"])
-        self.assertEqual({"scan", "seed-setup", "build"}, set(ci["jobs"]))
+        self.assertEqual({"validate", "scan", "seed-setup", "build"}, set(ci["jobs"]))
+        self.assertEqual("windows-2022", ci["jobs"]["validate"]["runs-on"])
+        self.assertEqual(ci["jobs"]["scan"]["if"], ci["jobs"]["validate"]["if"])
+        self.assertIn("python -m unittest discover -s tests", [s.get("run") for s in ci["jobs"]["validate"]["steps"]])
+        self.assertEqual(["scan", "validate"], ci["jobs"]["seed-setup"]["needs"])
         build = ci["jobs"]["build"]
         self.assertEqual(["scan", "seed-setup"], build["needs"])
         self.assertEqual("./.github/workflows/seed-setup.yml", ci["jobs"]["seed-setup"]["uses"])
@@ -80,6 +88,10 @@ class WorkflowReleasePolicyTests(unittest.TestCase):
 
         validate = workflow("validate.yml")
         self.assertEqual({"pull_request"}, set(validate["on"]))
+        self.assertEqual({"opened", "synchronize", "reopened", "labeled", "unlabeled"},
+                         set(validate["on"]["pull_request"]["types"]))
+        self.assertEqual("ffbuild-validate-pr-${{ github.event.pull_request.number }}", validate["concurrency"]["group"])
+        self.assertEqual("true", validate["concurrency"]["cancel-in-progress"])
         scope = next(step for step in validate["jobs"]["validate"]["steps"] if step.get("id") == "scope")
         self.assertEqual("bash", scope["shell"])
         self.assertIn("release_trigger pr-gate", str(validate["jobs"]["validate"]["steps"]))
