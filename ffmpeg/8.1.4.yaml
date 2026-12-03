@@ -1,0 +1,6 @@
+extends: '8.1'
+source:
+  method: git
+  repo: ffmpeg/ffmpeg
+  ref: n${VERSION}
+  sha512: 81e823efa7ea4174daf7e882fa7081ab96b222cbd72190f8c04d183ce4df6d3d4a41ffdb550744be98a64181615cae95312b3bd710565942de20a57e757f8a30
