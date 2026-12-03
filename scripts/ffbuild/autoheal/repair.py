@@ -167,16 +167,14 @@ def redact(text: str) -> str:
     return text.replace(key, "[redacted]") if key else text
 
 
-def candidate_report(path: Path, target: str) -> dict[str, str]:
+def candidate_report(path: Path) -> str:
     """A human-readable report, not a validation or authorization protocol."""
-    from ..messages import repair_title
     if not path.is_file() or path.is_symlink() or path.stat().st_size > 65536:
         raise ValueError("Missing repair report")
     report = redact(path.read_text(encoding="utf-8")).strip()
     if not report or re.search(r"(?m)^Decision: no_safe_fix[ \t]*$", report):
         raise ValueError("Missing candidate repair report")
-    title = re.search(r"(?m)^Title: (.+)$", report)
-    return {"subject": repair_title(target, title[1] if title else ""), "report": report}
+    return report
 
 
 def step_summary(text: str) -> None:
@@ -222,16 +220,16 @@ def repair(report: dict, yaml: str, output: Path) -> None:
     key = os.environ.get("OPENAI_API_KEY")
     if not patch or (key and key.encode("utf-8") in patch):
         raise ValueError("Empty or credential-containing candidate")
-    fields = candidate_report(Path("fix_report.md"), yaml)
+    description = candidate_report(Path("fix_report.md"))
     # Local feedback is not independent verification. It is supplied to the
     # reviewer as supporting evidence, never used to authorize a merge.
     feedback = json.loads((native.runtime_dir() / "last-result.json").read_text(encoding="utf-8"))
     if feedback.get("tree") != tree:
         raise ValueError("Final candidate differs from the local build feedback")
-    text = fields["report"] + "\n\nFull independent PR CI: pending.\n"
+    text = description + "\n\nFull independent PR CI: pending.\n"
     report_bytes = text.encode("utf-8")
     manifest = dict(identity, decision="candidate", tree=tree, paths=paths,
-                    subject=fields["subject"], patch_sha256=hashlib.sha256(patch).hexdigest(),
+                    patch_sha256=hashlib.sha256(patch).hexdigest(),
                     report_sha256=hashlib.sha256(report_bytes).hexdigest(),
                     local_feedback=json.loads(redact(json.dumps(feedback))))
     (output / "repair.patch").write_bytes(patch)

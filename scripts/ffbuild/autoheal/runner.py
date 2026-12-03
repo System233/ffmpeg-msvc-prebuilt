@@ -101,6 +101,11 @@ def build_progress(event: dict, active: dict[str, str]) -> str:
         active.pop(call, None)
     if not latest or previous == latest:
         return ""
+    # Pi emits a cumulative tail; publish only the newly observed suffix.
+    old_lines, new_lines = previous.splitlines(), latest.splitlines()
+    overlap = next((n for n in range(min(len(old_lines), len(new_lines)), 0, -1)
+                    if old_lines[-n:] == new_lines[:n]), 0)
+    latest = "\n".join(new_lines[overlap:])
     # Prefix each line and neutralize Actions commands/control characters.
     return "\n".join("[Build] " + re.sub(r"[\x00-\x1f\x7f]", " ", line).replace("::", ": :")
                      for line in latest.splitlines())
@@ -123,8 +128,12 @@ def run_pi(command: list[str], env: dict, prompt: str, *, resume: bool) -> int:
          (directory / "progress.log").open("a", encoding="utf-8") as progress, \
          subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=stderr, encoding="utf-8", errors="replace", bufsize=1) as proc:
-        proc.stdin.write(prompt)
-        proc.stdin.close()
+        try:
+            proc.stdin.write(prompt)
+            proc.stdin.close()
+        except BrokenPipeError:
+            # An early Pi startup failure must still report stderr and exit status.
+            pass
         for line in proc.stdout:
             raw.write(line.replace(key, "[redacted]"))
             try:
@@ -144,16 +153,18 @@ def run_pi(command: list[str], env: dict, prompt: str, *, resume: bool) -> int:
                                 for msg in event.get("messages", [])[-1:])
         code = proc.wait()
     stderr_path = directory / "last-stderr.log"
-    stderr_path.write_text(stderr_path.read_text(encoding="utf-8", errors="replace").replace(key, "[redacted]"), encoding="utf-8")
-    # Retain the latest native helper logs, not private model transcripts.
-    logs = directory / "build-logs"
-    logs.mkdir(exist_ok=True)
-    for name in ("build.log", "restore-dependencies.log", "tester.log"):
-        source = directory.parent / name
-        if source.is_file() and not source.is_symlink():
-            (logs / name).write_text(source.read_text(encoding="utf-8", errors="replace").replace(key, "[redacted]"), encoding="utf-8")
+    stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace").replace(key, "[redacted]")
+    stderr_path.write_text(stderr_text, encoding="utf-8")
     if code or not completed:
-        print(f"[Agent] Pi did not complete a turn (exit {code})", flush=True)
+        # The failure tail is useful to operators; never publish transcripts.
+        message = f"[Agent] Pi did not complete a turn (exit {code})"
+        lines = [message]
+        lines.extend("[Pi stderr] " + re.sub(r"[\x00-\x1f\x7f]", " ", line).replace("::", ": :")
+                     for line in stderr_text[-4000:].splitlines()[-20:])
+        with (directory / "progress.log").open("a", encoding="utf-8") as progress:
+            for line in lines:
+                print(line, flush=True)
+                progress.write(line + "\n")
         return code or 1
     return 0
 
@@ -193,7 +204,7 @@ def supervise() -> int:
             if git("rev-parse", "HEAD") != base:
                 raise ValueError("Leave the candidate in the worktree; do not commit")
             from .repair import candidate_report
-            candidate_report(Path("fix_report.md"), target)
+            candidate_report(Path("fix_report.md"))
             result = json.loads((directory / "last-result.json").read_text(encoding="utf-8"))
             if (result.get("tree") != native.candidate_tree(data) or
                     any(result.get(key) != "passed" for key in ("ffmpeg_build", "consumer_compile_link", "binary_inspection"))):

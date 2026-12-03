@@ -56,13 +56,13 @@ delivery. Repair and Audit have no GitHub write credentials.
 
 Delivery checks approval before requesting an App token, verifies the
 destination head and applies the exact patch without executing candidate code.
-It pushes normally, never force-pushes, and cannot overwrite a moved PR.
+It pushes normally, never force-pushes, and cannot overwrite a moved PR. A retry reuses an existing commit only when its parent, message, bot author and actual tree match the approved patch. A pushed branch without a PR can resume PR creation.
 Commit messages retain only source-run and audit-run pointers. PR comments
 explain the fix; they are not state or authorization records. Ordinary Git
 history and GitHub run/PR state replace the old ledger. Main sync merges
 do not consume repair rounds or require a linear commit chain.
 
-Merge requires the complete standard PR matrix, exact validated head and
+Merge always uses squash. The independent Audit Agent writes the concrete repair title and final body from the cumulative PR diff, and Deliver uses that title for its repair commit. Merge reads the verified audit record, not the PR title or intermediate commit messages. New versions use feat(ffmpeg): add VERSION; their repaired proposals retain the audited technical body. An untouched version proposal has no repair body. Missing or invalid audit messages block delivery and merge; no generic fallback is generated. Internal repair history stays in the PR, not main. Merge requires the complete standard PR matrix, exact validated head and
 compatible current main inputs. For a repair, it loads the independent audit
 artifact referenced by the latest repair commit and checks the audited diff.
 An untouched trusted version proposal needs ordinary CI, not a repair audit.
@@ -76,9 +76,9 @@ Open the Auto-Heal run in GitHub Actions:
 
 - Triage prints failed target counts, classification, eligibility and next step.
 - Repair prints Agent tool actions and selected live build feedback, and exports
-  a progress log plus the latest native helper logs. Private model transcripts,
+  a progress log plus each native attempt's helper, compiler and result logs. Private model transcripts,
   arbitrary tool arguments and credentials are not published.
-- Audit prints scope/contract checks and the independent verdict.
+- Audit reads the attempt-specific native logs as untrusted supporting evidence and prints scope/contract checks and the independent verdict.
 - Deliver prints whether a candidate was submitted. Full PR CI is still pending.
 - Merge runs only after full successful PR CI.
 
@@ -86,12 +86,11 @@ Download the attempt-specific artifacts:
 
 - autoheal-triage: original failed run, target and diagnostic references.
 - autoheal-proposal: repair.patch, manifest.json and repair-report.md.
-- autoheal-repair-log: progress.log and latest native build/helper logs.
+- autoheal-repair-log: progress.log and per-attempt native build/helper logs.
 - autoheal-audit: audit.json and audit-report.md; retained for 30 days.
 
 Source build logs remain in the original run. A failed explanatory comment
-does not block repair or validation. If a new branch was pushed but PR creation
-failed, inspect that branch before retrying; the worker will not overwrite it.
+does not block repair or validation. If a new branch was pushed but PR creation failed, rerun Deliver; it verifies the existing commit and resumes PR creation without pushing again.
 
 ## Commands
 

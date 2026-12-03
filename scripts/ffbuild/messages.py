@@ -98,12 +98,13 @@ def proposal_message(version: str, parent: str, paths: list[str]) -> str:
                            verification="## Verification\n\nSee the PR Checks tab for the current full MSVC build matrix.")
 
 
-def repair_title(version: str, subject: str = "") -> str:
-    """Accept a concise English conventional-commit subject for this target only."""
+def repair_title(version: str, subject: str) -> str:
+    """Validate the auditor's title; never invent a fallback."""
     version_name(version)
     prefix = f"fix({version}): "
-    if (isinstance(subject, str) and subject.startswith(prefix) and
-            0 < len(subject) <= 120 and
-            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .,/_()+:\-]*", subject[len(prefix):])):
-        return subject
-    return prefix + "repair failed MSVC build"
+    if (not isinstance(subject, str) or not subject.startswith(prefix)
+            or len(subject) > 120 or subject != subject.strip()
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .,/_()+:\-]*", subject[len(prefix):])
+            or subject[len(prefix):].lower() in {"repair failed msvc build", "fix build", "fix compilation error", "repair build", "fix msvc build"}):
+        raise ValueError("Audit must provide a concrete repair title for the target version")
+    return subject

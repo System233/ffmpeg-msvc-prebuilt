@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -43,6 +44,16 @@ class PiConfiguration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True):
             with self.assertRaisesRegex(ValueError, "OPENAI_API_KEY"):
                 runner.configure_pi(Path(tmp))
+
+    def test_pi_startup_failure_reports_redacted_stderr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = dict(os.environ, PI_CODING_AGENT_DIR=str(root), OPENAI_API_KEY="fixture-secret", OPENAI_MODEL="test")
+            command = [sys.executable, "-c", "import sys; print('startup failure fixture-secret', file=sys.stderr); sys.exit(7)"]
+            self.assertEqual(7, runner.run_pi(command, env, "fixture prompt", resume=False))
+            progress = (root / "progress.log").read_text(encoding="utf-8")
+            self.assertIn("[Pi stderr] startup failure [redacted]", progress)
+            self.assertNotIn("fixture-secret", progress)
 
 
 class Supervisor(unittest.TestCase):
@@ -90,7 +101,7 @@ class Supervisor(unittest.TestCase):
 
     def candidate(self, *args, **kwargs):
         self.target.write_text("fixed\n")
-        Path("fix_report.md").write_text("Title: fix(8.1.1): preserve Windows macro\nObserved compile error; restore macro; local build passed.\n")
+        Path("fix_report.md").write_text("Observed compile error; restore macro; local build passed.\n")
         runner.git("add", str(self.target))
         self.directory.mkdir(parents=True, exist_ok=True)
         (self.directory / "last-result.json").write_text(json.dumps(dict(RESULT, tree=runner.git("write-tree"))))
@@ -147,5 +158,7 @@ class Supervisor(unittest.TestCase):
                   "partialResult":{"content":[{"type":"text","text":"Building ffmpeg\nerror C2065"}]}}
         self.assertIn("[Build] error C2065", runner.build_progress(update, active))
         self.assertEqual("", runner.build_progress(update, active))
+        update["partialResult"]["content"][0]["text"] += "\nnew diagnostic"
+        self.assertEqual("[Build] new diagnostic", runner.build_progress(update, active))
         event["args"]["command"] = "Get-ChildItem Env:; echo secret"
         self.assertEqual("[Agent] powershell", runner.public_progress(event))

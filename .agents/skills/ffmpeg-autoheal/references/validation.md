@@ -23,6 +23,6 @@ machine. A skipped cross-architecture runtime is not a runtime pass.
 
 ## Repair report
 
-Write an untracked fix_report.md in English. Use a concise natural-language report including a Title: fix(<target>): <correction>, observed root cause, source identity, affected variants, changed files, rationale, actual native build/test commands and results, and limitations. The report is explanatory evidence, not an approval receipt. No exact field schema or validation-plan.json is required. Full PR CI is pending until GitHub completes it.
+Write an untracked fix_report.md in English. Use a concise natural-language report including observed root cause, source identity, affected variants, changed files, rationale, actual native build/test commands and results, and limitations. The report is explanatory evidence, not an approval receipt. No exact field schema or validation-plan.json is required. Full PR CI is pending until GitHub completes it.
 
 If no authorized repair exists, restore the baseline and write Decision: no_safe_fix with the observed blockers and investigation. Do not leave candidate changes. No third-party compilation, remote push, PR creation, merge or publication is allowed in Repair. Independent audit checks the actual patch before Delivery; the complete configured PR matrix and consumer tests remain the merge gate.

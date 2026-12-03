@@ -254,7 +254,30 @@ class NativeValidation(unittest.TestCase):
                 if step.get("uses", "").startswith("actions/upload-artifact") and name.startswith("autoheal-"):
                     self.assertIn("a${{ github.run_attempt }}", name)
                 if step.get("uses", "").startswith("actions/download-artifact"):
-                    producer = name.removeprefix("${{ needs.").removesuffix(".outputs.artifact }}")
+                    producer, output = name.removeprefix("${{ needs.").removesuffix(" }}").split(".outputs.")
                     self.assertIn(producer, job["needs"])
-                    self.assertIn("artifact", jobs[producer]["outputs"])
+                    self.assertIn(output, jobs[producer]["outputs"])
+                    self.assertIn("a${{ github.run_attempt }}", jobs[producer]["outputs"][output])
         self.assertEqual("${{ needs.audit.outputs.attempt }}", jobs["deliver"]["env"]["FFBUILD_AUDIT_ATTEMPT"])
+
+    def test_native_attempt_logs_keep_failed_and_successful_iterations(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-secret"}):
+            root = Path(temp)
+            native = root / "buildtrees" / "ffmpeg" / "compile.err"
+            native.parent.mkdir(parents=True)
+            def attempt(value, fail):
+                native.write_text(value + " fixture-secret", encoding="utf-8")
+                (root / "build.log").write_text(value, encoding="utf-8")
+                if fail:
+                    raise build.BuildFailure("fixture failure")
+                return {"tree": "a"*40, "ffmpeg_build": "passed"}
+            with mock.patch.object(build, "runtime_dir", return_value=root):
+                with self.assertRaises(build.BuildFailure):
+                    build.record_feedback("build", "fixture", lambda: attempt("first", True))
+                build.record_feedback("build", "fixture", lambda: attempt("second", False))
+            attempts = sorted((root / "pi/build-logs").iterdir())
+            self.assertEqual(2, len(attempts))
+            for folder, status, marker in zip(attempts, ("failed", "passed"), ("first", "second")):
+                self.assertEqual(status, json.loads((folder/"outcome.log").read_text())["status"])
+                self.assertIn(marker, (folder/"build.log").read_text())
+                self.assertEqual(marker + " [redacted]", (folder/"buildtrees/ffmpeg/compile.err").read_text())

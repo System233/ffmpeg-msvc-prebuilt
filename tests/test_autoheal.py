@@ -400,9 +400,9 @@ class WorkflowWiringTests(unittest.TestCase):
                          if step.get("uses", "").startswith("actions/download-artifact@")]
             self.assertIn("${{ needs.triage.outputs.artifact }}", downloads)
             for value in downloads:
-                producer = value.removeprefix("${{ needs.").removesuffix(".outputs.artifact }}")
+                producer, output = value.removeprefix("${{ needs.").removesuffix(" }}").split(".outputs.")
                 self.assertIn(producer, wf["jobs"][name]["needs"])
-                self.assertIn("artifact", wf["jobs"][producer]["outputs"])
+                self.assertIn(output, wf["jobs"][producer]["outputs"])
 
 
 class BotContinuationTests(unittest.TestCase):

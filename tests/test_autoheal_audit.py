@@ -20,12 +20,14 @@ from ffbuild.autoheal.api import api_config, APIConfig
 from ffbuild.versions import ROOT
 from test_autoheal import artifact, job, plan_row, run_data, SOURCE_LOG, ABI, SHA
 
-APPROVE = {"decision": "approve", "summary": "Reviewed", "findings": [], "limitations": []}
+APPROVE = {"decision": "approve", "summary": "Reviewed", "findings": [], "limitations": [],
+           "commit_subject": "fix(8.1.1): restore Windows macro and declaration",
+           "commit_body": "Preserve the Windows macro and restore the declaration required by MSVC."}
 REJECT = {"decision": "reject", "summary": "Behavior removed", "findings": [
     {"severity": "high", "location": "libavcodec/example.c:42",
      "description": "Initialization is bypassed", "remediation": "Preserve initialization"}
-], "limitations": []}
-INCONCLUSIVE = {"decision": "inconclusive", "summary": "Missing context", "findings": [], "limitations": ["Missing source"]}
+], "limitations": [], "commit_subject": "", "commit_body": ""}
+INCONCLUSIVE = {"decision": "inconclusive", "summary": "Missing context", "findings": [], "limitations": ["Missing source"], "commit_subject": "", "commit_body": ""}
 
 
 def report_for(base=SHA):
@@ -41,14 +43,14 @@ def write_candidate(directory, report, patch=None, candidate="d"*40, tree="e"*40
     from ffbuild.autoheal.repair import repair_base
     directory.mkdir(parents=True, exist_ok=True)
     patch = patch if patch is not None else b"diff --git a/x b/x\n"
-    text = b"Title: fix(8.1.1): restore declaration\nObserved local feedback; full PR CI pending.\n"
+    text = b"Observed local feedback; full PR CI pending.\n"
     (directory/"repair.patch").write_bytes(patch)
     (directory/"repair-report.md").write_bytes(text)
     manifest = {"schema": 3, "decision": "candidate", "yaml": "8.1.1",
                 "run_id": report["source"]["run_id"], "run_attempt": report["source"]["run_attempt"],
                 "base_sha": repair_base(report), "patch_sha256": hashlib.sha256(patch).hexdigest(),
                 "report_sha256": hashlib.sha256(text).hexdigest(), "tree": tree,
-                "paths": ["ffmpeg/8.1.1.yaml"], "subject": "fix(8.1.1): restore declaration",
+                "paths": ["ffmpeg/8.1.1.yaml"],
                 "local_feedback": {"tree": tree, "ffmpeg_build": "passed"}}
     (directory/"manifest.json").write_text(json.dumps(manifest),encoding="utf-8")
     return manifest
@@ -135,6 +137,29 @@ class AuditGate(unittest.TestCase):
             call.assert_not_called()
         self.assertFalse(self.verify())
 
+    def test_approval_requires_specific_commit_message(self):
+        self.assertEqual((APPROVE["commit_subject"], APPROVE["commit_body"]),
+                         audit.commit_message("8.1.1", APPROVE))
+        for subject in ("", "fix(8.1.1): repair failed MSVC build", "fix(8.1.1): fix build",
+                        "fix(master): restore declaration", "fix(8.1.1): valid\nsecond line"):
+            with self.subTest(subject=subject), self.assertRaises(ValueError):
+                audit.commit_message("8.1.1", dict(APPROVE, commit_subject=subject))
+        for body in ("", "Autoheal-Source-Run: 123", "Co-authored-by: Example"):
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                audit.commit_message("8.1.1", dict(APPROVE, commit_body=body))
+
+    def test_invalid_message_cannot_authorize_delivery(self):
+        write_verdict(self.output, self.binding, APPROVE)
+        path = self.output / "audit.json"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record["verdict"]["commit_subject"] = "fix(8.1.1): repair failed MSVC build"
+        path.write_text(json.dumps(record), encoding="utf-8")
+        with mock.patch.object(delivery, "run") as run, mock.patch.object(delivery.github, "api") as api:
+            with self.assertRaises(ValueError):
+                delivery.deliver(self.report, "8.1.1", self.candidate, self.output)
+            run.assert_not_called()
+            api.assert_not_called()
+
     def test_invalid_approval_with_findings(self):
         with self.assertRaises(ValueError):
             audit.validate_verdict(dict(REJECT,decision="approve"))
@@ -167,7 +192,9 @@ class AuditProtocol(unittest.TestCase):
                     result=response([
                         {"type":"web_search_call","id":"ws_test","status":"completed","action":{"type":"search","query":"mock"}},
                         {"type":"function_call","id":"fc_test","call_id":"read1","name":"read_context","status":"completed",
-                         "arguments":json.dumps({"source":"candidate","path":"ffmpeg/8.1.1.yaml","start_line":1,"end_line":300})}],1)
+                         "arguments":json.dumps({"source":"candidate","path":"ffmpeg/8.1.1.yaml","start_line":1,"end_line":300})},
+                        {"type":"function_call","id":"fc_log","call_id":"read2","name":"read_context","status":"completed",
+                         "arguments":json.dumps({"source":"repair_log","path":"attempt/outcome.log","start_line":1,"end_line":10})}],1)
                 else:
                     result=response([{"type":"message","role":"assistant","content":[{"type":"output_text","text":json.dumps(APPROVE)}]}],2)
                 self.send_response(200)
@@ -208,7 +235,10 @@ class AuditProtocol(unittest.TestCase):
                 directory=Path(temp)/"repair"
                 output=Path(temp)/"audit"
                 write_candidate(directory,report,patch,candidate,tree)
-                audit.audit(report,"8.1.1",directory,output,root=root)
+                logs = Path(temp) / "repair-logs"
+                (logs / "attempt").mkdir(parents=True)
+                (logs / "attempt/outcome.log").write_text("native evidence fixture\n", encoding="utf-8")
+                audit.audit(report,"8.1.1",directory,output,root=root,logs=logs)
                 self.assertTrue(audit.verify_delivery(report,"8.1.1",directory,output))
                 self.assertEqual(base,git("rev-parse","HEAD"))
                 self.assertEqual("",git("status","--porcelain"))
@@ -223,7 +253,9 @@ class AuditProtocol(unittest.TestCase):
                     self.assertTrue(body["text"]["format"]["strict"])
                 self.assertTrue(any("audit regression fixture" in item.get("output","")
                                     for item in requests[1][2]["input"] if item.get("type")=="function_call_output"))
-                self.assertEqual(1,sum(item.get("type")=="function_call_output" for item in requests[1][2]["input"]))
+                self.assertTrue(any("native evidence fixture" in item.get("output","")
+                                    for item in requests[1][2]["input"] if item.get("type")=="function_call_output"))
+                self.assertEqual(2,sum(item.get("type")=="function_call_output" for item in requests[1][2]["input"]))
                 # An altered tree with a matching manifest digest is still refused before model invocation.
                 manifest=json.loads((directory/"manifest.json").read_text(encoding="utf-8"))
                 manifest["tree"]="f"*40
@@ -242,7 +274,7 @@ class AuditProtocol(unittest.TestCase):
         ctx.read.return_value = "{}"
         turns = [{"id": str(i), "output": [{"type": "function_call", "call_id": str(i),
                   "name": "read_context", "arguments": "{}"}]} for i in range(30)]
-        verdict = {"decision": "approve", "summary": "Verified", "findings": [], "limitations": []}
+        verdict = dict(APPROVE, summary="Verified")
         turns.append({"id": "done", "output": [{"type": "message", "role": "assistant",
                        "content": [{"type": "output_text", "text": json.dumps(verdict)}]}]})
         with mock.patch.object(audit, "responses", side_effect=turns) as response:
@@ -273,6 +305,22 @@ class AuditProtocol(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ctx.read({"source":"upstream","path":"configure","start_line":1,"end_line":1000})
 
+    def test_read_repair_log_evidence_without_executing_or_reading_outside_root(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            logs = root / "logs"
+            logs.mkdir()
+            (logs / "compiler.err").write_text("first\nerror C2065\nlast\n", encoding="utf-8")
+            (root / "private.log").write_text("private", encoding="utf-8")
+            ctx = audit.Context(root, root, {}, root, SHA, root, logs)
+            args = {"source": "repair_log", "path": "compiler.err", "start_line": 2, "end_line": 2}
+            result = json.loads(ctx.read(args))
+            self.assertEqual("2: error C2065", result["text"])
+            self.assertEqual(3, result["next_line"])
+            for path in ("../private.log", "missing.log", "secret.json"):
+                with self.assertRaises(ValueError):
+                    ctx.read(dict(args, path=path))
+
 
 class WorkflowAudit(unittest.TestCase):
     def test_delivery_needs_successful_audit_before_token(self):
@@ -293,3 +341,7 @@ class WorkflowAudit(unittest.TestCase):
         for name in ("repair","audit"):
             self.assertFalse(any("create-github-app-token" in s.get("uses","") for s in jobs[name]["steps"]))
         self.assertEqual("triage", jobs["merge"]["needs"])
+        self.assertEqual("read", jobs["merge"]["permissions"]["pull-requests"])
+        self.assertTrue(any(step.get("with", {}).get("name") == "${{ needs.repair.outputs.log_artifact }}"
+                            for step in jobs["audit"]["steps"]))
+        self.assertTrue(any("--logs repair-logs" in step.get("run", "") for step in jobs["audit"]["steps"]))

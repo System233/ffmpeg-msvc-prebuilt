@@ -68,10 +68,11 @@ class MessageTests(unittest.TestCase):
         self.assertNotIn("<!--", body)
         self.assertNotIn("passed", body)
 
-    def test_repair_title_validates_target_and_falls_back(self):
+    def test_repair_title_validates_target_without_fallback(self):
         self.assertEqual("fix(master): adapt AMF version requirement",repair_title("master","fix(master): adapt AMF version requirement"))
         for bad in ("fix(8.1): bad","fix(master): @someone","fix(master): fake\nsecond line","fix(master): 中文"):
-            self.assertEqual("fix(master): repair failed MSVC build",repair_title("master",bad))
+            with self.assertRaises(ValueError):
+                repair_title("master",bad)
 
 
 if __name__ == "__main__":

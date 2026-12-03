@@ -7,6 +7,8 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+import time
 from pathlib import Path
 
 from ffvcpkg import command as vcpkg_command, environment
@@ -451,6 +453,42 @@ def test(value: str, *, rebuild_tester: bool = True) -> dict:
     result["tree"] = tree
     (root / "last-result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
+
+
+def record_feedback(action: str, spec: str, operation) -> dict:
+    """Retain each native attempt's logs and result, including failures."""
+    from .repair import redact
+    root = runtime_dir()
+    logs = root / "pi" / "build-logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    folder = Path(tempfile.mkdtemp(prefix=f"{time.time_ns()}-{action}-", dir=logs))
+    started = time.time_ns()
+    outcome = {"action": action, "spec": spec}
+    try:
+        result = operation()
+        outcome.update(status="passed", result=result)
+        return result
+    except Exception as exc:
+        outcome.update(status="failed", error=str(exc))
+        raise
+    finally:
+        # vcpkg's stdout alone often contains only paths to compiler logs.
+        # Copy freshly written native logs before the next build removes them.
+        paths = [root / name for name in ("build.log", "restore-dependencies.log", "tester.log", "remove.log")]
+        for directory in (root / "buildtrees" / "ffmpeg", root / "buildtrees" / "ffmpeg-tester", root / "smoke"):
+            if directory.is_dir():
+                paths.extend(p for p in directory.rglob("*") if p.suffix.lower() in (".log", ".err", ".out"))
+        for path in paths:
+            if (not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root.resolve())
+                    or path.stat().st_mtime_ns < started):
+                continue
+            dest = folder / path.relative_to(root)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with path.open(encoding="utf-8", errors="replace") as source, dest.open("w", encoding="utf-8") as stream:
+                for line in source:
+                    stream.write(redact(line))
+        (folder / "outcome.log").write_text(redact(json.dumps(outcome, indent=2)), encoding="utf-8")
+        print(f"[Build feedback] {action} {spec}: {outcome['status']}", flush=True)
 
 
 def status() -> dict:

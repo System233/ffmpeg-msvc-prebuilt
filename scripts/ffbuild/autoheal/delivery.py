@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 from . import github
-from .audit import candidate_identity, read_approved_audit, validate_verdict, delta, review_base
+from .audit import candidate_identity, read_approved_audit, validate_verdict, delta, review_base, commit_message
 from .models import commit_sha
 from .pr_state import commits, open_repairs, repair_branch
 from .repair import repair_base, require_merge_checkout, step_summary
@@ -50,12 +50,13 @@ def current_main() -> str:
     return commit_sha(github.api(f"repos/{github.repository()}/git/ref/heads/main")["object"]["sha"])
 
 
-def current_pr(report: dict, target: str) -> dict:
+def current_pr(report: dict, target: str, *, allow_delivered: bool = False) -> dict:
     recorded = report["pr"]
     pr = github.api(f"repos/{github.repository()}/pulls/{recorded['number']}")
     selected = automatic_pr(pr, github.repository())
     if (not selected or selected[0] != target or pr.get("state") != "open"
-            or pr["head"]["ref"] != recorded["head"] or pr["head"]["sha"] != recorded["head_sha"]):
+            or pr["head"]["ref"] != recorded["head"]
+            or (not allow_delivered and pr["head"]["sha"] != recorded["head_sha"])):
         raise ValueError("PR moved, closed or lost authorization; use its latest CI")
     return pr
 
@@ -75,14 +76,19 @@ def report_body(record: dict, output: Path, source: dict, *, repo: str) -> str:
             "Candidate approved for delivery; full PR build and tests are required before merge.")
 
 
-def _ensure_auto_merge(pr: dict) -> None:
+def _ensure_auto_merge(pr: dict, message: tuple[str, str]) -> None:
     # Full CI is already complete. Merge now instead of arming an auto-merge
     # request that might execute against a different base later.
     env = dict(os.environ)
     if token := env.pop("FFBUILD_MERGE_TOKEN", None):
         env["GH_TOKEN"] = token
+    selected = automatic_pr(pr, github.repository())
+    if not selected:
+        raise ValueError("Expected an automatic version PR")
+    subject, body = message
     run("gh", "pr", "merge", str(pr["number"]), "--repo", github.repository(),
-        "--squash", "--match-head-commit", commit_sha(pr["head"]["sha"]), env=env)
+        "--squash", "--subject", f"{subject} (#{pr['number']})", "--body", body,
+        "--match-head-commit", commit_sha(pr["head"]["sha"]), env=env)
 
 
 def verified_merge_current(report: dict, pr: dict) -> bool:
@@ -118,6 +124,7 @@ def deliver(report: dict, yaml: str, output: Path, audit_output: Path | None = N
     if patch is None:
         return
     approved = read_approved_audit(binding, audit_output or Path("audit-output"))
+    subject, _ = commit_message(yaml, approved["verdict"])
     audit_run, audit_attempt = approved["audit_run"], approved["audit_attempt"]
     if type(audit_run) is not int or audit_run < 1 or type(audit_attempt) is not int or audit_attempt < 1:
         raise ValueError("Invalid audit workflow provenance")
@@ -126,14 +133,16 @@ def deliver(report: dict, yaml: str, output: Path, audit_output: Path | None = N
     if approved["review_base"] != reviewed_base:
         raise ValueError("Audit base differs from the source build")
     source = report["source"]
-    pr = current_pr(report, yaml) if report.get("pr") else None
-    parent = commit_sha(pr["head"]["sha"]) if pr else base
+    pr = current_pr(report, yaml, allow_delivered=True) if report.get("pr") else None
+    parent = commit_sha(report["pr"]["head_sha"]) if pr else base
     branch = pr["head"]["ref"] if pr else repair_branch(yaml, source["run_id"], source["run_attempt"])
     if not pr:
         request = source.get("request") or {}
         if request.get("production") is not True or request.get("yaml") != yaml or request.get("repository_commit") != base:
             raise ValueError("Repair does not refer to a production version build")
-        if open_repairs(yaml):
+        existing = open_repairs(yaml)
+        pr = next((item for item in existing if item["head"]["ref"] == branch), None)
+        if any(item["head"]["ref"] != branch for item in existing):
             print("[Deliver] Another automatic PR already owns this version; use its CI.")
             return
     main = current_main()
@@ -143,10 +152,21 @@ def deliver(report: dict, yaml: str, output: Path, audit_output: Path | None = N
     # applied as inert Git data and never executed in this job.
     run("gh", "auth", "setup-git")
     remote = git("ls-remote", "origin", f"refs/heads/{branch}").split()
-    if pr and (not remote or remote[0] != parent):
+    remote_head = commit_sha(remote[0]) if remote else None
+    if pr and remote_head != pr["head"]["sha"]:
         raise ValueError("PR branch moved before delivery")
-    if not pr and remote:
-        raise ValueError("Repair branch already exists; inspect its PR instead of overwriting")
+    submitted = remote_head if remote_head and (not pr or remote_head != parent or not report.get("pr")) else None
+    trailers = (f"Autoheal-Source-Run: {source['run_id']}\n"
+                f"Autoheal-Source-Attempt: {source['run_attempt']}\n"
+                f"Autoheal-Audit-Run: {audit_run}\nAutoheal-Audit-Attempt: {audit_attempt}")
+    message = subject + "\n\n" + trailers
+    if submitted:
+        git("fetch", "origin", submitted)
+        details = github.api(f"repos/{github.repository()}/commits/{submitted}")
+        if ((details.get("author") or {}).get("login") != BOT
+                or git("rev-list", "--parents", "-n", "1", submitted).split() != [submitted, parent]
+                or git("show", "-s", "--format=%B", submitted) != message):
+            raise ValueError("Existing branch is not the exact audited delivery")
     if git("diff", "--name-only", parent, base, "--", *manifest["paths"]):
         raise ValueError("Repair paths differ between failed build and PR head")
     with tempfile.TemporaryDirectory(prefix="ffbuild-deliver-") as temp:
@@ -162,13 +182,16 @@ def deliver(report: dict, yaml: str, output: Path, audit_output: Path | None = N
             git("diff", "--cached", "--check", cwd=workspace)
             # Keep only two source pointers: the failed run (Master pin) and
             # the independent audit run. Reports stay in GitHub artifacts.
-            git("-c", "user.name=ffmpeg-dev[bot]",
-                "-c", "user.email=295689149+ffmpeg-dev[bot]@users.noreply.github.com",
-                "-c", "commit.gpgsign=false", "commit", "-m", manifest["subject"],
-                "-m", f"Autoheal-Source-Run: {source['run_id']}\n"
-                      f"Autoheal-Source-Attempt: {source['run_attempt']}\n"
-                      f"Autoheal-Audit-Run: {audit_run}\nAutoheal-Audit-Attempt: {audit_attempt}", cwd=workspace)
-            head = commit_sha(git("rev-parse", "HEAD", cwd=workspace))
+            if submitted:
+                if git("write-tree", cwd=workspace) != git("rev-parse", submitted + "^{tree}"):
+                    raise ValueError("Existing branch differs from audited patch")
+                head = submitted
+            else:
+                git("-c", "user.name=ffmpeg-dev[bot]",
+                    "-c", "user.email=295689149+ffmpeg-dev[bot]@users.noreply.github.com",
+                    "-c", "commit.gpgsign=false", "commit", "-m", subject,
+                    "-m", trailers, cwd=workspace)
+                head = commit_sha(git("rev-parse", "HEAD", cwd=workspace))
             reviewed = merged_tree(reviewed_base, head, cwd=workspace)
             if reviewed != binding["candidate_tree"] or hashlib.sha256(delta(workspace, reviewed_base, reviewed)).hexdigest() != approved["pr_delta_sha256"]:
                 raise ValueError("Delivered source differs from audited candidate")
@@ -176,10 +199,14 @@ def deliver(report: dict, yaml: str, output: Path, audit_output: Path | None = N
             if not same_build_inputs(yaml, reviewed, merged_tree(main, head, cwd=workspace), cwd=workspace):
                 raise ValueError("Main build inputs changed; obtain a fresh CI failure before repair")
             # A normal fast-forward push rejects a concurrently moved branch.
-            git("push", "origin", f"HEAD:refs/heads/{branch}", cwd=workspace)
+            if not submitted:
+                git("push", "origin", f"HEAD:refs/heads/{branch}", cwd=workspace)
         finally:
             git("worktree", "remove", "--force", str(workspace))
     body = report_body(approved, output, source, repo=github.repository())
+    if pr and submitted:
+        print("[Deliver] Exact audited commit already submitted; no duplicate push or comment.")
+        return
     if pr:
         try:
             run("gh", "pr", "comment", str(pr["number"]), "--repo", github.repository(), "--body", body)
@@ -190,13 +217,13 @@ def deliver(report: dict, yaml: str, output: Path, audit_output: Path | None = N
             file = Path(temp) / "body.md"
             file.write_text(body, encoding="utf-8")
             run("gh", "pr", "create", "--repo", github.repository(), "--base", "main",
-                "--head", branch, "--title", manifest["subject"], "--body-file", str(file),
+                "--head", branch, "--title", subject, "--body-file", str(file),
                 "--label", ensure_label(yaml))
     print("[Deliver] Candidate submitted; standard PR CI will verify all variants.")
     step_summary(f"## Delivery: FFmpeg {yaml}\n\nAudited patch submitted. Awaiting full PR CI.")
 
 
-def approved_pr(report: dict, pr: dict, target: str) -> bool:
+def approved_pr(report: dict, pr: dict, target: str) -> tuple[str, str] | None:
     """Verify the latest approval, not a linear chain of historical rounds.
 
     Main merge commits are harmless when the exact audited PR delta and build
@@ -205,39 +232,41 @@ def approved_pr(report: dict, pr: dict, target: str) -> bool:
     entries = commits(pr)
     ordinary = [item for item in entries if len(item.get("parents", [])) == 1]
     if not ordinary:
-        return False
+        return None
     last = ordinary[-1]
     message = (last.get("commit") or {}).get("message", "")
     if (last.get("author") or {}).get("login") != BOT:
-        return False
+        return None
     sha = commit_sha(last["sha"])
     request = report["source"]["request"]
     tested = repair_base(report)
     # An untouched scanner proposal contains only its version declaration.
     if message == f"feat(ffmpeg): propose {target} build spec":
         if len(ordinary) != 1 or not pr["head"]["ref"].startswith("auto/ffmpeg-"):
-            return False
+            return None
         changed = git("diff", "--name-only", request["pr_base"], tested).splitlines()
         family = ".".join(target.split(".")[:2])
         if not changed or not set(changed) <= {f"ffmpeg/{target}.yaml", f"ffmpeg/{family}.yaml"}:
-            return False
+            return None
         # A main sync may not introduce unaudited edits into the original proposal.
-        return merged_tree(request["pr_base"], sha) == git("rev-parse", tested + "^{tree}")
+        if merged_tree(request["pr_base"], sha) == git("rev-parse", tested + "^{tree}"):
+            return f"feat(ffmpeg): add {target}", ""
+        return None
     run_id = re.findall(r"(?m)^Autoheal-Audit-Run: ([1-9][0-9]*)$", message)
     attempts = re.findall(r"(?m)^Autoheal-Audit-Attempt: ([1-9][0-9]*)$", message)
     if len(run_id) != 1 or len(attempts) != 1:
-        return False
+        return None
     run_id, attempt = int(run_id[0]), int(attempts[0])
     workflow, _, jobs, artifacts = github.run_data(run_id, attempt, allow_active=True)
     if (workflow.get("head_branch") != "main" or workflow.get("name") not in
             {"FFmpeg Auto-Heal", "Build All", "Build Release", "Build Master"}):
-        return False
+        return None
     if not any(j.get("name", "").split(" / ")[-1] == "audit" and j.get("conclusion") == "success" for j in jobs):
-        return False
+        return None
     name = f"autoheal-audit-{target}-a{attempt}"
     if not any(item.get("name") == name and not item.get("expired") for item in artifacts):
         print("::warning::The independent audit artifact is unavailable; re-audit before merging.")
-        return False
+        return None
     with tempfile.TemporaryDirectory(prefix="ffbuild-approval-") as temp:
         github.download_artifact(run_id, name, Path(temp))
         record = json.loads((Path(temp) / "audit.json").read_text(encoding="utf-8"))
@@ -245,13 +274,18 @@ def approved_pr(report: dict, pr: dict, target: str) -> bool:
             record.get("audit_run") != run_id or record.get("audit_attempt") != attempt or
             record.get("decision") != "approve" or validate_verdict(record.get("verdict"))["decision"] != "approve"
             or record.get("binding", {}).get("yaml") != target):
-        return False
+        return None
     reviewed_base = commit_sha(record["review_base"])
     git("fetch", "origin", reviewed_base, sha)
     reviewed = merged_tree(reviewed_base, sha)
-    return (reviewed == record["binding"]["candidate_tree"]
+    if not (reviewed == record["binding"]["candidate_tree"]
             and hashlib.sha256(delta(Path.cwd(), request["pr_base"], tested)).hexdigest() == record["pr_delta_sha256"]
-            and same_build_inputs(target, reviewed, tested))
+            and same_build_inputs(target, reviewed, tested)):
+        return None
+    subject, body = commit_message(target, record["verdict"])
+    if pr["head"]["ref"].startswith("auto/ffmpeg-"):
+        subject = f"feat(ffmpeg): add {target}"
+    return subject, body
 
 
 def merge(report: dict) -> None:
@@ -264,10 +298,11 @@ def merge(report: dict) -> None:
     git("fetch", "origin", pr["head"]["sha"])
     check_pr(target, current_main(), pr["head"]["sha"], Path.cwd(),
              allow_new=pr["head"]["ref"].startswith("auto/ffmpeg-"))
-    if not approved_pr(report, pr, target):
+    message = approved_pr(report, pr, target)
+    if message is None:
         print("::warning::Full CI passed, but no matching independent approval for this repair. Not merging.")
         return
     if not verified_merge_current(report, pr):
         return
-    _ensure_auto_merge(pr)
+    _ensure_auto_merge(pr, message)
     step_summary(f"## Merge: FFmpeg {target}\n\nComplete PR CI passed; exact candidate merged.")

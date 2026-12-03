@@ -80,6 +80,7 @@ jobs:
     if: needs.triage.outputs.repair_target != ''
     runs-on: windows-2022
     outputs:
+      log_artifact: autoheal-repair-log-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
       artifact: autoheal-proposal-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
     permissions:
       contents: read
@@ -171,6 +172,10 @@ jobs:
         with:
           name: ${{ needs.repair.outputs.artifact }}
           path: repair-output
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.repair.outputs.log_artifact }}
+          path: repair-logs
       - name: Check scope and independently audit the candidate
         id: review
         env:
@@ -179,7 +184,7 @@ jobs:
           OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
           OPENAI_AUDIT_MODEL: ${{ vars.OPENAI_AUDIT_MODEL }}
           TARGET_YAML: ${{ needs.triage.outputs.repair_target }}
-        run: python -m ffbuild autoheal audit --triage autoheal-triage.json --yaml "$TARGET_YAML" --output repair-output --audit-output audit-output --github-output
+        run: python -m ffbuild autoheal audit --triage autoheal-triage.json --yaml "$TARGET_YAML" --output repair-output --audit-output audit-output --logs repair-logs --github-output
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -256,6 +261,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v6
         with:

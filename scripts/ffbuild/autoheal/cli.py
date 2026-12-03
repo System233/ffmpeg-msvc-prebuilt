@@ -47,6 +47,8 @@ def build_parser() -> argparse.ArgumentParser:
         audit.add_argument("--output", type=Path, default=Path("repair-output"))
         audit.add_argument("--audit-output", type=Path, default=Path("audit-output"))
         audit.add_argument("--github-output", action="store_true")
+        if name == "audit":
+            audit.add_argument("--logs", type=Path)
     deliver = commands.add_parser("deliver", help="Deliver an independently audited candidate")
     deliver.add_argument("--triage", type=Path, required=True)
     deliver.add_argument("--yaml", required=True)
@@ -112,8 +114,9 @@ def main(argv: list[str] | None = None) -> None:
             elif args.action == "status":
                 print(json.dumps(native.status(), indent=2))
             else:
-                result = (native.build(args.spec, clean=args.clean) if args.action == "build"
-                          else native.test(args.spec, rebuild_tester=args.action == "test"))
+                result = native.record_feedback(args.action, args.spec, lambda: (
+                    native.build(args.spec, clean=args.clean) if args.action == "build"
+                    else native.test(args.spec, rebuild_tester=args.action == "test")))
                 print(json.dumps(result, indent=2))
         except native.EnvironmentFailure as exc:
             print(f"environment_failed: {exc}")
@@ -153,7 +156,7 @@ def main(argv: list[str] | None = None) -> None:
             if not report.get("trusted_repair_source"):
                 raise ValueError("Untrusted source cannot enter audit")
             from .audit import audit, verify_delivery
-            approved = (audit(report, args.yaml, args.output, args.audit_output) if args.action == "audit"
+            approved = (audit(report, args.yaml, args.output, args.audit_output, logs=args.logs) if args.action == "audit"
                         else verify_delivery(report, args.yaml, args.output, args.audit_output))
             if args.github_output:
                 with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
