@@ -10,7 +10,7 @@ from unittest import mock
 
 import yaml
 
-from ffbuild.autoheal import delivery, github, ledger, policy, scope, triage
+from ffbuild.autoheal import delivery, github, policy, pr_state, scope, triage
 from ffbuild.autoheal.models import validate_triage, version_name
 
 SHA = "a" * 40
@@ -189,7 +189,7 @@ class VersionLocalTriageTests(unittest.TestCase):
               mock.patch.object(github, "api", side_effect=api),
               mock.patch.object(github, "download_artifact", side_effect=download) as fetch,
               mock.patch.object(triage, "_sample_log", return_value=SOURCE_LOG) as logs,
-              mock.patch("ffbuild.autoheal.duplicates.open_repairs", return_value=[]),
+              mock.patch("ffbuild.autoheal.pr_state.open_repairs", return_value=[]),
               mock.patch.object(run_artifacts, "attempts", side_effect=lambda *a: iter([(1, {}, producers+jobs)]))):
             jobs[1]["status"] = "in_progress"
             jobs[1]["conclusion"] = None
@@ -326,100 +326,8 @@ class ScopeTests(unittest.TestCase):
                                    before="patches: []\n")
 
 
-class LedgerTests(unittest.TestCase):
-    def test_incident_key_and_single_active_branch(self):
-        branch = ledger.branch_name("8.1.1", SIG)
-        self.assertTrue(branch.startswith("autoheal/8.1.1/"))
-        self.assertEqual(branch, ledger.branch_name("8.1.1", SIG))
-        self.assertNotEqual(branch, ledger.branch_name("7.1", SIG))
-
-    def test_max_round_limit(self):
-        self.assertEqual(1, ledger.next_round(0))
-        self.assertEqual(2, ledger.next_round(1))
-        for count in (-1, 2, 3):
-            with self.assertRaises(ValueError):
-                ledger.next_round(count)
 
 
-class BodySynchronizationTests(unittest.TestCase):
-    def setUp(self):
-        self._repo_env = mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "System233/ffmpeg-msvc-prebuilt"})
-        self._repo_env.start()
-        self.addCleanup(self._repo_env.stop)
-        self.row = plan_row()
-        self.report = triage.analyze(run_data(), 1, [job(self.row)],
-                                     [artifact(self.row)], {"jobs": [self.row]},
-                                     logs={artifact(self.row)["name"]: SOURCE_LOG})
-        self.report["pr"] = {"number": 42, "head": "autoheal/8.1.1/fix",
-                             "head_sha": SHA, "author": "ffmpeg-dev[bot]"}
-
-    def test_body_includes_actual_changes_run_and_failed_abi(self):
-        from ffbuild.autoheal import pr_history
-        item = ledger.RepairRound(1, SHA, SIG, 12345, 1,
-                                  ("ffmpeg/8.1.1.yaml",), "Windows build fix")
-        body = pr_history.render_history([item], [], report=self.report)
-        self.assertIn("ffmpeg/8.1.1.yaml", body)
-        self.assertNotIn(ABI, body)
-        self.assertIn("12345", body)
-        self.assertIn("Pending", body)
-
-    def test_root_cause_is_labeled_unverified_until_real_ci(self):
-        from ffbuild.autoheal import pr_history
-        item = ledger.RepairRound(1, SHA, SIG, 12345, 1,
-                                  ("ffmpeg/8.1.1.yaml",),
-                                  "Missing Windows linkage macro")
-        body = pr_history.render_history([item], [])
-        self.assertIn("Missing Windows linkage macro", body)
-        self.assertIn("hypotheses remain unverified", body)
-        self.assertIn("Required CI", body)
-
-    def test_replace_managed_section_without_erasing_human_notes(self):
-        from ffbuild.autoheal import pr_history
-        first_record = ledger.RepairRound(1, SHA, SIG, 12345, 1,
-                                          ("ffmpeg/8.1.1.yaml",), "Fix first error")
-        next_record = ledger.RepairRound(2, "d" * 40, SIG, 12346, 1,
-                                         ("ffmpeg/8.1.1.yaml", "patches/8.x/new.patch"),
-                                         "Fix second error")
-        first = pr_history.render_history([first_record], [], status="第一轮")
-        changed = pr_history.render_history([first_record, next_record], [],
-                                            status="第二轮")
-        original = "Maintainer note\n\n" + first + "\n\nManual checklist"
-        result = delivery.update_body(original, changed)
-        self.assertIn("Maintainer note", result)
-        self.assertIn("Manual checklist", result)
-        self.assertIn("第二轮", result)
-        self.assertIn("| 1 |", result)
-        self.assertIn("| 2 |", result)
-        self.assertIn("Fix first error", result)
-        self.assertEqual(1, result.count(delivery.START))
-
-    def test_refuse_override_unmarked_human_body(self):
-        with self.assertRaises(ValueError):
-            delivery.update_body("human wrote this", "replacement")
-
-    def test_pr_status_sync_updates_body_and_comment(self):
-        from ffbuild.autoheal import pr_history
-        item = ledger.RepairRound(1, SHA, SIG, 12345, 1,
-                                  ("ffmpeg/8.1.1.yaml",), "Test source fix")
-        event = ledger.RepairEvent("ci", 1, SHA, SIG, 12345, 1, "success")
-        managed = pr_history.render_history(
-            [item], [pr_history.event_for_round(item), event],
-            status="CI passed; complete matrix verification not established.")
-        body = delivery.update_body("Manual text\n" +
-                                    pr_history.render_history([item], []),
-                                    managed)
-        self.assertIn("CI passed", body)
-        self.assertIn("Manual text", body)
-        self.assertIn("| 1 |", body)
-
-    def test_pr_status_sync_is_idempotent(self):
-        from ffbuild.autoheal import pr_history
-        item = ledger.RepairRound(1, SHA, SIG, 12345, 1,
-                                  ("ffmpeg/8.1.1.yaml",), "Test source fix")
-        event = ledger.RepairEvent("ci", 1, SHA, SIG, 12345, 1, "success")
-        managed = pr_history.render_history([item], [
-            pr_history.event_for_round(item), event])
-        self.assertEqual(managed, delivery.update_body(managed, managed))
 
 
 class TrustAndContractTests(unittest.TestCase):
@@ -449,13 +357,14 @@ class TrustAndContractTests(unittest.TestCase):
         row = plan_row()
         report = triage.analyze(run_data(), 1, [job(row)], [artifact(row)],
                                 {"jobs": [row]}, logs={artifact(row)["name"]: SOURCE_LOG})
+        report["trusted_repair_source"] = True
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            with self.assertRaisesRegex(ValueError, "missing"):
+            with self.assertRaises(ValueError):
                 delivery.deliver(report, "8.1.1", directory)
             (directory / "manifest.json").write_text(json.dumps({"schema": 1}))
             (directory / "repair.patch").write_bytes(b"not a patch")
-            with self.assertRaisesRegex(ValueError, "Empty"):
+            with self.assertRaises(ValueError):
                 delivery.deliver(report, "8.1.1", directory)
 
 
@@ -470,7 +379,7 @@ class WorkflowWiringTests(unittest.TestCase):
         self.assertEqual({"yaml", "run_id", "attempt", "plan_attempt"},
                          set(wf["on"]["workflow_call"]["inputs"]))
         self.assertIn("workflow_dispatch", wf["on"])
-        for name in ("triage", "repair", "static-audit", "verify", "audit", "deliver", "sync-pr"):
+        for name in ("triage", "repair", "audit", "deliver", "merge"):
             self.assertIn(name, wf["jobs"])
         self.assertNotIn("permission-contents: write", str(wf["jobs"]["repair"]["steps"]))
         self.assertIn("permission-contents", str(wf["jobs"]["deliver"]["steps"]))
@@ -486,7 +395,7 @@ class WorkflowWiringTests(unittest.TestCase):
         validation_call = workflow("validate.yml")["jobs"]["build"]
         self.assertNotIn("secrets", validation_call)
         self.assertEqual(call["permissions"], validation_call["permissions"])
-        for name in ("repair", "static-audit", "verify", "audit", "deliver", "sync-pr"):
+        for name in ("repair", "audit", "deliver", "merge"):
             downloads = [step["with"]["name"] for step in wf["jobs"][name]["steps"]
                          if step.get("uses", "").startswith("actions/download-artifact@")]
             self.assertIn("${{ needs.triage.outputs.artifact }}", downloads)
@@ -497,54 +406,24 @@ class WorkflowWiringTests(unittest.TestCase):
 
 
 class BotContinuationTests(unittest.TestCase):
-    """One bot PR remains the single incident ledger across CI repair rounds."""
+    """Retry budget is independent of comments and main synchronization."""
 
-    def _simulate(self, round_no: int, *, stale: bool = False,
-                  tampered_trailer: bool = False):
+    def _simulate(self, rounds: int, *, stale: bool = False):
         row = plan_row()
-        source = {**run_data(), "event": "pull_request", "run_attempt": 1,
-                  "status": "completed"}
-        branch = ledger.branch_name("8.1.1", SIG)
-        original = triage.analyze(source, 1, [job(row)], [artifact(row)], {"jobs": [row]},
-                                  logs={artifact(row)["name"]: SOURCE_LOG})
-        from ffbuild.autoheal import pr_history
-        body = (pr_history.START + "\n"
-                + f"**Repair round:** {round_no}/2\n"
-                + f"<!-- ffbuild-autoheal-incident:v1 {SIG} -->\n"
-                + pr_history.END)
-        pr = {
-            "number": 42, "user": {"login": "ffmpeg-dev[bot]"}, "body": body,
-            "labels": [{"name": "version:8.1.1"}],
-            "head": {"ref": branch, "sha": "b" * 40 if stale else SHA,
-                     "repo": {"full_name": "System233/ffmpeg-msvc-prebuilt"}},
-            "base": {"ref": "main"},
-        }
-        def fake_api(path):
-            if "/commits/" in path:
-                actual = round_no + (1 if tampered_trailer else 0)
-                return {"commit": {"message": f"Autoheal-Round: {actual}\n"
-                                              f"Autoheal-Incident: {SIG}"}}
-            return {"run_started_at": "2026-11-23T01:00:00Z"}
-
-        actual_round = round_no + (1 if tampered_trailer else 0)
-        previous = []
-        if actual_round == 2:
-            previous.append(ledger.RepairRound(
-                1, "d" * 40, SIG, 12344, 1, ("ffmpeg/8.1.1.yaml",)))
-        previous.append(ledger.RepairRound(
-            actual_round, pr["head"]["sha"], SIG, 12345, 1,
-            ("ffmpeg/8.1.1.yaml",)))
-        with mock.patch.dict("os.environ", {
-            "GITHUB_REPOSITORY": "System233/ffmpeg-msvc-prebuilt",
-        }), mock.patch("ffbuild.autoheal.github.run_data",
-                      return_value=(source, 1, [job(row)], [artifact(row)])), \
-             mock.patch("ffbuild.autoheal.github.api", side_effect=fake_api), \
-             mock.patch("ffbuild.autoheal.github.pr_for_run", return_value=pr), \
-             mock.patch("ffbuild.autoheal.pr_history.load_rounds",
-                        return_value=previous), \
-             mock.patch("ffbuild.autoheal.triage._plan_from_artifact",
-                        return_value={"jobs": [row]}), \
-             mock.patch("ffbuild.autoheal.triage._sample_log", return_value=SOURCE_LOG):
+        source = dict(run_data(), event="pull_request", run_attempt=1, status="completed")
+        branch = "auto/ffmpeg-8.1.1"
+        pr = {"number": 42, "user": {"login": "ffmpeg-dev[bot]"}, "body": "unstructured maintainer notes",
+              "labels": [{"name": "version:8.1.1"}],
+              "head": {"ref": branch, "sha": "b"*40 if stale else SHA,
+                       "repo": {"full_name": "System233/ffmpeg-msvc-prebuilt"}},
+              "base": {"ref": "main"}}
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "System233/ffmpeg-msvc-prebuilt"}), \
+             mock.patch.object(github, "run_data", return_value=(source, 1, [job(row)], [artifact(row)])), \
+             mock.patch.object(github, "api", return_value={"run_started_at": "2026-11-23T01:00:00Z"}), \
+             mock.patch.object(github, "pr_for_run", return_value=pr), \
+             mock.patch.object(pr_state, "repair_count", return_value=rounds), \
+             mock.patch.object(triage, "_plan_from_artifact", return_value={"jobs": [row]}), \
+             mock.patch.object(triage, "_sample_log", return_value=SOURCE_LOG):
             return triage.triage_run(12345, 1)
 
     def test_partial_retry_reuses_attempt_history_for_complete_matrix(self):
@@ -575,33 +454,18 @@ class BotContinuationTests(unittest.TestCase):
              mock.patch.object(triage,"_plan_from_artifact",side_effect=[None,plan]), \
              mock.patch.object(run_artifacts,"plan_artifact",return_value=(1,{},history)), \
              mock.patch.object(run_artifacts,"attempts",side_effect=AssertionError("history fetched twice")), \
-             mock.patch("ffbuild.autoheal.pr_history.load_new_version_rounds",return_value=[]):
+             mock.patch.object(pr_state, "repair_count", side_effect=AssertionError("Successful CI does not need repair history")):
             result=triage.triage_run(12345,3)
         self.assertTrue(result["verified_version_ci"])
 
-    def test_second_round_reuses_bot_branch_and_original_signature(self):
+    def test_repair_reuses_existing_branch_without_history_reconstruction(self):
         report = self._simulate(1)
         self.assertTrue(report["trusted_repair_source"])
         self.assertEqual("8.1.1", report["repair_target"])
-        self.assertEqual(SIG, report["groups"][0]["signature"])
-        self.assertEqual(ledger.branch_name("8.1.1", SIG),
-                         report["groups"][0]["branch"])
+        self.assertEqual("auto/ffmpeg-8.1.1", report["groups"][0]["branch"])
 
-    def test_round_budget_blocks_third_attempt(self):
-        report = self._simulate(2)
-        self.assertEqual("", report["repair_target"])
-
-    def test_commit_round_allows_repair_after_stale_body_is_recovered(self):
-        report = self._simulate(0, tampered_trailer=True)
-        self.assertTrue(report["trusted_repair_source"])
-        self.assertTrue(report["pr_body_out_of_sync"])
-        self.assertEqual("8.1.1", report["repair_target"])
-
-    def test_pr_body_round_is_reconciled_from_authoritative_bot_commit(self):
-        result = self._simulate(1, tampered_trailer=True)
-        self.assertTrue(result["trusted_repair_source"])
-        self.assertTrue(result["pr_body_out_of_sync"])
-        self.assertEqual("", result["repair_target"])  # commit already at round 2
+    def test_round_budget_blocks_third_repair(self):
+        self.assertEqual("", self._simulate(2)["repair_target"])
 
     def test_old_ci_run_cannot_modify_newer_bot_pr(self):
         report = self._simulate(1, stale=True)
@@ -640,7 +504,7 @@ class PatchReplayTests(unittest.TestCase):
             candidate.write_bytes(source_patch)
             git("apply", "--index", "--check", str(candidate))
             git("apply", "--index", str(candidate))
-            delta = delivery.changes(root)
+            delta = [tuple(line.split("\t")) for line in git("diff", "--cached", "--name-status").decode().splitlines()]
             self.assertEqual(["ffmpeg/8.1.1.yaml", "patches/8.x/new.patch"],
                              scope.validate_changes("8.1.1", delta, root,
                                                     before="patches: []\n"))

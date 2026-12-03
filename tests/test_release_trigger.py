@@ -362,33 +362,6 @@ class TriggerTests(unittest.TestCase):
         self.assertIsNone(production_request(dict(run,head_sha="d"*40),plan))
         self.assertIsNone(production_request(run,dict(plan,jobs=[dict(rows[0],source_ref="e"*40)])))
 
-    def test_new_version_pr_history_preserves_initial_proposal(self):
-        from ffbuild.autoheal import pr_history, github
-        proposal = "b"*40
-        repair_sha = "c"*40
-        incident = "d"*64
-        candidate = pr()
-        candidate["head"]["sha"] = proposal
-        details = {
-            proposal: {"sha":proposal,"author":{"login":trigger.BOT},
-                       "commit":{"message":"feat(ffmpeg): propose 8.1.3 build spec"}},
-            repair_sha: {"sha":repair_sha,"parents":[{"sha":proposal}],
-                         "commit":{"message":f"Autoheal-Round: 1\nAutoheal-Incident: {incident}\nAutoheal-Source-Run: 11\nAutoheal-Source-Attempt: 1"},
-                         "files":[{"filename":"ffmpeg/8.1.3.yaml","status":"modified"}]}
-        }
-        def fake_api(path):
-            return details[path.split("/commits/")[1].split("?")[0]]
-        with (patch.dict(os.environ,{"GITHUB_REPOSITORY":REPO}), patch.object(github,"api",side_effect=fake_api),
-              patch.object(github,"collection",return_value=[{"sha":proposal}]) as listed):
-            self.assertEqual([],pr_history.load_new_version_rounds(candidate))
-            candidate["head"]["sha"]=repair_sha
-            listed.return_value=[{"sha":proposal},{"sha":repair_sha}]
-            result=pr_history.load_new_version_rounds(candidate)
-            self.assertEqual(1,result[0].number)
-            self.assertEqual(incident,result[0].incident)
-            details[repair_sha]["parents"]=[{"sha":"e"*40}]
-            with self.assertRaisesRegex(ValueError,"linear"):
-                pr_history.load_new_version_rounds(candidate)
 
     def test_full_pr_evidence_requires_every_target_and_successful_job(self):
         rows, blocked = build_requests(version="8.1.3")

@@ -5,9 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from ffbuild.markdown import render_template, TEMPLATE_DIR
-from ffbuild.messages import release_message, proposal_message, proposal_status, proposal_pending, repair_title
-from ffbuild.autoheal import pr_history
-from ffbuild.autoheal.ledger import RepairRound, RepairEvent
+from ffbuild.messages import release_message, proposal_message, repair_title
 
 SHA = "a" * 40
 SIG = "b" * 64
@@ -15,17 +13,17 @@ REPO = "example/ffmpeg"
 
 class MessageTests(unittest.TestCase):
     def test_template_substitution_is_strict_and_single_pass(self):
-        values = {"round": 1, "label": "$commit", "commit": "actual", "ci": "pending"}
-        text = render_template("repair-event.md", **values)
-        self.assertIn("$commit", text)
+        values = {"version": "8.1.3", "parent": "$version", "changes": "actual", "verification": "pending"}
+        text = render_template("proposal-pr.md", **values)
+        self.assertIn("$version", text)
         with self.assertRaises(ValueError):
-            render_template("repair-event.md", round=1)
+            render_template("proposal-pr.md", version="8.1.3")
         with self.assertRaises(ValueError):
-            render_template("repair-event.md", **values, unknown="x")
+            render_template("proposal-pr.md", **values, unknown="x")
         with self.assertRaises(ValueError):
             render_template("../messages.py")
-        self.assertEqual({"proposal-pr.md", "repair-pr.md", "repair-report.md", "audit-report.md",
-                          "repair-event.md", "release.md"}, {p.name for p in TEMPLATE_DIR.glob("*.md")})
+        self.assertEqual({"proposal-pr.md", "audit-report.md", "release.md"},
+                         {p.name for p in TEMPLATE_DIR.glob("*.md")})
 
     def test_release_uses_actual_download_matrix_and_verified_urls(self):
         rows = []
@@ -63,57 +61,18 @@ class MessageTests(unittest.TestCase):
         self.assertIn("| X86 | LGPL | [Download", snapshot_matrix)
         self.assertIn("| — | — |", snapshot_matrix)
 
-    def test_proposal_updates_only_verification_and_never_overstates_ci(self):
-        body = "Maintainer note\n"+proposal_message("8.1.3","8.1",["ffmpeg/8.1.3.yaml"])
-        self.assertIn("/tree/n8.1.3",body)
-        self.assertIn("Awaiting",body)
-        source={"run_id":20,"run_attempt":2,"head_sha":SHA,"run_conclusion":"success"}
-        pending = proposal_status(body,source,False,REPO)
-        self.assertNotIn("complete MSVC build matrix passed",pending)
-        passed = proposal_status(body,source,True,REPO)
-        self.assertIn("complete MSVC build matrix passed",passed)
-        self.assertTrue(passed.startswith("Maintainer note"))
-        self.assertEqual(passed,proposal_status(passed,dict(source,run_attempt=1,run_conclusion="failure"),False,REPO))
-        self.assertEqual(passed,proposal_status(passed,source,True,REPO))
-
-    def test_repaired_proposal_marks_new_head_pending(self):
-        original=proposal_message("8.1.3","8.1",["ffmpeg/8.1.3.yaml"])
-        source={"run_id":20,"run_attempt":1,"head_sha":SHA,"run_conclusion":"failure"}
-        failed=proposal_status(original,source,False,REPO)
-        pending=proposal_pending(failed,source,"c"*40,REPO)
-        self.assertIn("awaiting the full MSVC build matrix for the new PR HEAD",pending)
-        self.assertIn("Previous CI:",pending)
-        self.assertNotIn("CI failed.",pending)
-        self.assertNotIn("complete MSVC build matrix passed",pending)
-        self.assertIn("/commit/"+"c"*40,pending)
-        self.assertEqual("Manual text",proposal_pending("Manual text",source,"c"*40,REPO))
-        final=proposal_status(pending,dict(source,head_sha="c"*40,run_id=21,run_conclusion="success"),True,REPO)
-        self.assertIn("complete MSVC build matrix passed",final)
-        self.assertNotIn("Previous CI:",final)
+    def test_proposal_references_native_checks_without_shadow_state(self):
+        body = proposal_message("8.1.3", "8.1", ["ffmpeg/8.1.3.yaml"])
+        self.assertIn("/tree/n8.1.3", body)
+        self.assertIn("Checks tab", body)
+        self.assertNotIn("<!--", body)
+        self.assertNotIn("passed", body)
 
     def test_repair_title_validates_target_and_falls_back(self):
         self.assertEqual("fix(master): adapt AMF version requirement",repair_title("master","fix(master): adapt AMF version requirement"))
         for bad in ("fix(8.1): bad","fix(master): @someone","fix(master): fake\nsecond line","fix(master): 中文"):
             self.assertEqual("fix(master): repair failed MSVC build",repair_title("master",bad))
 
-    def test_history_preserves_hidden_ledger_and_old_format(self):
-        first=RepairRound(1,SHA,SIG,100,1,("ffmpeg/master.yaml",),"AMF mismatch | hypothesis","fix(master): adapt AMF requirement")
-        event=RepairEvent("ci",1,SHA,SIG,101,1,"failure")
-        with patch.dict(os.environ,{"GITHUB_REPOSITORY":REPO}):
-            body=pr_history.render_history([first],[event],report={"groups":[{"yaml":"master","jobs":[{"abi_hash":"c"*64,"diagnostic":"raw error text"}]}]})
-            visible=re.sub(r"<!--.*?-->","",body)
-            self.assertNotIn(SIG,visible)
-            self.assertNotIn("c"*64,visible)
-            self.assertNotIn("raw error text",visible)
-            self.assertIn("Adapt AMF requirement",visible)
-            self.assertIn("AMF mismatch &#124; hypothesis",visible)
-            self.assertEqual(SIG,pr_history.incident_from_pr_body(body))
-            old=pr_history.START+"\n**Incident signature:** "+SIG+"\n"+pr_history.END
-            with self.assertRaises(ValueError):
-                pr_history.incident_from_pr_body(old)
-            comment=pr_history.event_comment(event)
-            self.assertNotIn("Event key:",comment)
-            self.assertEqual(event,pr_history.parse_event({"user":{"login":pr_history.BOT},"body":comment},SIG,[first]))
 
 if __name__ == "__main__":
     unittest.main()

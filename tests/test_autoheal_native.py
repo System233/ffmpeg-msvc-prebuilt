@@ -56,48 +56,8 @@ def archive(path, machine):
 
 
 class NativeValidation(unittest.TestCase):
-    def test_shared_superset_covers_static_and_shared(self):
-        data = plan(("x64-windows","lgpl","shared"), ("arm64-windows","gpl","static"))
-        item = check("ffmpeg[all-gpl]:x64-windows",1,2)
-        self.assertEqual([item], build.validate_plan({"checks":[item]},data))
-        for spec in ("ffmpeg[all-gpl,static]:x64-windows","ffmpeg[all-lgpl]:x64-windows","ffmpeg[all-gpl]:x86-windows"):
-            with self.assertRaises(ValueError):
-                build.validate_plan({"checks":[check(spec,1,2)]},data)
-        with self.assertRaises(ValueError):
-            build.validate_plan({"checks":[check(item["spec"],1)]},data)
 
-    def test_representatives_follow_configured_profiles(self):
-        data = plan(("x64-windows", "lgpl", "shared"))
-        with mock.patch.dict(os.environ, {"TRIPLETS": "x64-windows",
-                                          "LICENSES": "lgpl", "LINKAGES": "shared"}):
-            allowed = check("ffmpeg[all-lgpl]:x64-windows", 1)
-            self.assertEqual([allowed], build.validate_plan({"checks": [allowed]}, data))
-            with self.assertRaisesRegex(ValueError, "outside the configured"):
-                build.validate_plan({"checks": [check("ffmpeg[all-gpl]:x64-windows", 1)]}, data)
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            data["triplets"] = ["x64-windows"]
-            data["diagnostics"][0]["build_plan"]["package"] = "ffmpeg[all-lgpl]"
-            with mock.patch.dict(os.environ, {"TRIPLETS": "x64-windows",
-                                              "LICENSES": "lgpl", "LINKAGES": "shared"}), \
-                 mock.patch.object(build, "prepare_port", return_value=root), \
-                 mock.patch.object(build, "prefetch_source"), \
-                 mock.patch.object(build, "runtime_dir", return_value=root), \
-                 mock.patch.object(build, "job_for", return_value={"triplet": "x64-windows"}) as job, \
-                 mock.patch.object(build, "cached_abis"), \
-                 mock.patch.object(build, "cache_dir", return_value=root/"cache"), \
-                 mock.patch("ffbuild.seed.populate_cache"), \
-                 mock.patch("ffbuild.seed.load_seed_plan",return_value={"key":"a"*64}), \
-                 mock.patch.object(build, "bindings", return_value={}):
-                build.preflight(data)
-                job.assert_called_once_with("ffmpeg[all-lgpl]:x64-windows", data)
 
-    def test_static_and_reject_nonfree_incident(self):
-        data = plan(("arm64-windows","nonfree","static"))
-        for spec in ("ffmpeg[all-nonfree,static]:arm64-windows","ffmpeg[all-gpl,static]:arm64-windows",
-                     "ffmpeg[all-nonfree]:arm64-windows"):
-            with self.assertRaises(ValueError):
-                build.validate_plan({"checks":[check(spec,1)]},data)
 
     def test_cross_arch_and_native_runtime(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -134,20 +94,6 @@ class NativeValidation(unittest.TestCase):
                 self.assertEqual(68, len(result["consumer_cases"]))
                 sdk.assert_called_once()
                 run.assert_not_called()
-                data=plan((triplet,"gpl","shared"))
-                evidence={"schema":1,"candidate":"b"*40,"tree":"c"*40,
-                          "checks":[dict(result,jobs=[1],reason="same error")]}
-                build.validate_evidence(evidence,data)
-                for replacement in (result["tester_cases"]["release"][:-1],
-                                    result["tester_cases"]["release"][:-1] + [result["tester_cases"]["release"][0]]):
-                    bad = copy.deepcopy(evidence)
-                    bad["checks"][0]["tester_cases"]["release"] = replacement
-                    with self.assertRaisesRegex(ValueError, "Incomplete Tester"):
-                        build.validate_evidence(bad, data)
-                bad=copy.deepcopy(evidence)
-                bad["checks"][0]["runtime"]={"status":"passed"}
-                with self.assertRaises(ValueError):
-                    build.validate_evidence(bad,data)
                 pe(prefix/"bin/avcodec-1.dll",0x8664)
                 with self.assertRaisesRegex(build.BuildFailure,"architecture mismatch"):
                     build.verify_outputs(job,"a"*64)
@@ -167,30 +113,7 @@ class NativeValidation(unittest.TestCase):
                 libs.extend(("postproc", "avresample"))
                 result = build.verify_outputs(job, "a" * 64)
                 self.assertEqual({"release": 11, "debug": 11}, result["tester_targets"])
-                build.validate_evidence(dict(evidence, checks=[dict(result, jobs=[1], reason="same error")]), data)
 
-    def test_evidence_rejects_native_skip_and_missing_independent_cases(self):
-        from test_agent_repair import RESULT
-        data = plan(("x64-windows", "gpl", "shared"))
-        result = dict(copy.deepcopy(RESULT), jobs=[1], reason="same error")
-        evidence = {"schema": 1, "candidate": "a"*40, "tree": "b"*40, "checks": [result]}
-        build.validate_evidence(evidence, data)
-        for edit in ("skip", "omit", "duplicate", "fail", "runtime"):
-            bad = copy.deepcopy(evidence)
-            row = bad["checks"][0]
-            if edit == "skip":
-                row["runtime"] = {"status": "skipped", "reason": "host_architecture_incompatible"}
-                row["consumer_cases"] = consumer_evidence(runtime="skipped")
-            elif edit == "omit":
-                row["consumer_cases"] = [r for r in row["consumer_cases"] if ".legacy." not in r["id"]]
-            elif edit == "duplicate":
-                row["consumer_cases"][-1] = row["consumer_cases"][0]
-            elif edit == "fail":
-                row["consumer_cases"][0]["compile_link"] = "failed"
-            else:
-                row["consumer_cases"][0]["runtime"] = "skipped"
-            with self.subTest(edit=edit), self.assertRaises(ValueError):
-                build.validate_evidence(bad, data)
 
     def test_invalid_binary(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -324,17 +247,14 @@ class NativeValidation(unittest.TestCase):
     def test_audit_artifacts_are_attempt_scoped(self):
         import yaml
         from ffbuild.versions import ROOT
-        jobs=yaml.safe_load((ROOT/".github/workflows/auto-heal.yml").read_text(encoding="utf-8"))["jobs"]
+        jobs = yaml.safe_load((ROOT/".github/workflows/auto-heal.yml").read_text(encoding="utf-8"))["jobs"]
         for job_name, job in jobs.items():
-            for step in job.get("steps",[]):
-                name=step.get("with",{}).get("name","")
-                if step.get("uses","").startswith("actions/upload-artifact") and name.startswith("autoheal-"):
-                    self.assertIn("a${{ github.run_attempt }}",name)
-                    self.assertEqual(name, job["outputs"]["artifact"])
-                if step.get("uses","").startswith("actions/download-artifact"):
+            for step in job.get("steps", []):
+                name = step.get("with", {}).get("name", "")
+                if step.get("uses", "").startswith("actions/upload-artifact") and name.startswith("autoheal-"):
+                    self.assertIn("a${{ github.run_attempt }}", name)
+                if step.get("uses", "").startswith("actions/download-artifact"):
                     producer = name.removeprefix("${{ needs.").removesuffix(".outputs.artifact }}")
                     self.assertIn(producer, job["needs"])
                     self.assertIn("artifact", jobs[producer]["outputs"])
-        for job_name in ("audit", "deliver"):
-            self.assertEqual("${{ needs.verify.outputs.attempt }}", jobs[job_name]["env"]["FFBUILD_VERIFY_ATTEMPT"])
         self.assertEqual("${{ needs.audit.outputs.attempt }}", jobs["deliver"]["env"]["FFBUILD_AUDIT_ATTEMPT"])

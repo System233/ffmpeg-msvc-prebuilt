@@ -76,8 +76,8 @@ jobs:
           retention-days: 7
 
   repair:
-    needs: [triage, sync-pr]
-    if: ${{ always() && needs.triage.outputs.repair_target != '' && (needs.sync-pr.result == 'success' || needs.sync-pr.result == 'skipped') }}
+    needs: triage
+    if: needs.triage.outputs.repair_target != ''
     runs-on: windows-2022
     outputs:
       artifact: autoheal-proposal-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
@@ -109,7 +109,7 @@ jobs:
         shell: pwsh
         run: |
           npm install --prefix "$env:RUNNER_TEMP/ffbuild/pi" --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@1.0.0
-      - name: Repair and validate candidate for feedback
+      - name: Investigate, repair and build with Pi
         env:
           FFBUILD_REPAIR_TARGET: ${{ needs.triage.outputs.repair_target }}
           FFBUILD_REPAIR_BASE: ${{ steps.source.outputs.base }}
@@ -123,11 +123,21 @@ jobs:
         run: |
           python -m ffbuild autoheal repair --triage autoheal-triage.json --yaml $env:FFBUILD_REPAIR_TARGET --output repair-output
       - uses: actions/upload-artifact@v6
+        if: always()
         with:
           name: autoheal-proposal-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
           path: repair-output/
           retention-days: 7
-          if-no-files-found: error
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: autoheal-repair-log-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
+          path: |
+            ${{ steps.config.outputs.repair_dir }}/pi/progress.log
+            ${{ steps.config.outputs.repair_dir }}/pi/build-logs/
+          retention-days: 7
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -136,120 +146,13 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  static-audit:
-    needs: [triage, repair]
-    if: ${{ !cancelled() && needs.repair.result == 'success' && needs.triage.outputs.repair_target != '' }}
-    runs-on: ubuntu-latest
-    outputs:
-      binding: ${{ steps.check.outputs.binding }}
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.workflow_sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: ./.github/actions/setup-python
-      - uses: actions/download-artifact@v8
-        with:
-          name: ${{ needs.triage.outputs.artifact }}
-      - uses: actions/download-artifact@v8
-        with:
-          name: ${{ needs.repair.outputs.artifact }}
-          path: proposal-input
-      - name: Reject unauthorized candidate before native execution
-        id: check
-        env:
-          TARGET_YAML: ${{ needs.triage.outputs.repair_target }}
-        run: python -m ffbuild autoheal static-audit --triage autoheal-triage.json --yaml "$TARGET_YAML" --output proposal-input --github-output
-
-  verify:
-    needs: [triage, repair, static-audit]
-    env:
-      FFBUILD_STATIC_BINDING: ${{ needs.static-audit.outputs.binding }}
-    if: ${{ !cancelled() && needs.static-audit.result == 'success' && needs.triage.outputs.repair_target != '' }}
-    runs-on: windows-2022
-    outputs:
-      artifact: autoheal-patch-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
-      attempt: ${{ github.run_attempt }}
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.workflow_sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          name: ${{ needs.triage.outputs.artifact }}
-      - uses: ./.github/actions/setup-vcpkg
-        id: config
-        with:
-          bootstrap: 'false'
-      - uses: actions/download-artifact@v8
-        with:
-          name: ${{ needs.repair.outputs.artifact }}
-          path: ${{ steps.config.outputs.repair_dir }}-proposal
-      - name: Validate proposal identity and decline status
-        id: proposal
-        shell: pwsh
-        env:
-          TARGET_YAML: ${{ needs.triage.outputs.repair_target }}
-          PROPOSAL: ${{ steps.config.outputs.repair_dir }}-proposal
-          VERIFIED: ${{ steps.config.outputs.repair_dir }}-verified
-        run: |
-          python -m ffbuild autoheal verify --triage autoheal-triage.json --yaml $env:TARGET_YAML --proposal $env:PROPOSAL --output $env:VERIFIED --inspect --github-output
-      - uses: ./.github/actions/vcpkg-bootstrap
-        if: steps.proposal.outputs.has_candidate == 'true'
-        with:
-          tag: ${{ steps.config.outputs.vcpkg_tag }}
-          vcpkg-root: ${{ steps.config.outputs.vcpkg_root }}
-      - uses: ./.github/actions/prepare-repair
-        id: source
-        if: steps.proposal.outputs.has_candidate == 'true'
-        with:
-          target: ${{ needs.triage.outputs.repair_target }}
-          cache-dir: ${{ steps.config.outputs.cache_dir }}
-          downloads-dir: ${{ steps.config.outputs.downloads_dir }}
-      - name: Clean-build exact candidate on fresh Runner
-        if: steps.proposal.outputs.has_candidate == 'true'
-        shell: pwsh
-        env:
-          FFBUILD_REPAIR_TARGET: ${{ needs.triage.outputs.repair_target }}
-          FFBUILD_REPAIR_BASE: ${{ steps.source.outputs.base }}
-          FFBUILD_REPAIR_CONTEXT_SHA256: ${{ steps.source.outputs.context_sha256 }}
-          FFBUILD_REPAIR_CONTRACT_SHA256: ${{ steps.source.outputs.contract_sha256 }}
-          PROPOSAL: ${{ steps.config.outputs.repair_dir }}-proposal
-          VERIFIED: ${{ steps.config.outputs.repair_dir }}-verified
-        run: |
-          python -m ffbuild autoheal verify --triage autoheal-triage.json --yaml $env:FFBUILD_REPAIR_TARGET --proposal $env:PROPOSAL --output $env:VERIFIED
-      - uses: actions/upload-artifact@v6
-        with:
-          name: autoheal-patch-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
-          path: ${{ steps.config.outputs.repair_dir }}-verified/
-          retention-days: 7
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v6
-        if: always()
-        with:
-          name: native-abi-repair-patch-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
-          path: ${{ steps.config.outputs.repair_dir }}/abi-evidence/
-          retention-days: 7
-          if-no-files-found: ignore
-
   audit:
-    needs: [triage, repair, static-audit, verify]
-    env:
-      FFBUILD_VERIFY_ATTEMPT: ${{ needs.verify.outputs.attempt }}
-      FFBUILD_STATIC_BINDING: ${{ needs.static-audit.outputs.binding }}
-    if: ${{ !cancelled() && needs.verify.result == 'success' && needs.triage.outputs.repair_target != '' }}
+    needs: [triage, repair]
+    if: needs.repair.result == 'success' && needs.triage.outputs.repair_target != ''
     runs-on: ubuntu-latest
     outputs:
       artifact: autoheal-audit-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
+      approved: ${{ steps.review.outputs.approved }}
       attempt: ${{ github.run_attempt }}
     permissions:
       contents: read
@@ -260,44 +163,36 @@ jobs:
           ref: ${{ github.workflow_sha }}
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/setup-python
       - uses: actions/download-artifact@v8
         with:
           name: ${{ needs.triage.outputs.artifact }}
       - uses: actions/download-artifact@v8
-        id: candidate
-        with:
-          name: ${{ needs.verify.outputs.artifact }}
-          path: repair-output
-      - uses: ./.github/actions/setup-python
-      - uses: actions/download-artifact@v8
         with:
           name: ${{ needs.repair.outputs.artifact }}
-          path: proposal-input
-      - name: Review exact candidate without executing it
+          path: repair-output
+      - name: Check scope and independently audit the candidate
+        id: review
         env:
           OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
           OPENAI_AUDIT_MODEL: ${{ vars.OPENAI_AUDIT_MODEL }}
           TARGET_YAML: ${{ needs.triage.outputs.repair_target }}
-        run: |
-          python -m ffbuild autoheal audit --triage autoheal-triage.json --yaml "$TARGET_YAML" --output repair-output --audit-output audit-output --proposal proposal-input
+        run: python -m ffbuild autoheal audit --triage autoheal-triage.json --yaml "$TARGET_YAML" --output repair-output --audit-output audit-output --github-output
       - uses: actions/upload-artifact@v6
-        if: ${{ always() && steps.candidate.outcome == 'success' }}
+        if: always()
         with:
           name: autoheal-audit-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
           path: audit-output/
-          retention-days: 7
-          if-no-files-found: error
+          retention-days: 30
+          if-no-files-found: ignore
 
   deliver:
-    needs: [triage, repair, static-audit, verify, audit]
+    needs: [triage, repair, audit]
+    if: needs.audit.result == 'success' && needs.audit.outputs.approved == 'true'
     env:
       FFBUILD_AUDIT_ATTEMPT: ${{ needs.audit.outputs.attempt }}
-      FFBUILD_VERIFY_ATTEMPT: ${{ needs.verify.outputs.attempt }}
-      FFBUILD_STATIC_BINDING: ${{ needs.static-audit.outputs.binding }}
-    # A failed audit job (including duplicate artifact upload) must never authorize delivery.
-    if: ${{ !cancelled() && needs.verify.result == 'success' && needs.audit.result == 'success' && needs.triage.outputs.repair_target != '' }}
     runs-on: ubuntu-latest
     concurrency:
       group: autoheal-pr-state-${{ needs.triage.outputs.repair_target }}
@@ -318,7 +213,7 @@ jobs:
       - uses: actions/download-artifact@v8
         id: candidate
         with:
-          name: ${{ needs.verify.outputs.artifact }}
+          name: ${{ needs.repair.outputs.artifact }}
           path: repair-output
       - uses: ./.github/actions/setup-python
       - uses: actions/download-artifact@v8
@@ -326,16 +221,12 @@ jobs:
         with:
           name: ${{ needs.audit.outputs.artifact }}
           path: audit-output
-      - uses: actions/download-artifact@v8
-        with:
-          name: ${{ needs.repair.outputs.artifact }}
-          path: proposal-input
       - name: Require exact independent approval before write credentials
         id: gate
         env:
           TARGET_YAML: ${{ needs.triage.outputs.repair_target }}
         run: |
-          python -m ffbuild autoheal audit-gate --triage autoheal-triage.json --yaml "$TARGET_YAML" --output repair-output --audit-output audit-output --proposal proposal-input --github-output
+          python -m ffbuild autoheal audit-gate --triage autoheal-triage.json --yaml "$TARGET_YAML" --output repair-output --audit-output audit-output --github-output
       - uses: actions/create-github-app-token@v3
         if: ${{ steps.gate.outputs.approved == 'true' }}
         id: bot
@@ -344,7 +235,7 @@ jobs:
           private-key: ${{ secrets.CI_BOT_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
-      - name: Validate patch and synchronize bot PR
+      - name: Deliver audited patch to PR
         if: ${{ steps.gate.outputs.approved == 'true' }}
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
@@ -354,9 +245,9 @@ jobs:
             --triage autoheal-triage.json --yaml "$TARGET_YAML" \
             --output repair-output --audit-output audit-output
 
-  sync-pr:
+  merge:
     needs: triage
-    if: ${{ needs.triage.outputs.bot_pr != '' }}
+    if: needs.triage.outputs.bot_pr != ''
     runs-on: ubuntu-latest
     concurrency:
       group: autoheal-pr-state-${{ needs.triage.outputs.bot_target }}
@@ -382,7 +273,8 @@ jobs:
           private-key: ${{ secrets.CI_BOT_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
-      - name: Synchronize PR description and CI status comment
+      - name: Merge the exact PR after full CI passes
         env:
-          GH_TOKEN: ${{ steps.bot.outputs.token }}
-        run: python -m ffbuild autoheal sync-pr --triage autoheal-triage.json
+          GH_TOKEN: ${{ github.token }}
+          FFBUILD_MERGE_TOKEN: ${{ steps.bot.outputs.token }}
+        run: python -m ffbuild autoheal merge --triage autoheal-triage.json
