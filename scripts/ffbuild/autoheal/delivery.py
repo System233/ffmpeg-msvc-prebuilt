@@ -103,17 +103,44 @@ def post_comment(number: int, message: str) -> None:
 
 
 def _ensure_auto_merge(pr: dict) -> None:
-    enabled = run("gh", "pr", "view", str(pr["number"]), "--repo",
-                  github.repository(), "--json", "autoMergeRequest",
-                  "--jq", ".autoMergeRequest != null")
-    if enabled != "true":
-        command = ["gh", "pr", "merge", str(pr["number"]),
-                   "--repo", github.repository(), "--auto", "--squash"]
-        if pr.get("head", {}).get("sha"):
-            command.extend(["--match-head-commit", commit_sha(pr["head"]["sha"])])
-        result = subprocess.run(command, capture_output=True, text=True)
-        if result.returncode:
-            raise RuntimeError(f"Could not enable GitHub auto-merge: {result.stderr[-800:]}")
+    # Full CI is already complete. Merge now instead of arming an auto-merge
+    # request that might execute against a different base later.
+    run("gh", "pr", "merge", str(pr["number"]), "--repo", github.repository(),
+        "--squash", "--match-head-commit", commit_sha(pr["head"]["sha"]))
+
+
+def verified_merge_current(report: dict, pr: dict) -> bool:
+    """Only merge a full modern CI result whose effective build inputs still match."""
+    request = report["source"].get("request") or {}
+    if not report.get("verified_version_ci") or not all(request.get(k) for k in
+            ("repository_commit", "pr_head", "pr_base", "yaml")):
+        return False
+    selected = automatic_pr(pr, github.repository())
+    if not selected or request["yaml"] != selected[0] or request["pr_head"] != pr["head"]["sha"]:
+        return False
+    from .repair import require_merge_checkout, repair_base
+    from .scope import version_recipe_changed
+    tested = repair_base(report)
+    current = commit_sha(github.api(f"repos/{github.repository()}/git/ref/heads/main")["object"]["sha"])
+    git("fetch", "origin", current, tested)
+    require_merge_checkout(report)
+    if current == request["pr_base"]:
+        return True
+    try:
+        tree = merged_tree(current, request["pr_head"])
+    except RuntimeError:
+        print("::warning::Current main conflicts with the validated PR; fresh validation is required.")
+        return False  # merge conflict
+    # Ignore unrelated version proposals and documentation; compare every
+    # common build input and the complete resolved target recipe/patch set.
+    unchanged = not git("diff", "--name-only", tested, tree, "--",
+                   "scripts", "ports", "triplets", "licenses", "schema", "tests",
+                   "pyproject.toml", "requirements.txt", "vcpkg-configuration.json",
+                   ".agents", ".github") and not version_recipe_changed(
+                       selected[0], tested, tree, Path.cwd())
+    if not unchanged:
+        print("::warning::Build inputs changed on main; fresh PR validation is required.")
+    return unchanged
 
 
 def _resume_submitted_pr(pr: dict, incident: str, report: dict, base: str, *, verified_tree: str | None = None) -> bool:
@@ -130,8 +157,14 @@ def _resume_submitted_pr(pr: dict, incident: str, report: dict, base: str, *, ve
        commit_sha(parents[0].get("sha")) != base.lower():
         return False
     if verified_tree is not None and (latest.audit is None or latest.audit.tree != verified_tree or
-            (detail.get("commit", {}).get("tree") or {}).get("sha") != verified_tree):
+            (detail.get("commit", {}).get("tree") or {}).get("sha") != (latest.audit.delivery_tree or verified_tree)):
         raise ValueError("Previously submitted repair differs from the audited candidate tree or lacks its audit report")
+    if verified_tree is not None and latest.audit.delivery_tree is not None:
+        from .repair import require_merge_checkout, repair_base
+        git("fetch", "origin", repair_base(report), latest.sha)
+        require_merge_checkout(report)
+        if merged_tree(report["source"]["request"]["pr_base"], latest.sha) != verified_tree:
+            raise ValueError("Previously submitted repair no longer matches audited merge tree")
     events = pr_history.load_events(pr["number"], incident, history)
     for item in history:
         pr_history.publish_event(pr["number"], pr_history.event_for_round(item), events)
@@ -224,6 +257,11 @@ def _recover_orphan(
         raise RuntimeError("Recovered orphan PR did not pass source provenance checks")
 
 
+def merged_tree(base: str, head: str, *, cwd: Path | None = None) -> str:
+    """Calculate a merge without modifying the working tree or publishing it."""
+    return commit_sha(git("merge-tree", "--write-tree", commit_sha(base), commit_sha(head), cwd=cwd))
+
+
 def deliver(report: dict, yaml: str, output: Path, audit_output: Path | None = None) -> None:
     from .audit import candidate_identity, read_approved_audit
     incident = validate_triage(report, yaml)
@@ -239,11 +277,12 @@ def deliver(report: dict, yaml: str, output: Path, audit_output: Path | None = N
             or (report["source"].get("run_name") == "Build All FFmpeg Versions" and yaml != "master")
             or (report["source"].get("request") or {}).get("yaml") != yaml):
         raise ValueError("Push repair does not match its production version")
-    base = identity["base_sha"]
+    build_base = identity["base_sha"]
+    base = commit_sha(report["pr"]["head_sha"]) if report.get("pr") else build_base
     verified_tree = identity["candidate_tree"]
-    audit_report = AuditReport(int(os.environ.get("GITHUB_RUN_ID", "0")),
-                               int(os.environ.get("GITHUB_RUN_ATTEMPT", "0")),
-                               verified_tree, identity["patch_sha256"], approved["verdict"]["summary"])
+    audit_args = (int(os.environ.get("GITHUB_RUN_ID", "0")),
+                  int(os.environ.get("FFBUILD_AUDIT_ATTEMPT", os.environ.get("GITHUB_RUN_ATTEMPT", "0"))),
+                  verified_tree, identity["patch_sha256"], approved["verdict"]["summary"])
     details = RepairDetails(manifest.get("repair_rationale", ""), native_validation_summary(manifest["validation"]))
     patch_path = output / "repair.patch"
     subject = repair_title(yaml, manifest.get("subject", ""))
@@ -323,6 +362,14 @@ def deliver(report: dict, yaml: str, output: Path, audit_output: Path | None = N
     if previous_pr and remote.split()[0].lower() != base.lower():
         raise ValueError("Bot branch moved before delivery")
     git("fetch", "origin", base)
+    if build_base != base:
+        from .repair import require_merge_checkout
+        git("fetch", "origin", build_base)
+        require_merge_checkout(report)
+        # Applying the exact audited patch to a different preimage is not
+        # permitted, even if Git could merge it automatically.
+        if git("diff", "--name-only", base, build_base, "--", *manifest["paths"]):
+            raise ValueError("PR head and verified build differ in repair paths")
     with tempfile.TemporaryDirectory(prefix="autoheal-writer-") as scratch:
         workspace = Path(scratch)
         git("worktree", "add", "--detach", str(workspace), base)
@@ -331,8 +378,10 @@ def deliver(report: dict, yaml: str, output: Path, audit_output: Path | None = N
             git("apply", "--index", "--check", str(patch_path.resolve()), cwd=workspace)
             git("apply", "--index", str(patch_path.resolve()), cwd=workspace)
             git("diff", "--cached", "--check", cwd=workspace)
-            if git("write-tree", cwd=workspace) != verified_tree:
+            delivery_tree = git("write-tree", cwd=workspace)
+            if build_base == base and delivery_tree != verified_tree:
                 raise ValueError("Candidate patch tree differs from independent native verification")
+            audit_report = AuditReport(*audit_args, delivery_tree=delivery_tree if build_base != base else None)
             modified = changes(workspace)
             verified_paths = check_worktree(yaml, base, workspace)
             paths = [path for _, path in modified]
@@ -353,6 +402,11 @@ def deliver(report: dict, yaml: str, output: Path, audit_output: Path | None = N
                       f"Autoheal-Audit: {audit_report.trailer()}\n"
                       f"Autoheal-Details: {details.trailer()}", cwd=workspace)
             submitted_sha = commit_sha(git("rev-parse", "HEAD", cwd=workspace))
+            if build_base != base:
+                # The linear bot commit must recreate exactly the independently
+                # tested merge tree when combined with the original main parent.
+                if merged_tree(report["source"]["request"]["pr_base"], submitted_sha, cwd=workspace) != verified_tree:
+                    raise ValueError("Delivered repair does not recreate the audited merge tree")
             if report.get("automatic_version_pr") or report["source"].get("event") in ("workflow_dispatch", "schedule", "push"):
                 git("fetch", "origin", "main", cwd=workspace)
                 check_pr(yaml, git("rev-parse", "FETCH_HEAD", cwd=workspace), submitted_sha,
@@ -430,7 +484,7 @@ def sync_status(report: dict) -> None:
             updated = proposal_status(body, report["source"], bool(report.get("verified_version_ci")), github.repository())
             if updated != body:
                 write_pr_body(latest["number"], updated)
-            if report.get("verified_version_ci") and fresh.get("state") == "open":
+            if fresh.get("state") == "open" and verified_merge_current(report, fresh):
                 _ensure_auto_merge(fresh)
             return
         incident = rounds[0].incident
@@ -480,5 +534,5 @@ def sync_status(report: dict) -> None:
     # Auto-merge. A successful CI sync resumes this final idempotent step.
     if report.get("automatic_version_pr") and not automatic_pr(fresh, github.repository()):
         return
-    if fresh.get("state") == "open" and report.get("verified_version_ci") is True:
+    if fresh.get("state") == "open" and verified_merge_current(report, fresh):
         _ensure_auto_merge(fresh)

@@ -205,6 +205,31 @@ class ReleaseRecoveryTests(unittest.TestCase):
 
 
 class CurrentAssetContract(unittest.TestCase):
+    def test_invalid_download_url_does_not_write_tag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "fixture.zip"
+            file.write_bytes(b"fixture")
+            record = {"version":"8.1.3", "triplet":"x64-windows", "linkage":"static", "license":"lgpl",
+                      "assets":{"binary":{"file":file.name, "size":7,
+                                         "digest":"sha256:"+hashlib.sha256(b"fixture").hexdigest()}}}
+            remote = {file.name: {"size":7, "digest":record["assets"]["binary"]["digest"]}}
+            draft = {"id":42, "draft":True, "tag_name":"ffmpeg-8.1.3-261202", "prerelease":False}
+            with mock.patch.object(publication,"_release_api",return_value=None), \
+                 mock.patch.object(publication,"_create_draft",return_value=draft), \
+                 mock.patch.object(publication,"_release_asset_list",side_effect=[{},remote]), \
+                 mock.patch.object(publication,"_upload_release_asset"), \
+                 mock.patch.object(publication,"_discard_staging") as discard, \
+                 mock.patch.object(publication,"_publish_draft") as publish:
+                write_tag = mock.Mock()
+                with self.assertRaisesRegex(ValueError,"Invalid asset download URL"):
+                    publication._release_assets(draft["tag_name"],[file],upstream_version="8.1.3",
+                        strict_batch=True,records=[record],target_commitish="a"*40,batch="b"*64,
+                        write_tag=write_tag)
+                write_tag.assert_not_called()
+                publish.assert_not_called()
+                discard.assert_called_once()
+
+
     def test_remote_reconciliation_reuses_verified_local_digest(self):
         from ffbuild import publication
         from unittest import mock
@@ -214,24 +239,30 @@ class CurrentAssetContract(unittest.TestCase):
             file.write_bytes(b"fixture")
             digest="sha256:"+hashlib.sha256(b"fixture").hexdigest()
             item={file.name:{"size":7,"digest":digest,"browser_download_url":"https://example.com/fixture.zip"}}
-            record={"assets":{"binary":{"file":file.name,"size":7,"digest":digest}}}
+            record={"version":"8.1.3","triplet":"x64-windows","linkage":"static","license":"lgpl",
+                    "assets":{"binary":{"file":file.name,"size":7,"digest":digest}}}
             draft={"id":1,"draft":True,"tag_name":"test","prerelease":False}
             public=dict(draft,draft=False)
             with mock.patch.object(publication,"_release_api",return_value=draft), \
                  mock.patch.object(publication,"_release_by_id",side_effect=[draft,public]), \
                  mock.patch.object(publication,"_release_asset_list",side_effect=[item,item,item]), \
-                 mock.patch.object(publication,"_publish_draft"), \
+                 mock.patch.object(publication,"_publish_draft") as publish, \
+                 mock.patch.object(publication,"_reconcile_latest_release") as latest, \
                  mock.patch.object(publication,"_digest",side_effect=AssertionError("repeated local hash")):
                 self.assertEqual({file.name:item[file.name]["browser_download_url"]},
                     publication._release_assets("test",[file],upstream_version="8.1.3",strict_batch=True,records=[record]))
+                latest.assert_called_once_with("test", snapshot=False)
+                self.assertIn("[Download (7 B)](https://example.com/fixture.zip)", publish.call_args.kwargs["notes"])
             changed={file.name:dict(item[file.name],digest="sha256:"+"b"*64)}
             with mock.patch.object(publication,"_release_api",return_value=draft), \
                  mock.patch.object(publication,"_release_by_id",side_effect=[draft,public]), \
                  mock.patch.object(publication,"_release_asset_list",side_effect=[item,item,changed]), \
                  mock.patch.object(publication,"_publish_draft"), \
+                 mock.patch.object(publication,"_reconcile_latest_release") as latest, \
                  mock.patch.object(publication,"_digest",side_effect=AssertionError("repeated local hash")):
                 with self.assertRaisesRegex(ValueError,"content differs"):
                     publication._release_assets("test",[file],upstream_version="8.1.3",strict_batch=True,records=[record])
+                latest.assert_not_called()
 
     def test_missing_or_malformed_remote_digest_never_downloads(self):
         from ffbuild import publication
