@@ -34,26 +34,38 @@ def cache_request(kind: str, *, tag: str, triplet: str = "", abi: str = "",
 
 
 def download_recipe(port: Path | None = None) -> str:
-    """Global dependency declarations and overlay recipes, never target ABIs."""
-    import hashlib
+    """Hash only the global set of dependency declarations.
+
+    The vcpkg tag scopes the cache separately. vcpkg itself validates archives
+    and downloads missing sources; build inputs are not cache identities here.
+    """
     import tempfile
-    from .versions import generate_ports, source_root
+    from .versions import generate_ports
     from .native_abi import graph_digest
     if port is None:
         with tempfile.TemporaryDirectory(prefix="ffbuild-deps-") as directory:
             port, = generate_ports(["deps"], output=Path(directory) / "ports")
             return download_recipe(port)
+
+    def declarations(entries):
+        # Dependency and feature ordering is not a download input.
+        normalized = []
+        for entry in entries:
+            value = {"name": entry} if isinstance(entry, str) else dict(entry)
+            if "features" in value:
+                value["features"] = sorted(set(value["features"]))
+            normalized.append(json.dumps(value, sort_keys=True, separators=(",", ":")))
+        return sorted(set(normalized))
+
     manifest = json.loads((port / "vcpkg.json").read_text(encoding="utf-8"))
-    root = source_root()
-    excluded = {"ffmpeg", "ffmpeg-tester", "ffmpeg-deps"}
-    recipes = [root / "vcpkg-configuration.json"]
-    for overlay in sorted((root / "ports").iterdir()):
-        if overlay.is_dir() and overlay.name not in excluded:
-            recipes.extend(path for path in overlay.rglob("*") if path.is_file())
-    files = {path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-             for path in sorted(recipes)}
-    return graph_digest({"profiles": {name: profile["dependencies"] for name, profile in manifest["features"].items()},
-                         "recipes": files})
+    return graph_digest({"dependencies": declarations(
+        dep for profile in manifest["features"].values() for dep in profile["dependencies"])})
+
+
+def valid_download_key(key: str, tag: str) -> bool:
+    """Accept current and historical download snapshots only within one tag."""
+    prefix = f"ffbuild-downloads-{tag}-"
+    return bool(re.fullmatch(re.escape(prefix) + r"(?:[0-9a-f]{16}|[0-9a-f]{64}-[0-9a-f]{64})", key))
 
 
 def _cache_outputs(request: dict, path: Path | None = None) -> None:
@@ -164,8 +176,7 @@ def plan_release(environ=None) -> dict:
         raise ValueError("Invalid shared Seed generation")
     shared_download_key = env.get("FFBUILD_SHARED_DOWNLOAD_KEY", "")
     if shared_attempt:
-        prefix = f"ffbuild-downloads-{env['VCPKG_TAG']}-"
-        if not re.fullmatch(re.escape(prefix) + r"(?:[0-9a-f]{16}|[0-9a-f]{64}-[0-9a-f]{64})", shared_download_key):
+        if not valid_download_key(shared_download_key, env["VCPKG_TAG"]):
             raise ValueError("Invalid shared Seed download cache identity")
     elif shared_download_key:
         raise ValueError("Shared download cache requires a shared Seed")
@@ -326,6 +337,9 @@ def download_inventory(root: Path) -> dict[str, int]:
 
 
 def populate_download_cache(*, key: str, matched_key: str, global_plan: bool) -> dict[str, str]:
+    tag = os.environ["VCPKG_TAG"]
+    if not valid_download_key(key, tag) or (matched_key and not valid_download_key(matched_key, tag)):
+        raise ValueError("Invalid source download cache identity")
     root = Path(os.environ["VCPKG_DOWNLOADS"])
     before = download_inventory(root)
     download_sources(global_plan=global_plan)
