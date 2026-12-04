@@ -80,7 +80,6 @@ class NativeValidation(unittest.TestCase):
             pe(prefix/"tools/ffmpeg/ffmpeg.exe",machine)
             job = {"triplet":triplet,"package":"ffmpeg[all-gpl]","features":["ffmpeg"],"linkage":"shared"}
             with mock.patch.object(build,"_layout_paths",return_value=(installed,trees,packages)), \
-                 mock.patch.object(build,"_verify_native_package_abi"), \
                  mock.patch.object(build,"_read_control",return_value=(None,None,{"ffmpeg","core"},None)), \
                  mock.patch.object(build,"_layout",return_value="shared"), \
                  mock.patch.object(build,"can_execute",return_value=False), \
@@ -88,7 +87,7 @@ class NativeValidation(unittest.TestCase):
                      side_effect=lambda *a, **kw: consumer_evidence(
                          libs, linkage=kw["linkage"], runtime="passed" if build.can_execute(triplet) else "skipped")) as sdk, \
                  mock.patch.object(build,"_run") as run:
-                result=build.verify_outputs(job,"a"*64)
+                result=build.verify_outputs(job)
                 self.assertEqual("skipped",result["runtime"]["status"])
                 self.assertEqual({"release":9,"debug":9},result["tester_targets"])
                 self.assertEqual(68, len(result["consumer_cases"]))
@@ -96,10 +95,10 @@ class NativeValidation(unittest.TestCase):
                 run.assert_not_called()
                 pe(prefix/"bin/avcodec-1.dll",0x8664)
                 with self.assertRaisesRegex(build.BuildFailure,"architecture mismatch"):
-                    build.verify_outputs(job,"a"*64)
+                    build.verify_outputs(job)
                 pe(prefix/"bin/avcodec-1.dll",machine)
                 with mock.patch.object(build,"can_execute",return_value=True), mock.patch.object(build,"runtime_dir",return_value=root), mock.patch("ffbuild.sdk_validation._runtime_env",return_value={}):
-                    result=build.verify_outputs(job,"a"*64)
+                    result=build.verify_outputs(job)
                     self.assertEqual(18,result["runtime"]["tester_executions"])
                     self.assertEqual(19,run.call_count)
                 for selected, suffix in ((prefix, "rel"), (prefix / "debug", "dbg")):
@@ -111,7 +110,7 @@ class NativeValidation(unittest.TestCase):
                         pe(trees / "ffmpeg-tester" / f"{triplet}-{suffix}" /
                            f"check-{lib}.exe", machine)
                 libs.extend(("postproc", "avresample"))
-                result = build.verify_outputs(job, "a" * 64)
+                result = build.verify_outputs(job)
                 self.assertEqual({"release": 11, "debug": 11}, result["tester_targets"])
 
 
@@ -148,101 +147,23 @@ class NativeValidation(unittest.TestCase):
                                   "--url=https://github.com/ffmpeg/ffmpeg/archive/n8.1.1.tar.gz"],run.call_args.args[0])
                 self.assertEqual(build.cache_dir("x64-windows"),build.cache_dir("arm64-windows"))
 
-    def test_preflight_fills_cache_before_ready(self):
+
+
+
+
+
+    def test_preflight_only_prepares_source_and_toolchain(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
-            data=plan(("x64-windows","gpl","shared"))
-            data["triplets"]=["x64-windows"]
-            data["diagnostics"][0]["build_plan"]["package"]="ffmpeg[all-gpl]"
-            with mock.patch.object(build,"prepare_port",return_value=root), \
-                 mock.patch.object(build,"prefetch_source") as prefetch, \
+            data={"triplets":["x64-windows"]}
+            with mock.patch.object(build,"prepare_port") as port, \
+                 mock.patch.object(build,"prefetch_source") as source, \
                  mock.patch.object(build,"runtime_dir",return_value=root), \
-                 mock.patch.object(build,"cache_dir",return_value=root/"cache"), \
-                 mock.patch.object(build,"job_for",return_value={"triplet":"x64-windows"}), \
-                 mock.patch.object(build,"cached_abis") as scan, \
-                 mock.patch.object(build,"bindings",return_value={"context_sha256":"a","contract_sha256":"b"}), \
-                 mock.patch("ffbuild.seed.DEFAULT_PLAN", root/"seed-plan.json"), \
-                 mock.patch("ffbuild.seed.load_seed_plan",return_value={"key":"a"*64}), \
-                 mock.patch("ffbuild.seed.populate_cache") as seed:
+                 mock.patch.object(build,"bindings",return_value={"context_sha256":"a"}):
                 build.preflight(data)
-                prefetch.assert_called_once_with(data)
-                seed.assert_called_once()
-                self.assertEqual(root/"cache",seed.call_args.kwargs["cache_dir"])
-                self.assertEqual(1,scan.call_count)
-                self.assertTrue((root/"ready.json").is_file())
-
-    def test_preflight_records_old_abi_drift_without_rejecting_current_cache(self):
-        from contextlib import redirect_stdout
-        from io import StringIO
-        with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp)
-            data=plan(("x64-windows","gpl","shared"))
-            data["triplets"]=["x64-windows"]
-            data["diagnostics"][0]["build_plan"].update(package="ffmpeg[all-gpl]",
-                abi_hash="a"*64,native_graph_sha256="b"*64)
-            with mock.patch.object(build,"prepare_port",return_value=root), \
-                 mock.patch.object(build,"prefetch_source"), \
-                 mock.patch.object(build,"runtime_dir",return_value=root), \
-                 mock.patch.object(build,"cache_dir",return_value=root/"cache"), \
-                 mock.patch("ffbuild.seed.load_seed_plan",return_value={"key":"a"*64}), \
-                 mock.patch("ffbuild.seed.populate_cache"), \
-                 mock.patch.object(build,"job_for",return_value={"triplet":"x64-windows"}), \
-                 mock.patch.object(build,"cached_abis",return_value={"ffmpeg_x64-windows":"c"*64}), \
-                 mock.patch.object(build,"bindings",return_value={}),redirect_stdout(StringIO()) as log:
-                build.preflight(data)
-                self.assertIn("Original failed ABI differs",log.getvalue())
-                self.assertIn("Original native graph differs",log.getvalue())
-                self.assertTrue((root/"ready.json").exists())
-
-    def test_preflight_unrecoverable_cache_cannot_start_agent(self):
-        import subprocess
-        with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp)
-            (root/"ready.json").write_text("{}")
-            data=plan(("x64-windows","gpl","shared"))
-            data["triplets"]=["x64-windows"]
-            data["diagnostics"][0]["build_plan"]["package"]="ffmpeg[all-gpl]"
-            with mock.patch.object(build,"prepare_port",return_value=root), \
-                 mock.patch.object(build,"prefetch_source"), \
-                 mock.patch.object(build,"runtime_dir",return_value=root), \
-                 mock.patch.object(build,"cache_dir",return_value=root/"cache"), \
-                 mock.patch("ffbuild.seed.load_seed_plan",return_value={"key":"a"*64}), \
-                 mock.patch("ffbuild.seed.populate_cache",side_effect=subprocess.CalledProcessError(1,"vcpkg")) as seed, \
-                 mock.patch.object(build,"cached_abis") as scan:
-                with self.assertRaises(subprocess.CalledProcessError):
-                    build.preflight(data)
-                seed.assert_called_once()
-                scan.assert_not_called()
-                self.assertFalse((root/"ready.json").exists())
-
-    def test_workflow_reuses_production_cache_path(self):
-        import yaml
-        from ffbuild.versions import ROOT
-        repair=yaml.safe_load((ROOT/".github/actions/prepare-repair/action.yml").read_text(encoding="utf-8"))["runs"]
-        worker=yaml.safe_load((ROOT/".github/actions/seed-prepare/action.yml").read_text(encoding="utf-8"))["runs"]
-        seed=next(step for step in worker["steps"] if step.get("id")=="seed-cache")
-        restores=[s for s in repair["steps"] if s.get("name","").startswith("Restore native dependency cache")]
-        from ffbuild.native_platform import PE_MACHINE
-        self.assertEqual(len(PE_MACHINE),len(restores))
-        self.assertTrue(all(step["uses"]==seed["uses"] for step in restores))
-        self.assertTrue(all(step["with"]["path"]=="${{ inputs.cache-dir }}" for step in restores))
-        request=next(step for step in repair["steps"] if "repair-cache-plan" in step.get("run",""))
-        self.assertEqual("${{ steps.source.outputs.triplets }}",request["env"]["REPAIR_TRIPLETS"])
-
-    def test_preflight_rejects_missing_seed_plan(self):
-        data=plan(("x64-windows","gpl","shared"))
-        data["triplets"]=["x64-windows"]
-        with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp)
-            with mock.patch.object(build,"prepare_port",return_value=root), \
-                 mock.patch.object(build,"prefetch_source"), \
-                 mock.patch.object(build,"runtime_dir",return_value=root), \
-                 mock.patch("ffbuild.seed.DEFAULT_PLAN",root/"missing.json"), \
-                 mock.patch("ffbuild.seed.populate_cache") as seed:
-                with self.assertRaises(FileNotFoundError):
-                    build.preflight(data)
-                seed.assert_not_called()
-                self.assertFalse((root/"ready.json").exists())
+            port.assert_called_once_with(data)
+            source.assert_called_once_with(data)
+            self.assertTrue((root/"ready.json").is_file())
 
     def test_audit_artifacts_are_attempt_scoped(self):
         import yaml
@@ -260,7 +181,7 @@ class NativeValidation(unittest.TestCase):
                     self.assertIn("a${{ github.run_attempt }}", jobs[producer]["outputs"][output])
         self.assertEqual("${{ needs.audit.outputs.attempt }}", jobs["deliver"]["env"]["FFBUILD_AUDIT_ATTEMPT"])
 
-    def test_native_attempt_logs_keep_failed_and_successful_iterations(self):
+    def test_native_feedback_preserves_results_and_redacts_logs(self):
         with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-secret"}):
             root = Path(temp)
             native = root / "buildtrees" / "ffmpeg" / "compile.err"
@@ -275,9 +196,19 @@ class NativeValidation(unittest.TestCase):
                 with self.assertRaises(build.BuildFailure):
                     build.record_feedback("build", "fixture", lambda: attempt("first", True))
                 build.record_feedback("build", "fixture", lambda: attempt("second", False))
-            attempts = sorted((root / "pi/build-logs").iterdir())
-            self.assertEqual(2, len(attempts))
-            for folder, status, marker in zip(attempts, ("failed", "passed"), ("first", "second")):
-                self.assertEqual(status, json.loads((folder/"outcome.log").read_text())["status"])
-                self.assertIn(marker, (folder/"build.log").read_text())
-                self.assertEqual(marker + " [redacted]", (folder/"buildtrees/ffmpeg/compile.err").read_text())
+            snapshots = {}
+            for folder in (root / "pi/build-logs").iterdir():
+                status = json.loads((folder / "outcome.log").read_text())["status"]
+                snapshots[status] = (folder / "build.log").read_text()
+                self.assertEqual(snapshots[status] + " [redacted]",
+                                 (folder / "buildtrees/ffmpeg/compile.err").read_text())
+            self.assertEqual({"failed": "first", "passed": "second"}, snapshots)
+
+    def test_log_storage_failure_does_not_change_build_result(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(build, "runtime_dir", return_value=Path(temp)):
+            with mock.patch.object(build.tempfile, "mkdtemp", side_effect=OSError("fixture disk error")):
+                self.assertEqual({"result": "pass"}, build.record_feedback("build", "fixture", lambda: {"result": "pass"}))
+                def fail():
+                    raise build.BuildFailure("actual build failure")
+                with self.assertRaisesRegex(build.BuildFailure, "actual build failure"):
+                    build.record_feedback("build", "fixture", fail)

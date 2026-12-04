@@ -71,7 +71,7 @@ def isolated(name, *args, **kwargs):
         raise AssertionError('unexpected legacy import: ' + name)
     return _real_import(name, *args, **kwargs)
 builtins.__import__ = isolated
-from ffbuild.native_abi import build_requests
+from ffbuild.targets import build_requests
 from ffbuild.port import generate_port
 from ffbuild.process import run_bounded
 from ffbuild.state import PublishedState

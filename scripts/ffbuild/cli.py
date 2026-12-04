@@ -17,21 +17,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ffbuild", description="FFmpeg CI version and release manager")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    scan = sub.add_parser("scan", help="Query native vcpkg ABI hashes without building")
+    scan = sub.add_parser("scan", help="Compute project recipe identities offline")
     scan.add_argument("versions", nargs="*", help="FFmpeg versions or master (default: maintained releases)")
     scan_mode = scan.add_mutually_exclusive_group()
     scan_mode.add_argument("--local", action="store_true", help="List local FFmpeg source configurations")
     scan_mode.add_argument("--upstream", action="store_true", help="Discover upstream releases")
     scan_mode.add_argument("--history", action="store_true", help="Scan every source-backed release")
-    scan_mode.add_argument("--job-env", default="", help="Preflight one planned vcpkg job's ABI")
     scan.add_argument("--release-date", default=None, help="Immutable UTC date of the build tag")
-    scan.add_argument("--target-arch", default="", help="Limit native scan to one Triplet")
+    scan.add_argument("--target-arch", default="", help="Limit recipes to one Triplet")
     scan.add_argument("--target-license", choices=("", "lgpl", "gpl"), default="",
-                      help="Limit native scan to one license")
-    scan.add_argument("--abi-evidence", type=Path, help="Retain all native ABI input files")
+                      help="Limit recipes to one license")
     scan.add_argument("--generated-root", type=Path, default=GENERATED_PORTS)
-    scan.add_argument("--vcpkg-bin", type=Path)
-    scan.add_argument("--output", type=Path, default=Path("ffbuild-abi.json"))
+    scan.add_argument("--output", type=Path, default=Path("ffbuild-recipes.json"))
 
     generate_parser = sub.add_parser("generate", aliases=["gen"], help="Generate native vcpkg overlay Ports")
     generate_parser.add_argument("versions", nargs="*", help="FFmpeg versions, master or deps (default: all Ports)")
@@ -43,18 +40,17 @@ def build_parser() -> argparse.ArgumentParser:
     prepare_parser.add_argument("--vcpkg-bin", type=Path)
     prepare_parser.add_argument("--install-root", type=Path)
     prepare_parser.add_argument("--only-downloads", action="store_true")
-    prepare_parser.add_argument("--plan-file", type=Path)
-    prepare_parser.add_argument("--expected")
     prepare_parser.add_argument("--cache-dir", type=Path)
-    prepare_parser.add_argument("--cache-only", action="store_true")
-    prepare_parser.add_argument("--finalize-cache", action="store_true",
-                                help="After cache-only validation, discard obsolete ABI archives in this CI cache")
-    prepare_parser.add_argument("--abi-evidence", type=Path)
 
-    plan = sub.add_parser("plan", help="Schedule unpublished native vcpkg ABIs from a scan")
-    plan.add_argument("--force", action="store_true", help="Schedule even when data contains this ABI")
-    plan.add_argument("--abi-file", required=True, type=Path,
-                      help="JSON produced by native vcpkg ABI scan")
+    plan = sub.add_parser("plan", help="Schedule unpublished project recipes")
+    plan.add_argument("--force", action="store_true", help="Schedule even when data contains this recipe")
+    plan.add_argument("--recipe-file", type=Path, help="Optional offline recipe inventory")
+    plan.add_argument("versions", nargs="*")
+    plan.add_argument("--target-arch", default="")
+    plan.add_argument("--target-license", choices=("", "lgpl", "gpl"), default="")
+    plan.add_argument("--history", action="store_true")
+    plan.add_argument("--release-date", default=None)
+    plan.add_argument("--generated-root", type=Path, default=GENERATED_PORTS)
     plan.add_argument("--state-dir", type=Path, default=None)
     plan.add_argument("--output", type=Path, default=Path("ffbuild-plan.json"))
     plan.add_argument("--github-output", action="store_true")
@@ -104,12 +100,30 @@ def _generate(args: argparse.Namespace) -> None:
         print(f"Generated {len(ports)} Ports: " + ", ".join(port.name for port in ports))
 
 
+def _recipe_inventory(args: argparse.Namespace) -> dict:
+    from .master import recipe_snapshot
+    from .recipe import overlay_identity, rows_for
+    from .versions import maintained_versions
+    from .identity import utc_release_date
+    available = [name for name in versions() if has_source(name)]
+    selected = list(dict.fromkeys(args.versions)) or (available if args.history else maintained_versions(available))
+    snapshot = recipe_snapshot() if "master" in selected else None
+    ports = generate_ports(selected, output=args.generated_root, master=snapshot)
+    targets = select_targets(arch=args.target_arch, license_=args.target_license)
+    overlays = overlay_identity()
+    jobs = []
+    for name, port in zip(selected, ports, strict=True):
+        jobs.extend(rows_for(name, port, targets=targets, snapshot=snapshot if name == "master" else None,
+                             date=args.release_date or utc_release_date(), overlays=overlays))
+    return {"schema": 3, "jobs": jobs, "blocked": []}
+
+
 def _plan(args: argparse.Namespace) -> None:
-    from .planner import plan_native, write_github_output
+    from .planner import plan_builds, write_github_output
     from .state import PublishedState
 
-    scan = json.loads(args.abi_file.read_text(encoding="utf-8"))
-    result = plan_native(scan, state=PublishedState(directory=args.state_dir),
+    scan = json.loads(args.recipe_file.read_text(encoding="utf-8")) if args.recipe_file else _recipe_inventory(args)
+    result = plan_builds(scan, state=PublishedState(directory=args.state_dir),
                          force=args.force)
     if result["blocked"]:
         raise ValueError(f"Unsupported FFmpeg target combinations: {len(result['blocked'])}; "
@@ -156,61 +170,28 @@ def main(argv: list[str] | None = None) -> None:
         return
     args = build_parser().parse_args(argv)
     if args.command == "scan":
-        selected = list(dict.fromkeys(args.versions))
-        if selected and (args.history or args.local or args.upstream or args.job_env):
-            raise ValueError("Explicit versions cannot be combined with --history, --local, --upstream or --job-env")
+        if args.versions and (args.history or args.local or args.upstream):
+            raise ValueError("Explicit versions cannot be combined with --history, --local or --upstream")
         if args.local:
             print("\n".join(versions()))
         elif args.upstream:
             from .updates import discover
             print(json.dumps(discover()))
         else:
-            from .native_abi import build_requests, scan_native_abis, verify_job_abi
-
-            if args.job_env:
-                raw = os.environ.get(args.job_env, "")
-                if not raw:
-                    raise ValueError(f"Missing planned job environment variable {args.job_env}")
-                job = json.loads(raw)
-                print(verify_job_abi(job, overlay=args.generated_root, binary=args.vcpkg_bin, evidence=args.abi_evidence))
-            else:
-                from .master import recipe_snapshot
-                from .versions import maintained_versions
-                available = [name for name in versions() if has_source(name)]
-                selected = selected or (available if args.history else maintained_versions(available))
-                snapshot = recipe_snapshot() if "master" in selected else None
-                targets = select_targets(arch=args.target_arch, license_=args.target_license)
-                # Generate the exact recipes being scanned. Never use a stale
-                # real-source Master Port for an offline recipe ABI query.
-                generate_ports(selected, output=args.generated_root, master=snapshot)
-                requests, blocked = build_requests(selected_versions=selected,
-                                                   targets=targets, snapshot=snapshot,
-                                                   release_date=args.release_date)
-                jobs = scan_native_abis(requests, overlay=args.generated_root,
-                                        binary=args.vcpkg_bin, evidence=args.abi_evidence)
-                result = {"schema": 3, "jobs": jobs, "blocked": blocked}
-                args.output.parent.mkdir(parents=True, exist_ok=True)
-                args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-                print(f"Native vcpkg ABI scan: {len(jobs)} variants, "
-                      f"{len(blocked)} unsupported variants")
+            result = _recipe_inventory(args)
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+            print(f"Recipe inventory: {len(result['jobs'])} variants")
     elif args.command in ("generate", "gen"):
         _generate(args)
     elif args.command == "prepare":
-        from .seed import prepare_seed, load_seed_plan, prune_seed_cache
-        if args.finalize_cache and not (args.cache_only and args.cache_dir and args.plan_file):
-            raise ValueError("--finalize-cache requires --cache-only, --cache-dir and --plan-file")
-        if args.expected and not args.plan_file:
-            raise ValueError("--expected requires --plan-file")
-        plan = load_seed_plan(args.plan_file, args.triplet, args.expected) if args.plan_file else None
-        completed = prepare_seed(triplet=args.triplet, overlay=args.generated_root,
-                                 binary=args.vcpkg_bin, install_root=args.install_root,
-                                 only_downloads=args.only_downloads, plan=plan,
-                                 cache_only=args.cache_only, cache_dir=args.cache_dir,
-                                 evidence=args.abi_evidence)
-        if args.finalize_cache:
-            removed = prune_seed_cache(plan, args.cache_dir)
-            print(f"Removed {removed} obsolete native ABI archives from the dedicated CI cache")
-        print(f"Prepared {len(completed)} shared dependency batches for {args.triplet}")
+        from .dependency_cache import prepare_profiles
+        from .deps import dependency_port_profiles
+        port = generate_ports(["deps"], output=args.generated_root)[0]
+        profiles = dependency_port_profiles(port)
+        prepare_profiles(port, args.triplet, profiles[args.triplet], binary=args.vcpkg_bin,
+                         install_root=args.install_root, only_downloads=args.only_downloads,
+                         cache=args.cache_dir or ROOT / "_work" / "binary-cache")
     elif args.command == "plan":
         _plan(args)
     elif args.command == "package":

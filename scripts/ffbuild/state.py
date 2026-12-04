@@ -50,7 +50,7 @@ class PublishedState:
         for kind, key, shard in self._catalog_shards(name):
             for release in shard["releases"]:
                 rows = catalog.expanded(kind, key, release)
-                if not rows or any(not row.get("abi_hash") for row in rows):
+                if not rows or any(not (row.get("recipe_hash") or row.get("abi_hash")) for row in rows):
                     continue
                 if latest is None or release_order(release["date"], release["tag"]) > release_order(latest["release_date"], record_release_tag(latest["variants"][0])):
                     latest = {"release_date": release["date"], "variants": rows}
@@ -65,7 +65,8 @@ class PublishedState:
                             continue
                     except (KeyError, ValueError):
                         continue
-                    identity = (row["version"], row["triplet"], row["abi_hash"], row.get("source_commit"))
+                    field = "recipe_hash" if "recipe_hash" in row else "abi_hash"
+                    identity = (field, row["version"], row["triplet"], row[field], row.get("source_commit"))
                     old = lookup.get(identity)
                     if old is not None and (old["linkage"], old["license"]) != (row["linkage"], row["license"]):
                         raise ValueError("One native ABI maps to different public slots")
@@ -81,7 +82,21 @@ class PublishedState:
             raise ValueError("Full native vcpkg ABI required")
         name = "master" if channel == "master" else version
         self._catalog_lookup(name)
-        return self._abi[name].get((version, triplet, abi_hash, source_commit))
+        return self._abi[name].get(("abi_hash", version, triplet, abi_hash, source_commit))
+
+    def find_recipe(self, version: str, triplet: str, recipe_hash: str, *,
+                    channel: str | None = None, source_commit: str | None = None) -> dict | None:
+        name = "master" if channel == "master" else version
+        self._catalog_lookup(name)
+        return self._abi[name].get(("recipe_hash", version, triplet, recipe_hash, source_commit))
+
+    def master_recipes_match(self, current: dict[tuple[str, str, str], str]) -> bool:
+        self._catalog_lookup("master")
+        latest = self._latest["master"]
+        return bool(latest and current and {
+            (r["triplet"], r["linkage"], r["license"]): r.get("recipe_hash")
+            for r in latest["variants"] if r.get("package_format") == PACKAGE_FORMAT_VERSION
+        } == current)
 
     def latest_release(self, job: dict) -> dict | None:
         """Find the latest complete dated batch for the public version/channel."""

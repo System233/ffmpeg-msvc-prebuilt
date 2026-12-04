@@ -79,7 +79,7 @@ class TriageTests(unittest.TestCase):
         self.assertFalse(report["plan_available"])
         self.assertEqual(1, len(report["diagnostics"]))
 
-    def test_missing_build_log_or_mixed_failure_is_not_repaired(self):
+    def test_missing_evidence_alone_blocks_but_independent_failure_does_not(self):
         row = plan_row()
         report = triage.analyze(run_data(), 1, [job(row)], [], {"jobs": [row]})
         self.assertFalse(report["groups"][0]["repairable"])
@@ -89,7 +89,10 @@ class TriageTests(unittest.TestCase):
                                [artifact(row), artifact(second)],
                                {"jobs": [row, second]},
                                logs={artifact(row)["name"]: SOURCE_LOG})
-        self.assertFalse(other["groups"][0]["repairable"])
+        group = other["groups"][0]
+        self.assertTrue(group["repairable"])
+        self.assertEqual("build", group["phase"])
+        self.assertEqual([True, False], [j["repairable"] for j in group["jobs"]])
 
     def test_unknown_job_identity_does_not_guess_version(self):
         row = plan_row()
@@ -383,13 +386,13 @@ class WorkflowWiringTests(unittest.TestCase):
             self.assertIn(name, wf["jobs"])
         self.assertNotIn("permission-contents: write", str(wf["jobs"]["repair"]["steps"]))
         self.assertIn("permission-contents", str(wf["jobs"]["deliver"]["steps"]))
-        call = workflow("build-release.yml")["jobs"]["auto-heal"]
+        call = workflow("build-version.yml")["jobs"]["auto-heal"]
         self.assertEqual("./.github/workflows/auto-heal.yml", call["uses"])
-        self.assertEqual(["select", "plan", "build"], call["needs"])
+        self.assertEqual("build", call["needs"])
         self.assertIn("needs.build.result == 'failure'", call["if"])
-        self.assertIn("needs.select.outputs.production == 'true'", call["if"])
+        self.assertIn("fromJSON(inputs.planned).production", call["if"])
         self.assertEqual("${{ inputs.yaml }}", call["with"]["yaml"])
-        self.assertEqual("${{ needs.plan.outputs.plan_attempt }}", call["with"]["plan_attempt"])
+        self.assertEqual("${{ inputs.plan_attempt }}", call["with"]["plan_attempt"])
         self.assertNotIn("strategy", call)
         self.assertNotIn("auto-heal", workflow("build-all.yml")["jobs"])
         validation_call = workflow("validate.yml")["jobs"]["build"]
@@ -428,7 +431,7 @@ class BotContinuationTests(unittest.TestCase):
 
     def test_partial_retry_reuses_attempt_history_for_complete_matrix(self):
         from ffbuild import run_artifacts
-        from ffbuild.native_abi import build_requests
+        from ffbuild.targets import build_requests
         from ffbuild.identity import variant_name
         rows,blocked=build_requests(version="8.1.1")
         self.assertFalse(blocked)

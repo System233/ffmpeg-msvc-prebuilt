@@ -40,9 +40,10 @@ def same_build_inputs(target: str, a: str, b: str, *, cwd: Path | None = None) -
     if a == b:
         return True
     return not git("diff", "--name-only", a, b, "--",
-                   "scripts", "ports", "triplets", "licenses", "schema", "tests",
+                   "scripts", "ports", "triplets", "licenses", "schema",
                    "pyproject.toml", "requirements.txt", "vcpkg-configuration.json",
-                   ".agents", ".github", cwd=cwd) and not version_recipe_changed(
+                   ".github/ci.env", ".github/actions", ".github/workflows/build-release.yml",
+                   ".github/workflows/build-version.yml", ".github/workflows/build-all.yml", ".github/workflows/seed-setup.yml", cwd=cwd) and not version_recipe_changed(
                        target, a, b, cwd or Path.cwd())
 
 

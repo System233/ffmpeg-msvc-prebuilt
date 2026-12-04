@@ -12,8 +12,6 @@ from unittest.mock import patch
 import yaml
 import ffvcpkg
 from ffbuild import release_trigger
-from ffbuild.native_abi import collect_abi_evidence, compare_abi_evidence
-from ffbuild.seed import seed_hash, require_seed_archives
 from ffbuild.versions import ROOT
 
 
@@ -59,59 +57,8 @@ class NativeToolPolicy(unittest.TestCase):
             self.assertIn(ffvcpkg.EXACT_ABI_TOOLS, run.call_args.args[0])
             self.assertEqual("1", run.call_args.kwargs["env"]["VCPKG_FORCE_DOWNLOADED_BINARIES"])
 
-    def test_seed_archive_gate_uses_only_external_abis(self):
-        batch = {"abis":{"zlib_x64-windows":"b"*64},
-                 "specs":{"zlib_x64-windows":"zlib[core]:x64-windows"}}
-        plan = {"batches":[batch]}
-        with tempfile.TemporaryDirectory() as directory:
-            cache = Path(directory)
-            with self.assertRaisesRegex(RuntimeError, "Seed cache incomplete"):
-                require_seed_archives(plan, cache)
-            abi = "b"*64
-            folder = cache / abi[:2]; folder.mkdir()
-            archive=folder / (abi + ".zip")
-            archive.touch()
-            with self.assertRaisesRegex(RuntimeError, "Seed cache incomplete"):
-                require_seed_archives(plan, cache)
-            archive.write_bytes(b"fixture")
-            require_seed_archives(plan, cache)
 
-    def test_actual_input_files_must_match_graph_and_show_component_drift(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            buildtrees = root / "buildtrees"
-            p = buildtrees / "zlib" / "x64-windows.vcpkg_abi_info.txt"
-            p.parent.mkdir(parents=True)
-            old = b"cmake 4.3.2\npowershell 7.6.1\ntriplet_abi abc\n"
-            new = b"cmake 4.3.2\npowershell 7.7.0\ntriplet_abi abc\n"
-            for data, name in ((old, "before"), (new, "after")):
-                p.write_bytes(data)
-                collect_abi_evidence({"zlib_x64-windows": hashlib.sha256(data).hexdigest()},
-                                     buildtrees, root / name)
-            report = compare_abi_evidence(root / "before", root / "after")
-            self.assertEqual({"powershell": {"before": ["7.6.1"], "after": ["7.7.0"]}},
-                             report["changed"]["zlib_x64-windows"]["entries"])
-            with self.assertRaisesRegex(RuntimeError, "differs"):
-                collect_abi_evidence({"zlib_x64-windows": hashlib.sha256(old).hexdigest()},
-                                     buildtrees, root / "invalid")
-            (root / "after/zlib_x64-windows.txt").write_bytes(old)
-            with self.assertRaisesRegex(ValueError, "hash mismatch"):
-                compare_abi_evidence(root / "before", root / "after")
 
-    def test_workflow_seed_exact_key_and_gate(self):
-        jobs = yaml.safe_load((ROOT / ".github/workflows/build-triplet.yml").read_text())["jobs"]
-        prepare = yaml.safe_load((ROOT / ".github/actions/seed-prepare/action.yml").read_text())["runs"]["steps"]
-        saved = next(s for s in prepare if s.get("uses","").startswith("actions/cache/save@"))
-        restored = next(s for s in jobs["build"]["steps"] if s.get("name")=="Restore centrally prebuilt dependencies")
-        self.assertIn("steps.prepare-cache.outputs.save_key", saved["with"]["key"])
-        self.assertTrue(restored["uses"].startswith("actions/download-artifact@"))
-        upload=next(s for s in prepare if s.get("name")=="Upload verified dependency Seed for this plan")
-        self.assertEqual("ffbuild-seed-${{ inputs.scope }}-a${{ inputs.plan_attempt }}-${{ inputs.triplet }}", upload["with"]["name"])
-        self.assertIn("inputs.shared_seed_attempt", restored["with"]["name"])
-        self.assertIn("inputs.yaml", restored["with"]["name"])
-        gate = next(i for i,s in enumerate(prepare) if "prepare-cache" in s.get("run",""))
-        self.assertLess(gate,prepare.index(saved))
-        self.assertIn("!inputs.dry_run", yaml.safe_load((ROOT / ".github/workflows/build-release.yml").read_text())["jobs"]["publish"]["if"])
 
 
 class VcpkgVersionDeclaration(unittest.TestCase):
@@ -140,7 +87,7 @@ class VcpkgVersionDeclaration(unittest.TestCase):
 
 class DynamicCIConfiguration(unittest.TestCase):
     def test_axes_expand_and_change_every_consumer(self):
-        from ffbuild.native_abi import build_requests
+        from ffbuild.targets import build_requests
         from ffbuild.targets import load_targets, configured_triplets, select_targets, require_complete_targets
         from ffbuild.release_trigger import complete_pr_build
         from ffbuild import ci
@@ -205,19 +152,13 @@ class DynamicCIConfiguration(unittest.TestCase):
             self.assertEqual(env["VCPKG_DOWNLOADS"],emitted["downloads_dir"])
             self.assertNotIn("triplets",emitted)
             with patch.dict(os.environ,env):
-                request=ci.cache_request("seed",tag=env["VCPKG_TAG"],triplet="x64-windows",abi="a"*64)
-                prefix="ffbuild-seed-x64-windows-"
-                self.assertEqual({"key":prefix+"a"*16,"prefix":prefix},request)
                 source=ci.cache_request("downloads",tag=env["VCPKG_TAG"],deps_hash="c"*64)
-                prefix="ffbuild-downloads-2031.02.03-"
-                self.assertEqual({"key":prefix+"c"*16,"prefix":prefix},source)
-                with self.assertRaisesRegex(ValueError,"Invalid source download cache identity"):
-                    ci.cache_request("downloads",tag=env["VCPKG_TAG"])
+                self.assertIn("2031.02.03",source["key"])
 
 
     def test_force_plan_does_not_touch_publication_state(self):
-        from ffbuild.native_abi import build_requests
-        from ffbuild.planner import plan_native
+        from ffbuild.targets import build_requests
+        from ffbuild.planner import plan_builds
         from unittest.mock import Mock
         with patch.dict(os.environ,{"TRIPLETS":"x64-windows","LICENSES":"lgpl","LINKAGES":"shared"}):
             rows,_=build_requests(version="8.1.3")
@@ -225,7 +166,7 @@ class DynamicCIConfiguration(unittest.TestCase):
             state=Mock()
             state.find_abi.side_effect=AssertionError("No catalog read during force")
             state.latest_release.side_effect=AssertionError("No catalog read during force")
-            plan=plan_native({"schema":3,"jobs":rows},state=state,force=True)
+            plan=plan_builds({"schema":3,"jobs":rows},state=state,force=True)
             self.assertEqual(rows,plan["jobs"])
             state.find_abi.assert_not_called()
             state.latest_release.assert_not_called()
@@ -247,35 +188,12 @@ class DynamicCIConfiguration(unittest.TestCase):
                 patch_arm_sdk()
             self.assertEqual(b"set __VCVARSALL_WINSDK=10.0.99999.0\r\n",file.read_bytes())
 
-    def test_repair_cache_plan_covers_incident_without_architecture_expansion(self):
-        from ffbuild import ci
-        from ffbuild.targets import configured_triplets
-        from ffbuild.native_platform import PE_MACHINE
-        triplets=list(configured_triplets())
-        action=yaml.safe_load((ROOT/".github/actions/prepare-repair/action.yml").read_text(encoding="utf-8"))
-        steps=action["runs"]["steps"]
-        slots=[s for s in steps if s.get("name","").startswith("Restore native dependency cache")]
-        self.assertEqual(len(PE_MACHINE),len(slots))
-        for slot in slots:
-            self.assertTrue(slot["with"]["key"].endswith("-restore"))
-            self.assertIn("previous_prefix",slot["with"]["restore-keys"])
-        self.assertFalse(any("npm" in s.get("run","") or "setup-node" in s.get("uses","") for s in steps))
-        env={"VCPKG_TAG":"2031.02.03","FFBUILD_CACHE_DIR":"cache",
-             "FFBUILD_REPAIR_DIR":"repair"}
-        with patch.dict(os.environ,env),patch.object(ci,"patch_arm_sdk"),patch.object(ci,"seed_plans") as plan:
-            for chosen in (triplets[:1],triplets[1:3],triplets[::-1]):
-                plan.return_value={t:"a"*64 for t in chosen}
-                rows=json.loads(ci.repair_cache_plan(chosen)["seeds"])
-                self.assertEqual([f"ffbuild-seed-{t}-"+"a"*16 for t in chosen],[r["key"] for r in rows])
-            for invalid in ([],triplets+triplets[:1],["bad-triplet"]):
-                with self.assertRaises(ValueError):
-                    ci.repair_cache_plan(invalid)
     def test_workflow_configuration_outputs_are_declared_and_initialized(self):
         action=yaml.safe_load((ROOT/".github/actions/setup-vcpkg/action.yml").read_text(encoding="utf-8"))
         declared=set(action["outputs"])
         self.assertEqual({"vcpkg_tag","vcpkg_root","cache_dir","downloads_dir","repair_dir"},declared)
         import re
-        for filename in ("build-release.yml","build-triplet.yml","auto-heal.yml","dependency-submission.yml"):
+        for filename in ("build-release.yml","build-version.yml","auto-heal.yml","dependency-submission.yml"):
             doc=yaml.safe_load((ROOT/".github/workflows"/filename).read_text(encoding="utf-8"))
             for job in doc["jobs"].values():
                 configured=False

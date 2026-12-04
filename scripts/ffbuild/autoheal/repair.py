@@ -70,10 +70,11 @@ def incident_context(report: dict, yaml: str) -> dict:
         "triplets": triplets,
         "diagnostics": [{
             "job_id": job["job_id"], "variant_id": job["variant_id"],
-            "triplet": job.get("triplet"), "abi_hash": job["abi_hash"],
+            "triplet": job.get("triplet"), **{key: job[key] for key in ("recipe_hash", "abi_hash") if key in job},
             "artifact": job["artifact"], "log_directory": (logs / job["artifact"]).as_posix(),
             "failed_steps": job["failed_steps"], "phase": job.get("phase"),
             "classification": job.get("classification"), "signature": job.get("signature"),
+            "repairable": job.get("repairable", True), "diagnostic": job.get("diagnostic", ""),
             "build_plan": job.get("build_plan", {}),
         } for job in incident.jobs],
         "source_snapshot": source.get("request", {}),
@@ -88,31 +89,25 @@ def prepare_context(report: dict, yaml: str) -> dict:
     trusted = _git("rev-parse", "HEAD")
     _git("fetch", "origin", base)
     require_merge_checkout(report)
-    # Check before changing any checkout. Verify never changes its trusted root.
+    # Check trusted tooling before changing the checkout.
     # Workflow code is from trusted main. An older/incompatible failed run must
     # be rebuilt with current tools, not execute different code with Agent secrets.
     if _git("diff", "--name-only", trusted, base, "--", "scripts", "ports", "triplets",
             "pyproject.toml", "requirements.txt", "vcpkg-configuration.json",
             ".agents/skills/ffmpeg-autoheal", ".agents/skills/ffmpeg-autoheal-audit", ".github/actions",
-            ".github/workflows/build-release.yml", ".github/ci.env"):
+            ".github/workflows/build-release.yml", ".github/workflows/build-version.yml", ".github/ci.env"):
         raise ValueError("Failed source uses different build/repair tooling; rebuild with current main")
-    from ..versions import ROOT, verification_source_root
-    candidate = verification_source_root()
-    if candidate != ROOT:
-        if candidate.exists():
-            raise ValueError("Verification candidate directory already exists")
-        candidate.parent.mkdir(parents=True, exist_ok=True)
-        _git("worktree", "add", "--detach", str(candidate), base)
-    else:
-        _git("checkout", "--detach", base)
-    location = {"cwd": candidate} if candidate != ROOT else {}
-    if _git("rev-parse", "HEAD", **location).lower() != base.lower():
+    _git("checkout", "--detach", base)
+    if _git("rev-parse", "HEAD").lower() != base.lower():
         raise ValueError("Cannot reproduce failed source commit")
-    if _git("status", "--porcelain", "--untracked-files=no", **location):
+    if _git("status", "--porcelain", "--untracked-files=no"):
         raise ValueError("Repair requires unmodified tracked repository files")
     for job in data["diagnostics"]:
         if job["artifact"]:
-            github.download_artifact(data["workflow_run_id"], job["artifact"], Path(job["log_directory"]))
+            try:
+                github.download_artifact(data["workflow_run_id"], job["artifact"], Path(job["log_directory"]))
+            except (OSError, RuntimeError) as exc:
+                print(f"Warning: original diagnostic unavailable: {job['artifact']}: {exc}", flush=True)
     Path("agent_context.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
     Path("failed_steps_hint.txt").write_text("\n".join(
         " / ".join(job["failed_steps"]) for job in data["diagnostics"]
@@ -121,7 +116,7 @@ def prepare_context(report: dict, yaml: str) -> dict:
 
 
 def prepare(report: dict, yaml: str) -> dict:
-    """Generate the exact Seed key and immutable baseline before restoring caches."""
+    """Generate the immutable baseline and reuse the original cache keys."""
     from . import build as native
     from ..versions import generate_ports, GENERATED_PORTS
     from ..port import ffmpeg_port_name
@@ -129,22 +124,29 @@ def prepare(report: dict, yaml: str) -> dict:
     runtime = native.runtime_dir()
     runtime.mkdir(parents=True, exist_ok=True)
     (runtime / "ready.json").unlink(missing_ok=True)
-    # Reproduce the original dependency Seed, including Master only if pinned.
     from ..release_trigger import snapshot
+    from ..targets import ci_setting
     source = data["source_snapshot"]
-    seed_master = source.get("seed_master")
-    pin = snapshot(seed_master) if yaml == "master" or seed_master is not None else None
+    pin = snapshot({k: source[k] for k in ("ref", "commit", "sha512")}) if yaml == "master" else None
     download_deps = source.get("download_deps")
     if not isinstance(download_deps, str) or not re.fullmatch(r"[0-9a-f]{64}", download_deps):
         raise ValueError("Invalid original source download cache identity")
-    if source.get("vcpkg_tag") != os.environ["VCPKG_TAG"]:
+    tag = ci_setting("VCPKG_TAG")
+    if source.get("vcpkg_tag") != tag:
         raise ValueError("Failed source uses a different vcpkg version")
-    generate_ports(master=pin)
+    generate_ports([yaml], master=pin)
+    seeds = []
+    for triplet in data["triplets"]:
+        prefix = f"ffbuild-seed-{tag}-{triplet}-"
+        key = source.get("seed_keys", {}).get(triplet, "")
+        if not key.startswith(prefix):
+            key = prefix + "repair"
+        seeds.append({"key": key, "prefix": prefix})
     contract = native.contract(GENERATED_PORTS / ffmpeg_port_name(yaml))
     contract_file = runtime / "contract.json"
     contract_file.write_text(json.dumps(contract, indent=2), encoding="utf-8")
     return {"base": data["base_sha"], "triplets": json.dumps(data["triplets"]),
-            "download_deps": download_deps,
+            "download_deps": download_deps, "seeds": json.dumps(seeds, separators=(",", ":")),
             "context_sha256": hashlib.sha256(Path("agent_context.json").read_bytes()).hexdigest(),
             "contract_sha256": hashlib.sha256(contract_file.read_bytes()).hexdigest()}
 
@@ -153,9 +155,7 @@ def require_ready(data: dict) -> None:
     from . import build as native
     if native.context() != data:
         raise ValueError("Prepared context differs from authenticated incident")
-    from ..versions import ROOT, source_root
-    candidate = source_root() if source_root() != ROOT else Path.cwd()
-    if _git("rev-parse", "HEAD", cwd=candidate) != data["base_sha"] or _git("status", "--porcelain", "--untracked-files=no", cwd=candidate):
+    if _git("rev-parse", "HEAD") != data["base_sha"] or _git("status", "--porcelain", "--untracked-files=no"):
         raise ValueError("Prepared repair checkout is not the exact clean source")
     ready = json.loads((native.runtime_dir() / "ready.json").read_text(encoding="utf-8"))
     if ready != native.bindings():

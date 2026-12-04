@@ -285,7 +285,9 @@ class MergeCheckoutTests(unittest.TestCase):
         with mock.patch.object(delivery.github, "api", side_effect=self.api):
             self.assertTrue(delivery.verified_merge_current(self.report, self.pr))
             self.write("README.md", "unrelated documentation\n")
-            self.commit("docs")
+            self.write("tests/test_fixture.py", "# unrelated tool test\n")
+            self.write(".github/workflows/pages.yml", "# unrelated deployment workflow\n")
+            self.commit("docs, tests and website workflow")
             self.git("push", "origin", "main")
             self.assertTrue(delivery.verified_merge_current(self.report, self.pr))
             self.write("scripts/marker.txt", "changed build tools\n")

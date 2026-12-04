@@ -1,60 +1,43 @@
-name: Download Seed Sources
-description: Restore or populate the shared dependency source cache
+name: Download dependency sources
+description: Populate one shared source cache from the declaration plan
 inputs:
   download_key:
-    description: Exact source cache key
     required: true
   download_prefix:
-    description: Incremental source cache prefix
     required: true
-  plan_artifact:
-    description: Optional global dependency plan artifact (generate it on a standalone miss)
-    default: ''
-outputs:
-  download_key:
-    description: Existing or newly populated source cache key
-    value: ${{ steps.populate.outputs.download_key || inputs.download_key }}
+  plan_attempt:
+    required: true
 runs:
   using: composite
   steps:
-    - name: Check consolidated dependency source cache
-      id: download-lookup
-      uses: actions/cache/restore@v5
+    - uses: actions/cache/restore@v5
+      id: cache
       with:
         path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
         key: ${{ inputs.download_key }}
         lookup-only: true
     - uses: ./.github/actions/setup-vcpkg
-      if: steps.download-lookup.outputs.cache-hit != 'true'
-      id: config
+      if: steps.cache.outputs.cache-hit != 'true'
     - uses: actions/download-artifact@v8
-      if: steps.download-lookup.outputs.cache-hit != 'true' && inputs.plan_artifact != ''
+      if: steps.cache.outputs.cache-hit != 'true'
       with:
-        name: ${{ inputs.plan_artifact }}
-        path: _work/ffbuild/generated-ports
-    - name: Restore dependency source downloads
-      if: steps.download-lookup.outputs.cache-hit != 'true'
-      id: download-cache
-      uses: actions/cache/restore@v5
+        name: ffbuild-plans-a${{ inputs.plan_attempt }}
+        path: build-plan
+    - uses: actions/cache/restore@v5
+      id: restore
+      if: steps.cache.outputs.cache-hit != 'true'
       with:
         path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
         key: ${{ inputs.download_key }}
         restore-keys: ${{ inputs.download_prefix }}
-    - name: Download sources once for all Triplets
+    - name: Download missing dependency sources
       id: populate
-      if: steps.download-lookup.outputs.cache-hit != 'true' && steps.download-cache.outputs.cache-hit != 'true'
-      env:
-        DOWNLOAD_KEY: ${{ inputs.download_key }}
-        DOWNLOAD_MATCHED_KEY: ${{ steps.download-cache.outputs.cache-matched-key }}
-        PLAN_ARTIFACT: ${{ inputs.plan_artifact }}
+      if: steps.cache.outputs.cache-hit != 'true'
       shell: pwsh
-      run: |
-        $arguments = @('--key', $env:DOWNLOAD_KEY, "--matched-key=$env:DOWNLOAD_MATCHED_KEY")
-        if (!$env:PLAN_ARTIFACT) { $arguments += '--global-plan' }
-        python -m ffbuild.ci download @arguments
-    - name: Save consolidated dependency source downloads
+      run: python -m ffbuild.dependency_cache download --key "${{ inputs.download_key }}" "--matched-key=${{ steps.restore.outputs.cache-matched-key }}"
+    - uses: actions/cache/save@v5
       if: steps.populate.outputs.save_key != ''
-      uses: actions/cache/save@v5
+      continue-on-error: true
       with:
         path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
         key: ${{ steps.populate.outputs.save_key }}

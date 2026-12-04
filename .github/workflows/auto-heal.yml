@@ -54,7 +54,7 @@ jobs:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
       - uses: ./.github/actions/setup-python
-      - name: Fetch failed run, native ABI plan, jobs and build logs
+      - name: Fetch failed run, build plan, jobs and build logs
         id: analyze
         env:
           GH_TOKEN: ${{ github.token }}
@@ -131,19 +131,13 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v6
+        continue-on-error: true
         if: always()
         with:
           name: autoheal-repair-log-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
           path: |
             ${{ steps.config.outputs.repair_dir }}/pi/progress.log
             ${{ steps.config.outputs.repair_dir }}/pi/build-logs/
-          retention-days: 7
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v6
-        if: always()
-        with:
-          name: native-abi-repair-proposal-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
-          path: ${{ steps.config.outputs.repair_dir }}/abi-evidence/
           retention-days: 7
           if-no-files-found: ignore
 
@@ -173,6 +167,7 @@ jobs:
           name: ${{ needs.repair.outputs.artifact }}
           path: repair-output
       - uses: actions/download-artifact@v8
+        continue-on-error: true
         with:
           name: ${{ needs.repair.outputs.log_artifact }}
           path: repair-logs

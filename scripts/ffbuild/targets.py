@@ -97,8 +97,8 @@ def load_targets(*, environ: dict[str, str] | None = None) -> tuple[Target, ...]
     return tuple(targets)
 
 
-def compile_target(config: dict, version: str, target: Target) -> dict:
-    graph: FeatureSet = resolve_features(config, version)
+def compile_target(config: dict, version: str, target: Target, *, graph: FeatureSet | None = None) -> dict:
+    graph = graph if graph is not None else resolve_features(config, version)
     # Match the platform-conditioned self-dependency edges in the generated
     # vcpkg manifest, rather than expecting disabled Features in CONTROL.
     selected = graph.closure(target.roots, triplet=target.triplet)
@@ -132,3 +132,61 @@ def require_complete_targets(rows: list[dict], *, version: str,
         raise ValueError(f"Incomplete CI target matrix: missing={sorted(expected-actual, key=str)}, "
                          f"unexpected={sorted(actual-expected, key=str)}, "
                          f"duplicates={len(identities)-len(actual)}")
+
+
+def build_requests(*, version: str = "", history: bool = False,
+                   targets: tuple[Target, ...] | None = None,
+                   snapshot: dict[str, str] | None = None,
+                   selected_versions: list[str] | None = None, release_date: str | None = None) -> tuple[list[dict], list[dict]]:
+    """Expand repository Feature selections without invoking vcpkg."""
+    from .versions import config, has_source, maintained_versions, versions
+    from .identity import utc_release_date, date_suffix
+    from typing import Any
+    targets = targets if targets is not None else load_targets()
+    if selected_versions is not None and version:
+        raise ValueError("Cannot combine selected versions with one explicit version")
+    candidates = (list(selected_versions) if selected_versions is not None else
+                  ([version] if version else [v for v in versions() if has_source(v)]))
+    if not version and not history and selected_versions is None:
+        candidates = maintained_versions(candidates)
+    if "master" in candidates and snapshot is None:
+        from .master import master_metadata
+        snapshot = master_metadata()
+    release_date = release_date or utc_release_date()
+    date_suffix(release_date)
+    requests: list[dict[str, Any]] = []
+    blocked: list[dict[str, Any]] = []
+    for name in candidates:
+        if name != "master" and not has_source(name):
+            raise ValueError(f"FFmpeg {name} is a YAML template without a source checksum")
+        release = snapshot["ref"].removeprefix("n") if name == "master" else name
+        source_ref = snapshot["commit"] if name == "master" else ""
+        source_sha512 = snapshot["sha512"] if name == "master" else ""
+        port = "ffmpeg"
+        configuration = config(name)
+        feature_version = name if name != "master" else release.split("-", 1)[0]
+        graph = resolve_features(configuration, feature_version)
+        for target in targets:
+            try:
+                resolved = compile_target(configuration, feature_version, target, graph=graph)
+                if resolved["license"] == "nonfree":
+                    raise ValueError("Nonfree artifacts must not be published")
+            except (KeyError, ValueError) as error:
+                blocked.append({"yaml": name, "triplet": target.triplet,
+                                "package": f"{port}[{','.join(target.roots)}]",
+                                "errors": [str(error)]})
+                continue
+            requests.append({
+                "yaml": name, "version": release, "source_version": release,
+                "source_ref": source_ref, "ref": snapshot["ref"] if name == "master" else "",
+                "sha512": source_sha512, "release_date": release_date,
+                "port": port, "tester_port": "ffmpeg-tester",
+                "triplet": target.triplet, "package": resolved["package"],
+                "features": resolved["features"],
+                "license": resolved["license"], "linkage": resolved["linkage"],
+                "requested_features": sorted(target.roots),
+            })
+    for item in requests:
+        item["expected_variants"] = sum(1 for other in requests
+                                         if other["yaml"] == item["yaml"])
+    return requests, blocked

@@ -178,13 +178,19 @@ def without_download_urls(release: dict) -> dict:
 
 
 def _variant(record: dict, release_date: str) -> dict:
-    abi = record["abi_hash"]
-    if not isinstance(abi, str) or not HASH.fullmatch(abi):
-        raise ValueError("Invalid catalog ABI")
+    identity = record.get("recipe_hash") or record.get("abi_hash")
+    if not isinstance(identity, str) or not HASH.fullmatch(identity):
+        raise ValueError("Invalid catalog build identity")
     fmt = record["package_format"]
     if type(fmt) is not int or fmt != PACKAGE_FORMAT_VERSION:
         raise ValueError("Invalid catalog archive format")
-    result = {"abi": abi, "format": fmt}
+    result = {"format": fmt}
+    if "recipe_hash" in record:
+        result["recipe_hash"] = record["recipe_hash"]
+    if "abi_hash" in record:
+        if not HASH.fullmatch(record["abi_hash"]):
+            raise ValueError("Invalid historical/observed ABI")
+        result["abi"] = record["abi_hash"]
     if "recipe_abi" in record:
         recipe = record["recipe_abi"]
         if record.get("channel") != "master" or not isinstance(recipe, str) or not HASH.fullmatch(recipe):
@@ -269,12 +275,14 @@ def load_shard(root: Path, kind: str, key: str | int) -> dict:
         if "commit" in r and not re.fullmatch(r"[0-9a-f]{40}", r["commit"]):
             raise ValueError("Invalid master commit")
         for slot, v in r["variants"].items():
-            if not SLOT.fullmatch(slot) or set(v) - {"abi", "format", "date", "note", "recipe_abi", *ASSET_KINDS}:
+            if not SLOT.fullmatch(slot) or set(v) - {"abi", "recipe_hash", "format", "date", "note", "recipe_abi", *ASSET_KINDS}:
                 raise ValueError("Invalid catalog variant")
-            if ("abi" in v) != ("format" in v) or ("abi" in v and (
-                    not HASH.fullmatch(v["abi"]) or type(v["format"]) is not int or v["format"] != PACKAGE_FORMAT_VERSION)):
+            modern = "recipe_hash" in v or "abi" in v
+            if modern != ("format" in v) or (modern and (
+                    any(not isinstance(v[k], str) or not HASH.fullmatch(v[k]) for k in ("abi", "recipe_hash") if k in v)
+                    or type(v["format"]) is not int or v["format"] != PACKAGE_FORMAT_VERSION)):
                 raise ValueError("Invalid catalog ABI or format")
-            if "abi" in v:
+            if modern:
                 expected_tag = "ffmpeg-" + ("master" if kind == "master" else key) + "-" + date_suffix(r["date"])
                 if not re.fullmatch(re.escape(expected_tag) + r"(?:R(?:[2-9]|[1-9][0-9]))?", r["tag"]):
                     raise ValueError("Invalid native release tag")
@@ -283,17 +291,17 @@ def load_shard(root: Path, kind: str, key: str | int) -> dict:
             if "recipe_abi" in v and (kind != "master" or "abi" not in v
                     or not isinstance(v["recipe_abi"], str) or not HASH.fullmatch(v["recipe_abi"])):
                 raise ValueError("Invalid catalog Master recipe ABI")
-            if "date" in v and ("abi" not in v or _date(v["date"]) > r["date"]):
+            if "date" in v and (not modern or _date(v["date"]) > r["date"]):
                 raise ValueError("Invalid original asset date")
-            if "note" in v and (v["note"] != LEGACY_LGPL_NOTE or "abi" in v or not slot.endswith("-lgpl")):
+            if "note" in v and (v["note"] != LEGACY_LGPL_NOTE or modern or not slot.endswith("-lgpl")):
                 raise ValueError("Invalid historical LGPL notice")
             if "binary" not in v:
                 raise ValueError("Missing binary asset")
             kinds = set(v).intersection(ASSET_KINDS)
             linkage = slot.split("-")[2]
-            if "debug" in kinds and "abi" not in v:
+            if "debug" in kinds and not modern:
                 raise ValueError("Debug add-on requires native package metadata")
-            if "abi" in v and kinds != expected_asset_kinds(linkage, v["format"]):
+            if modern and kinds != expected_asset_kinds(linkage, v["format"]):
                 raise ValueError("Incomplete native asset set")
             if linkage == "static" and kinds != {"binary"}:
                 raise ValueError("Static variant has unexpected add-on")
@@ -319,13 +327,19 @@ def expanded(kind: str, key: str | int, release: dict) -> list[dict]:
                "release_date": v.get("date", release["date"]), "assets": assets,
                "publication_date": release["date"]}
         expected_tag = "ffmpeg-" + ("master" if kind == "master" else key) + "-" + date_suffix(release["date"])
-        if "abi" in v and release["tag"] != expected_tag:
+        if ("abi" in v or "recipe_hash" in v) and release["tag"] != expected_tag:
             row["publication_tag"] = release["tag"]
         if "commit" in release:
             row["source_commit"] = release["commit"]
-        if "abi" in v:
-            row.update(abi_hash=v["abi"], package_format=v["format"], port="ffmpeg",
-                       variant_id=variant_name(version, 0, triplet, linkage, license_, abi_hash=v["abi"]))
+        if "abi" in v or "recipe_hash" in v:
+            row.update(package_format=v["format"], port="ffmpeg")
+            if "abi" in v:
+                row["abi_hash"] = v["abi"]
+            if "recipe_hash" in v:
+                row["recipe_hash"] = v["recipe_hash"]
+                row["variant_id"] = variant_name(version, 0, triplet, linkage, license_, recipe_hash=v["recipe_hash"])
+            else:
+                row["variant_id"] = variant_name(version, 0, triplet, linkage, license_, abi_hash=v["abi"])
         if "recipe_abi" in v:
             row["recipe_abi"] = v["recipe_abi"]
         result.append(row)

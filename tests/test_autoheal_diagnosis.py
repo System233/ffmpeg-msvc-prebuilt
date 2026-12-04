@@ -110,7 +110,7 @@ class DiagnosisPolicy(unittest.TestCase):
                                 {"jobs": rows[:1]}, logs=logs)
         self.assertEqual(g["signature"], single["groups"][0]["signature"])
 
-    def test_multiple_diagnostics_order_independent_and_missing_evidence_blocks(self):
+    def test_multiple_diagnostics_and_independent_failures(self):
         rows = [plan_row("master", "left"), plan_row("master", "right")]
         logs = {artifact(rows[0])["name"]: failed_patch("D:/a"),
                 artifact(rows[1])["name"]: "ERROR: configure option unsupported"}
@@ -121,14 +121,19 @@ class DiagnosisPolicy(unittest.TestCase):
         self.assertTrue(g["repairable"])
         self.assertEqual("multiple_build_diagnostics", g["classification"])
         self.assertEqual(g["signature"], analyze(rows[::-1], logs)["signature"])
-        self.assertFalse(analyze(rows, {artifact(rows[0])["name"]: logs[artifact(rows[0])["name"]]})["repairable"])
-        self.assertFalse(analyze(rows, dict(logs, **{artifact(rows[1])["name"]: "error: building openssl:arm-windows failed"}))["repairable"])
+        for evidence in ({artifact(rows[0])["name"]: logs[artifact(rows[0])["name"]]},
+                         dict(logs, **{artifact(rows[1])["name"]: "error: building openssl:arm-windows failed"})):
+            partial = analyze(rows, evidence)
+            self.assertTrue(partial["repairable"])
+            self.assertEqual("source_patch", partial["classification"])
+            self.assertEqual([True, False], [j["repairable"] for j in partial["jobs"]])
+        self.assertFalse(analyze(rows, {})["repairable"])
 
 
 class RepairEvidenceContract(unittest.TestCase):
     def test_context_contains_exact_matched_native_plan_rows(self):
         import hashlib
-        from ffbuild.native_abi import build_requests
+        from ffbuild.targets import build_requests
         from ffbuild.identity import variant_name
 
         pin = {"ref": "n9.2-dev-1234-gabcdef0", "commit": "a"*40, "sha512": "b"*128}

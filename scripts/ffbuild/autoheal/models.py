@@ -56,7 +56,7 @@ class Incident:
         if not isinstance(jobs, list) or not jobs:
             raise ValueError("Repair requires associated failed jobs")
         for job in jobs:
-            if not isinstance(job, dict) or not job.get("variant_id") or not job.get("abi_hash"):
+            if not isinstance(job, dict) or not job.get("variant_id") or not (job.get("recipe_hash") or job.get("abi_hash")):
                 raise ValueError("Missing native planned job identity")
         return cls(yaml, "build", signature, True, tuple(jobs))
 

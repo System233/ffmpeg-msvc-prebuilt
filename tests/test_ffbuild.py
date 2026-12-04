@@ -35,7 +35,7 @@ LGPL_STATIC = (Target("ffmpeg[all-lgpl,static]", "x64-windows", ("all-lgpl", "st
 class PlannerTests(unittest.TestCase):
     def test_custom_vcpkg_targets_are_not_collapsed_by_license(self):
         from ffbuild.cli import main
-        from ffbuild.native_abi import build_requests
+        from ffbuild.targets import build_requests
         from ffbuild.identity import variant_name
 
         with tempfile.TemporaryDirectory() as temp:
@@ -52,7 +52,7 @@ class PlannerTests(unittest.TestCase):
             abi_file = root / "scan.json"
             abi_file.write_text(json.dumps({"schema": 3, "jobs": requests}), encoding="utf-8")
             output = root / "plan.json"
-            main(["plan", "--abi-file", str(abi_file),
+            main(["plan", "--recipe-file", str(abi_file),
                   "--state-dir", str(root / "data"), "--output", str(output)])
             jobs = json.loads(output.read_text(encoding="utf-8"))["jobs"]
             self.assertEqual(2, len(jobs))
@@ -121,8 +121,8 @@ class LocalPlanTests(unittest.TestCase):
             scan_file = root / "scan.json"
             scan_file.write_text('{"schema":3,"jobs":[]}', encoding="utf-8")
             data = {"jobs": [], "matrix": [], "blocked": [], "versions": []}
-            with mock.patch("ffbuild.planner.plan_native", return_value=data) as planned:
-                main(["plan", "--force", "--abi-file", str(scan_file),
+            with mock.patch("ffbuild.planner.plan_builds", return_value=data) as planned:
+                main(["plan", "--force", "--recipe-file", str(scan_file),
                       "--output", str(root / "plan.json")])
             self.assertTrue(planned.call_args.kwargs["force"])
             self.assertEqual(3, planned.call_args.args[0]["schema"])
@@ -197,28 +197,6 @@ class PublishCompatibilityTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
-    def test_reusable_build_restores_shared_dependency_prebuild(self):
-        workflow = yaml.load(
-            (ROOT / ".github/workflows/build-release.yml").read_text(encoding="utf-8"),
-            Loader=yaml.BaseLoader,
-        )
-        self.assertIn("workflow_call", workflow["on"])
-        self.assertEqual(
-            {"select", "plan", "download", "build", "publish", "auto-heal"},
-            set(workflow["jobs"]),
-        )
-        self.assertTrue(any("python -m ffbuild.ci plan" in step.get("run", "")
-                            for step in workflow["jobs"]["plan"]["steps"]))
-        triplet = yaml.load((ROOT / ".github/workflows/build-triplet.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-        self.assertTrue(any("ffbuild.ci prepare-cache" in step.get("run", "")
-                            for step in yaml.load((ROOT / ".github/actions/seed-prepare/action.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)["runs"]["steps"]))
-        self.assertTrue(any("ffbuild.ci download" in step.get("run", "")
-                            for step in yaml.load((ROOT / ".github/actions/seed-download/action.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)["runs"]["steps"]))
-        self.assertEqual(["plan", "download"], workflow["jobs"]["build"]["needs"])
-        self.assertEqual("prepare",triplet["jobs"]["build"]["needs"])
-        build_steps = triplet["jobs"]["build"]["steps"]
-        self.assertTrue(any("ffbuild.ci worker-build" in x.get("run", "") for x in build_steps))
-        self.assertTrue(any("ffbuild.ci worker-package" in x.get("run", "") for x in build_steps))
 
     def test_pr_validation_is_separate_from_production_build_all(self):
         def workflow(name):
@@ -356,54 +334,8 @@ class PackageCliTests(unittest.TestCase):
                 main(["gen", "999.999"])
             metadata.assert_not_called()
 
-    def test_scan_cli_default_history_and_explicit_versions(self):
-        from ffbuild.cli import main
-        from ffbuild.versions import versions, has_source, maintained_versions
-        available = [name for name in versions() if has_source(name)]
-        with tempfile.TemporaryDirectory() as temp, \
-             mock.patch("ffbuild.cli.select_targets", return_value=LGPL_STATIC), \
-             mock.patch("ffbuild.master.master_metadata") as master, \
-             mock.patch("ffbuild.native_abi.scan_native_abis", side_effect=lambda rows, **kw: rows):
-            output = Path(temp) / "scan.json"
-            for args, expected in (([], set(maintained_versions(available))),
-                                   (["--history"], set(available)),
-                                   (["8.1.3", "9.1", "8.1.3"], {"8.1.3", "9.1"})):
-                with self.subTest(args=args):
-                    main(["scan", *args, "--output", str(output), "--generated-root", str(Path(temp) / "ports")])
-                    result = json.loads(output.read_text(encoding="utf-8"))
-                    self.assertEqual(expected, {job["yaml"] for job in result["jobs"]})
-                    self.assertEqual(len(expected), len(result["jobs"]))
-            master.assert_not_called()
 
-    def test_scan_cli_master_recipe_is_not_buildable(self):
-        from ffbuild.cli import main
-        from ffbuild.master import recipe_snapshot
-        from ffbuild.planner import plan_native
-        pin = recipe_snapshot()
-        with tempfile.TemporaryDirectory() as temp, \
-             mock.patch("ffbuild.cli.select_targets", return_value=LGPL_STATIC), \
-             mock.patch("ffbuild.master.master_metadata") as master, \
-             mock.patch("ffbuild.native_abi.scan_native_abis",
-                        side_effect=lambda rows, **kw: [dict(row, id="fixture", abi_hash="a"*64) for row in rows]):
-            output = Path(temp) / "scan.json"
-            ports = Path(temp) / "ports"
-            main(["scan", "master", "9.1", "--generated-root", str(ports), "--output", str(output)])
-            scan = json.loads(output.read_text(encoding="utf-8"))
-            self.assertEqual({"master", "9.1"}, {job["yaml"] for job in scan["jobs"]})
-            self.assertEqual(pin["commit"], next(job["source_ref"] for job in scan["jobs"] if job["yaml"] == "master"))
-            self.assertIn("Recipe-only Master Port", (ports / "ffmpeg-master/portfile.cmake").read_text())
-            with self.assertRaisesRegex(ValueError, "Recipe-only Master ABI"):
-                plan_native(scan, force=True)
-            master.assert_not_called()
 
-    def test_scan_cli_rejects_conflicting_scope(self):
-        from ffbuild.cli import main
-        with mock.patch("ffbuild.native_abi.scan_native_abis") as scan:
-            for argv in (["8.1.3", "--history"], ["9.1", "--upstream"],
-                         ["9.1", "--local"], ["9.1", "--job-env", "JOB"]):
-                with self.subTest(argv=argv), self.assertRaises(ValueError):
-                    main(["scan", *argv])
-            scan.assert_not_called()
 
     def test_package_cli_rejects_unplanned_feature_changes(self):
         from ffbuild.package import package_job

@@ -1,5 +1,4 @@
 name: Build All
-
 on:
   push:
     branches: [main]
@@ -9,58 +8,57 @@ on:
         description: 'Concurrent version pipelines (0 = unlimited)'
         type: number
         default: 0
-
 permissions:
   contents: read
   actions: read
   pull-requests: read
-
 jobs:
-  validate:
-    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch')
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: ./.github/actions/setup-python
-      - run: python -m unittest discover -s tests
-
-  scan:
-    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch')
+  plan:
+    if: github.event_name == 'push' || github.ref_type == 'branch'
     runs-on: ubuntu-latest
     outputs:
-      versions: ${{ steps.scan.outputs.versions }}
-      parallel: ${{ steps.scan.outputs.parallel }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      seeds: ${{ steps.plan.outputs.seeds }}
+      download_key: ${{ steps.plan.outputs.download_key }}
+      download_prefix: ${{ steps.plan.outputs.download_prefix }}
+      parallel: ${{ steps.plan.outputs.parallel }}
+      attempt: ${{ steps.plan.outputs.attempt }}
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: ./.github/actions/setup-python
-      - run: python -m ffbuild validate
-      - id: scan
-        run: python -m ffbuild.release_trigger maintained --github-output
-
-  seed-setup:
-    needs: [scan, validate]
-    if: needs.scan.outputs.versions != '[]'
+      - uses: ./.github/actions/build-plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTOMATIC: ${{ github.ref == 'refs/heads/main' && github.sha || '' }}
+          VALIDATION_ONLY: ${{ github.ref != 'refs/heads/main' }}
+          SKIP_PUBLISH: ${{ github.ref != 'refs/heads/main' }}
+  seed:
+    needs: plan
+    if: needs.plan.outputs.seeds != '[]'
     uses: ./.github/workflows/seed-setup.yml
-
+    with:
+      seeds: ${{ needs.plan.outputs.seeds }}
+      plan_attempt: ${{ needs.plan.outputs.attempt }}
+      download_key: ${{ needs.plan.outputs.download_key }}
+      download_prefix: ${{ needs.plan.outputs.download_prefix }}
   build:
-    needs: [scan, seed-setup]
-    if: needs.scan.outputs.versions != '[]'
+    name: build-${{ matrix.version }}
+    needs: [plan, seed]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ fromJSON(needs.scan.outputs.parallel) }}
+      max-parallel: ${{ fromJSON(needs.plan.outputs.parallel) }}
       matrix:
-        version: ${{ fromJSON(needs.scan.outputs.versions) }}
-    uses: ./.github/workflows/build-release.yml
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    uses: ./.github/workflows/build-version.yml
     with:
       yaml: ${{ matrix.version }}
-      shared_seed_attempt: ${{ needs.seed-setup.outputs.attempt }}
-      shared_download_key: ${{ needs.seed-setup.outputs.download_key }}
+      planned: ${{ toJSON(matrix) }}
+      plan_attempt: ${{ needs.plan.outputs.attempt }}
+      download_key: ${{ needs.plan.outputs.download_key }}
       dry_run: ${{ github.ref != 'refs/heads/main' }}
       skip_publish: ${{ github.ref != 'refs/heads/main' }}
     secrets: inherit

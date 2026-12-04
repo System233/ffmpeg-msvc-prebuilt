@@ -12,7 +12,7 @@ on:
         type: boolean
         default: false
       force:
-        description: Rebuild and publish regardless of existing ABI
+        description: Rebuild regardless of existing recipe
         type: boolean
         default: false
       target_arch:
@@ -25,12 +25,6 @@ on:
         required: false
   workflow_call:
     inputs:
-      shared_seed_attempt:
-        type: string
-        default: ''
-      shared_download_key:
-        type: string
-        default: ''
       yaml:
         type: string
         required: true
@@ -57,230 +51,57 @@ on:
         type: boolean
         default: false
 
-concurrency:
-  group: ffbuild-${{ inputs.dry_run && format('validation-{0}-{1}', github.run_id, inputs.yaml) || inputs.yaml }}
-  cancel-in-progress: false
-  queue: max
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
 
 jobs:
-  select:
+  plan:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
     outputs:
-      production: ${{ steps.target.outputs.production }}
-      version: ${{ steps.target.outputs.version }}
-      date: ${{ steps.target.outputs.date }}
-      ref: ${{ steps.target.outputs.ref }}
-      commit: ${{ steps.target.outputs.commit }}
-      sha512: ${{ steps.target.outputs.sha512 }}
+      release: ${{ steps.plan.outputs.release }}
+      seeds: ${{ steps.plan.outputs.seeds }}
+      download_key: ${{ steps.plan.outputs.download_key }}
+      download_prefix: ${{ steps.plan.outputs.download_prefix }}
+      attempt: ${{ steps.plan.outputs.attempt }}
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: ./.github/actions/setup-python
-      - name: Verify explicit production request or authorized CI target
-        id: target
+      - uses: ./.github/actions/build-plan
+        id: plan
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_VERSION: ${{ inputs.yaml }}
-          AUTOMATIC: ${{ github.workflow == 'Build All' && github.ref == 'refs/heads/main' && github.sha || '' }}
           REQUESTED_FORCE: ${{ inputs.force }}
           SKIP_RELEASE: ${{ inputs.skip_release }}
           VALIDATION_ONLY: ${{ inputs.dry_run }}
           SKIP_PUBLISH: ${{ inputs.skip_publish || (github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
           TARGET_ARCH: ${{ inputs.target_arch }}
           TARGET_LICENSE: ${{ inputs.target_license }}
-        run: python -m ffbuild.release_trigger build-gate --github-output
-      - uses: actions/upload-artifact@v6
-        if: ${{ steps.target.outputs.production == 'true' && (steps.target.outputs.version != 'master' || steps.target.outputs.commit != '') }}
-        with:
-          name: ffbuild-source-${{ inputs.yaml }}-a${{ github.run_attempt }}
-          path: ffbuild-source.json
-          retention-days: 30
-          if-no-files-found: error
-
-  plan:
-    name: plan-${{ inputs.yaml }}
-    needs: select
-    if: ${{ needs.select.outputs.version != '' }}
-    runs-on: windows-2022
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
-      publication_required: ${{ steps.plan.outputs.publication_required }}
-      plan_attempt: ${{ steps.plan.outputs.plan_attempt }}
-      download_key: ${{ steps.plan.outputs.download_key }}
-      download_prefix: ${{ steps.plan.outputs.download_prefix }}
-      shared_seed_attempt: ${{ steps.plan.outputs.shared_seed_attempt }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-      - uses: ./.github/actions/setup-vcpkg
-        id: config
-      - name: Restore Release catalog from data branch
-        if: ${{ needs.select.outputs.production == 'true' || (!inputs.force && !inputs.dry_run) }}
-        uses: actions/checkout@v6
-        with:
-          ref: data
-          path: data
-      - uses: actions/download-artifact@v8
-        if: inputs.shared_seed_attempt != ''
-        with:
-          name: ffbuild-seed-plan-global-a${{ inputs.shared_seed_attempt }}
-          path: shared-seed
-      - name: Generate native build plan
-        id: plan
-        env:
-          GH_TOKEN: ${{ github.token }}
-          FFBUILD_SHARED_SEED_ATTEMPT: ${{ inputs.shared_seed_attempt }}
-          FFBUILD_SHARED_DOWNLOAD_KEY: ${{ inputs.shared_download_key }}
-          FFBUILD_VERSION: ${{ needs.select.outputs.version }}
-          FFBUILD_DATE: ${{ needs.select.outputs.date }}
-          FFBUILD_PRODUCTION: ${{ needs.select.outputs.production }}
-          FFBUILD_FORCE: ${{ inputs.force || inputs.dry_run || false }}
-          FFBUILD_AUTOMATIC: ${{ github.workflow == 'Build All' && github.ref == 'refs/heads/main' && github.sha || '' }}
-          FFBUILD_REF: ${{ needs.select.outputs.ref }}
-          FFBUILD_COMMIT: ${{ needs.select.outputs.commit }}
-          FFBUILD_SHA512: ${{ needs.select.outputs.sha512 }}
-          FFBUILD_TARGET_ARCH: ${{ inputs.target_arch }}
-          FFBUILD_TARGET_LICENSE: ${{ inputs.target_license }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
-        run: python -m ffbuild.ci plan
-      - uses: actions/upload-artifact@v6
-        if: ${{ !cancelled() && needs.select.outputs.version == 'master' && needs.select.outputs.commit == '' && hashFiles('ffbuild-source.json') != '' }}
-        with:
-          name: ffbuild-source-${{ inputs.yaml }}-a${{ github.run_attempt }}
-          path: ffbuild-source.json
-          retention-days: 30
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v6
-        with:
-          name: ffbuild-generated-ports-${{ inputs.yaml }}-a${{ github.run_attempt }}
-          path: _work/ffbuild/generated-ports/
-          retention-days: 5
-      - uses: actions/upload-artifact@v6
-        if: always()
-        with:
-          name: native-abi-plan-${{ inputs.yaml }}-a${{ github.run_attempt }}
-          path: abi-evidence/
-          retention-days: 7
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v6
-        with:
-          name: ffbuild-plan-${{ inputs.yaml }}-a${{ github.run_attempt }}
-          path: ffbuild-plan.json
-          retention-days: 30
-
-  download:
+  seed:
     needs: plan
-    outputs:
-      download_key: ${{ steps.download.outputs.download_key }}
-    if: ${{ needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' && inputs.shared_seed_attempt == '' }}
-    runs-on: windows-2022
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v6
-      - uses: ./.github/actions/seed-download
-        id: download
-        with:
-          download_key: ${{ needs.plan.outputs.download_key }}
-          download_prefix: ${{ needs.plan.outputs.download_prefix }}
-
+    if: needs.plan.outputs.seeds != '[]'
+    uses: ./.github/workflows/seed-setup.yml
+    with:
+      seeds: ${{ needs.plan.outputs.seeds }}
+      plan_attempt: ${{ needs.plan.outputs.attempt }}
+      download_key: ${{ needs.plan.outputs.download_key }}
+      download_prefix: ${{ needs.plan.outputs.download_prefix }}
   build:
-    name: ${{ matrix.triplet }}
-    needs: [plan, download]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' && (needs.download.result == 'success' || (inputs.shared_seed_attempt != '' && inputs.shared_download_key != '' && needs.download.result == 'skipped')) }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    uses: ./.github/workflows/build-triplet.yml
-    permissions:
-      contents: read
-      actions: read
+    needs: [plan, seed]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && fromJSON(needs.plan.outputs.release).publication_required }}
+    uses: ./.github/workflows/build-version.yml
     with:
       yaml: ${{ inputs.yaml }}
-      triplet: ${{ matrix.triplet }}
-      seed_abi: ${{ matrix.abi }}
-      seed_key: ${{ matrix.seed_key }}
-      seed_prefix: ${{ matrix.prefix }}
-      plan_attempt: ${{ needs.plan.outputs.plan_attempt }}
-      download_key: ${{ inputs.shared_download_key || needs.download.outputs.download_key }}
-      shared_seed_attempt: ${{ needs.plan.outputs.shared_seed_attempt }}
-      base_seed_attempt: ${{ inputs.shared_seed_attempt }}
-      workers: ${{ toJSON(matrix.jobs) }}
+      planned: ${{ needs.plan.outputs.release }}
+      plan_attempt: ${{ needs.plan.outputs.attempt }}
+      download_key: ${{ needs.plan.outputs.download_key }}
+      dry_run: ${{ inputs.dry_run || false }}
       skip_release: ${{ inputs.skip_release || false }}
-
-  publish:
-    needs: [select, plan, build]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.publication_required == 'true' && ((needs.plan.outputs.matrix == '[]' && needs.build.result == 'skipped') || (needs.plan.outputs.matrix != '[]' && needs.build.result == 'success')) && github.ref == 'refs/heads/main' && needs.select.outputs.production == 'true' && !inputs.dry_run && !inputs.skip_release && !inputs.skip_publish }}
-    concurrency:
-      group: data-branch
-      cancel-in-progress: false
-      queue: max
-    runs-on: ubuntu-latest
-    # GitHub App token (created below) performs publication writes. Keeping
-    # GITHUB_TOKEN read-only permits safe reuse by an unprivileged caller.
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: ./.github/actions/setup-python
-      - uses: actions/create-github-app-token@v3
-        id: bot
-        with:
-          client-id: ${{ secrets.CI_BOT_CLIENT_ID }}
-          private-key: ${{ secrets.CI_BOT_PRIVATE_KEY }}
-          permission-contents: write
-      - uses: actions/checkout@v6
-        with:
-          ref: data
-          path: data
-          fetch-depth: 0
-          token: ${{ steps.bot.outputs.token }}
-      - name: Recover successful matrix artifacts from the exact plan
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TARGET_VERSION: ${{ inputs.yaml }}
-          PLAN_ATTEMPT: ${{ needs.plan.outputs.plan_attempt }}
-        run: python -m ffbuild.run_artifacts --yaml "$TARGET_VERSION" --plan-attempt "$PLAN_ATTEMPT"
-      - name: Publish verified single-version Release
-        env:
-          FFBUILD_AUTOMATIC: ${{ github.workflow == 'Build All' && github.ref == 'refs/heads/main' && github.sha || '' }}
-          GH_TOKEN: ${{ steps.bot.outputs.token }}
-          FFBUILD_PUBLISH: "true"
-          FFBUILD_PUBLISH_VERSION: ${{ needs.select.outputs.version }}
-          FFBUILD_PUBLISH_DATE: ${{ needs.select.outputs.date }}
-          GIT_AUTHOR_NAME: ffmpeg-dev
-          GIT_AUTHOR_EMAIL: ffmpeg-dev@users.noreply.github.com
-          GIT_COMMITTER_NAME: ffmpeg-dev
-          GIT_COMMITTER_EMAIL: ffmpeg-dev@users.noreply.github.com
-        run: python -m ffbuild publish --artifacts-dir artifacts --data-dir data --plan-file ffbuild-plan.json
-
-
-  auto-heal:
-    needs: [select, plan, build]
-    if: ${{ !cancelled() && needs.build.result == 'failure' && github.ref == 'refs/heads/main' && needs.select.outputs.production == 'true' && !inputs.dry_run && !inputs.skip_publish }}
-    uses: ./.github/workflows/auto-heal.yml
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
-    with:
-      yaml: ${{ inputs.yaml }}
-      run_id: ${{ github.run_id }}
-      attempt: ${{ github.run_attempt }}
-      plan_attempt: ${{ needs.plan.outputs.plan_attempt }}
+      skip_publish: ${{ inputs.skip_publish || (github.event_name == 'workflow_dispatch' && inputs.dry_run) || false }}
     secrets: inherit

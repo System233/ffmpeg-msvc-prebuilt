@@ -14,7 +14,7 @@ import yaml
 from ffbuild import release_trigger as trigger
 from ffbuild.autoheal.scope import check_pr, check_worktree
 from ffbuild.identity import record_release_tag
-from ffbuild.native_abi import build_requests
+from ffbuild.targets import build_requests
 from ffbuild import catalog
 
 REPO = "example/ffmpeg"

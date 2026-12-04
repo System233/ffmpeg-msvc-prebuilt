@@ -39,7 +39,7 @@ INFRA_ERROR = re.compile(
 VCPKG_PACKAGE_FAILURE = re.compile(
     r"(?im)^\s*(?:error:\s*)?building\s+([a-z0-9][a-z0-9-]*)"
     r"(?:\[[^\]\r\n]*\])?(?::[a-z0-9-]+)?\s+failed\b")
-from ..seed import TARGET_PORTS
+TARGET_PORTS = frozenset({"ffmpeg", "ffmpeg-tester"})
 
 
 def patch_failure_key(log: str) -> str | None:

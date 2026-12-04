@@ -38,7 +38,7 @@ class PolicyTests(unittest.TestCase):
                 package_job(package, job, package)
 
     def test_legacy_openssl_never_implicitly_raises_license(self):
-        from ffbuild.native_abi import build_requests
+        from ffbuild.targets import build_requests
         from ffbuild.targets import load_targets
         from ffbuild.versions import config
         from ffbuild.spec import resolve_features

@@ -1,4 +1,4 @@
-"""Native in-runner repair builds; no publication and no third-party rebuilds."""
+"""Native in-runner repair builds with ordinary vcpkg dependency caching."""
 from __future__ import annotations
 
 import hashlib
@@ -12,10 +12,8 @@ import time
 from pathlib import Path
 
 from ffvcpkg import command as vcpkg_command, environment
-from ..cache_guard import (verify_dependency_cache, verify_no_dependency_builds, restore_dependencies,
-                           installed_abis, require_target_plan, install_target)
-from ..native_abi import native_abi_query
-from ..package import _layout, _read_control, _verify_native_package_abi
+from ..native_build import install_target
+from ..package import _layout, _read_control
 from ..targets import Target, compile_target, load_targets, parse_package
 from ..sdk_validation import (_sdk_modules, expected_modules, tester_targets,
                               assert_installed_evidence, validate_installed)
@@ -118,19 +116,6 @@ def prepare_port(data: dict) -> Path:
     return port
 
 
-def cached_abis(job: dict, port: Path) -> dict[str, str]:
-    cache = cache_dir(job["triplet"])
-    try:
-        abis = native_abi_query([job["package"], "ffmpeg-tester"], job["triplet"],
-                                port_overlay=port, env=build_env(job["triplet"]),
-                                evidence=runtime_dir() / "abi-evidence" / "targets" / job["triplet"] /
-                                (job["license"] + "-" + job["linkage"]))
-        verify_dependency_cache(job, cache, abi_map=abis)
-    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
-        raise EnvironmentFailure(str(exc)) from exc
-    return abis
-
-
 def prefetch_source(data: dict) -> None:
     """Verify/download the pinned source before model execution."""
     pin = pin_args(data)
@@ -155,46 +140,16 @@ def prefetch_source(data: dict) -> None:
 
 
 def preflight(data: dict) -> None:
-    """Restore exact dependency graphs before invoking the model. Fill a missing Seed locally."""
-    from ..seed import populate_cache, load_seed_plan, DEFAULT_PLAN
+    """Bind the source and toolchain; native install resolves actual dependencies."""
     ready = runtime_dir() / "ready.json"
     ready.unlink(missing_ok=True)
-    port = prepare_port(data)
+    prepare_port(data)
     prefetch_source(data)
-    configured = set(load_targets())
-    for triplet in data["triplets"]:
-        seed_plan = load_seed_plan(DEFAULT_PLAN, triplet)
-        cache = cache_dir(triplet)
-        cache.mkdir(parents=True, exist_ok=True)
-        populate_cache(triplet=triplet, plan=seed_plan, cache_dir=cache,
-                       evidence=runtime_dir() / "abi-evidence" / "preflight" / triplet)
-        specs = set()
-        failed = {}
-        for diagnostic in data["diagnostics"]:
-            plan = diagnostic["build_plan"]
-            if plan["triplet"] != triplet:
-                continue
-            value = spec_string(plan["package"], triplet)
-            specs.add(value)
-            failed[value] = plan
-            suffix = ",static" if plan["linkage"] == "static" else ""
-            representative = spec_string(f"ffmpeg[all-gpl{suffix}]", triplet)
-            if parse_spec(representative) in configured:
-                specs.add(representative)
-        for value in sorted(specs):
-            graph = cached_abis(job_for(value, data), port)
-            previous = failed.get(value, {})
-            old_abi = previous.get("abi_hash")
-            if old_abi and old_abi != graph[f"ffmpeg_{triplet}"]:
-                print(f"Original failed ABI differs on the current Runner for {value}: "
-                      f"{old_abi} -> {graph[f'ffmpeg_{triplet}']}", flush=True)
-            old_graph = previous.get("native_graph_sha256")
-            if old_graph:
-                from ..native_abi import graph_digest
-                if old_graph != graph_digest(graph):
-                    print(f"Original native graph differs on the current Runner for {value}", flush=True)
+    if "arm-windows" in data["triplets"]:
+        from ..builder import patch_arm_sdk
+        patch_arm_sdk()
     ready.write_text(json.dumps(bindings()), encoding="utf-8")
-    print("Repair dependency environment ready.", flush=True)
+    print("Repair source and toolchain ready; dependency cache misses use native install.", flush=True)
 
 
 def _run(args: list[str], *, env: dict, log: Path, cwd: Path = ROOT) -> None:
@@ -249,17 +204,15 @@ def _remove_targets(triplet: str, env: dict, ports: tuple[str, ...] = ("ffmpeg-t
              env=env, log=runtime_dir() / "remove.log")
 
 
-def verify_outputs(job: dict, abi: str) -> dict:
+def verify_outputs(job: dict) -> dict:
     installed, buildtrees, packages = _layout_paths()
     triplet = job["triplet"]
     package = packages / f"ffmpeg_{triplet}"
-    _verify_native_package_abi(package, "ffmpeg", abi)
     _, _, features, _ = _read_control(package)
     features -= {"core"}
     if features != set(job["features"]) or _layout(package) != job["linkage"]:
         raise BuildFailure("Installed FFmpeg feature closure or linkage differs from the selected target")
     prefix = installed / triplet
-    _verify_native_package_abi(prefix, "ffmpeg", abi)
     tools = prefix / "tools" / "ffmpeg"
     libs = sorted(_sdk_modules(prefix, required=job["features"], installed=True))
     if _sdk_modules(prefix / "debug", required=job["features"], installed=True) != set(libs):
@@ -338,12 +291,12 @@ def verify_outputs(job: dict, abi: str) -> dict:
         assert_installed_evidence(consumer_cases, libs, linkage=job["linkage"], runtime=runtime["status"])
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
         raise BuildFailure(f"Independent SDK consumer validation failed: {exc}") from exc
-    return {"spec": spec_string(job["package"], triplet), "abi_hash": abi,
+    return {"spec": spec_string(job["package"], triplet),
             "ffmpeg_build": "passed", "consumer_compile_link": "passed",
             "binary_inspection": "passed", "tester_targets": {k: len(v) for k, v in testers.items()},
             "tester_modules": libs,
             "tester_cases": {k: sorted(p.stem for p in v) for k, v in testers.items()},
-            "runtime": runtime, "consumer_cases": consumer_cases, "external_dependency_builds": 0}
+            "runtime": runtime, "consumer_cases": consumer_cases}
 
 
 def candidate_tree(data: dict) -> str:
@@ -376,30 +329,19 @@ def build(value: str, *, clean: bool = False) -> dict:
         _remove(packages / f"{name}_{triplet}")
     state.write_text(current, encoding="utf-8")
     log = root / "build.log"
-    try:
-        restored = restore_dependencies(job, cache_dir(triplet), port=port, installed=installed,
-                                        paths=_native_paths(), env=env, candidate=True,
-                                        run=lambda args: _run(args, env=env, log=root / "restore-dependencies.log"))
-        abi = restored[f"ffmpeg_{triplet}"]
-    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
-        raise EnvironmentFailure(str(exc)) from exc
     error = None
     try:
         install_target(job, port=port, paths=_native_paths(), env=env,
                        run=lambda args: _run(args, env=env, log=log))
     except BuildFailure as exc:
         error = exc
-    try:
-        verify_no_dependency_builds(job, buildtrees)
-    except RuntimeError as exc:
-        raise EnvironmentFailure(str(exc)) from exc
     if error:
         from .policy import INFRA_ERROR, VCPKG_PACKAGE_FAILURE, TARGET_PORTS
         text = log.read_text(encoding="utf-8", errors="replace")
         if INFRA_ERROR.search(text) or any(name.lower() not in TARGET_PORTS for name in VCPKG_PACKAGE_FAILURE.findall(text)):
             raise EnvironmentFailure(str(error))
         raise error
-    result = verify_outputs(job, abi)
+    result = verify_outputs(job)
     if candidate_tree(data) != tree:
         raise BuildFailure("Candidate changed during the local build")
     result["tree"] = tree
@@ -413,8 +355,6 @@ def test(value: str, *, rebuild_tester: bool = True) -> dict:
     job = job_for(value, data)
     port = prepare_port(data)
     triplet = job["triplet"]
-    abis = cached_abis(job, port)
-    abi = abis[f"ffmpeg_{triplet}"]
     current = spec_string(job["package"], triplet)
     root = runtime_dir()
     previous = root / "last-result.json"
@@ -426,28 +366,14 @@ def test(value: str, *, rebuild_tester: bool = True) -> dict:
         raise BuildFailure("Build the selected variant first")
     previous.unlink(missing_ok=True)
     installed, buildtrees, packages = _layout_paths()
-    _verify_native_package_abi(packages / f"ffmpeg_{triplet}", "ffmpeg", abi)
     if rebuild_tester:
         env = build_env(triplet)
         _remove_targets(triplet, env, ("ffmpeg-tester",))
         _remove(buildtrees / "ffmpeg-tester")
         _remove(packages / f"ffmpeg-tester_{triplet}")
-        tester = f"ffmpeg-tester_{triplet}"
-        if installed_abis(installed) != {key: value for key, value in abis.items() if key != tester}:
-            raise EnvironmentFailure("Installed dependency/FFmpeg ABI graph differs before Tester rebuild")
-        try:
-            require_target_plan(job, port=port, paths=_native_paths(), env=env, expected={tester})
-        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
-            raise EnvironmentFailure(str(exc)) from exc
-        try:
-            install_target(job, port=port, paths=_native_paths(), env=env,
-                           run=lambda args: _run(args, env=env, log=root / "tester.log"))
-        finally:
-            try:
-                verify_no_dependency_builds(job, buildtrees)
-            except RuntimeError as exc:
-                raise EnvironmentFailure(str(exc)) from exc
-    result = verify_outputs(job, abi)
+        install_target(job, port=port, paths=_native_paths(), env=env,
+                       run=lambda args: _run(args, env=env, log=root / "tester.log"))
+    result = verify_outputs(job)
     if candidate_tree(data) != tree:
         raise BuildFailure("Candidate changed during local testing")
     result["tree"] = tree
@@ -456,14 +382,9 @@ def test(value: str, *, rebuild_tester: bool = True) -> dict:
 
 
 def record_feedback(action: str, spec: str, operation) -> dict:
-    """Retain each native attempt's logs and result, including failures."""
+    """Keep diagnostic snapshots without changing the native operation result."""
     from .repair import redact
-    root = runtime_dir()
-    logs = root / "pi" / "build-logs"
-    logs.mkdir(parents=True, exist_ok=True)
-    folder = Path(tempfile.mkdtemp(prefix=f"{time.time_ns()}-{action}-", dir=logs))
-    started = time.time_ns()
-    outcome = {"action": action, "spec": spec}
+    outcome = {"action": action, "spec": spec, "status": "interrupted"}
     try:
         result = operation()
         outcome.update(status="passed", result=result)
@@ -472,22 +393,26 @@ def record_feedback(action: str, spec: str, operation) -> dict:
         outcome.update(status="failed", error=str(exc))
         raise
     finally:
-        # vcpkg's stdout alone often contains only paths to compiler logs.
-        # Copy freshly written native logs before the next build removes them.
-        paths = [root / name for name in ("build.log", "restore-dependencies.log", "tester.log", "remove.log")]
-        for directory in (root / "buildtrees" / "ffmpeg", root / "buildtrees" / "ffmpeg-tester", root / "smoke"):
-            if directory.is_dir():
-                paths.extend(p for p in directory.rglob("*") if p.suffix.lower() in (".log", ".err", ".out"))
-        for path in paths:
-            if (not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root.resolve())
-                    or path.stat().st_mtime_ns < started):
-                continue
-            dest = folder / path.relative_to(root)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with path.open(encoding="utf-8", errors="replace") as source, dest.open("w", encoding="utf-8") as stream:
-                for line in source:
-                    stream.write(redact(line))
-        (folder / "outcome.log").write_text(redact(json.dumps(outcome, indent=2)), encoding="utf-8")
+        try:
+            root = runtime_dir()
+            logs = root / "pi" / "build-logs"
+            logs.mkdir(parents=True, exist_ok=True)
+            folder = Path(tempfile.mkdtemp(prefix=f"{time.time_ns()}-{action}-", dir=logs))
+            (folder / "outcome.log").write_text(redact(json.dumps(outcome, indent=2)), encoding="utf-8")
+            paths = [root / name for name in ("build.log", "tester.log", "remove.log")]
+            for directory in (root / "buildtrees" / "ffmpeg", root / "buildtrees" / "ffmpeg-tester", root / "smoke"):
+                if directory.is_dir():
+                    paths.extend(p for p in directory.rglob("*") if p.suffix.lower() in (".log", ".err", ".out"))
+            for path in paths:
+                if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
+                    continue
+                dest = folder / path.relative_to(root)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with path.open(encoding="utf-8", errors="replace") as source, dest.open("w", encoding="utf-8") as stream:
+                    for line in source:
+                        stream.write(redact(line))
+        except OSError as exc:
+            print("[Build feedback] Warning: " + redact(str(exc)), flush=True)
         print(f"[Build feedback] {action} {spec}: {outcome['status']}", flush=True)
 
 

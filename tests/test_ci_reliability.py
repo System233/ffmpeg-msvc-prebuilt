@@ -51,12 +51,12 @@ class MatrixAndPolicyTests(unittest.TestCase):
             root = Path(tmp)
             scan = root / "scan.json"
             scan.write_text('{"schema":3,"jobs":[]}', encoding="utf-8")
-            with mock.patch("ffbuild.planner.plan_native", return_value={
+            with mock.patch("ffbuild.planner.plan_builds", return_value={
                 "jobs": [{"id": "works"}], "matrix": [{"id": "works"}],
                 "versions": [], "blocked": [{"yaml": "bad", "errors": ["license"]}]
             }):
                 with self.assertRaisesRegex(ValueError, "Unsupported FFmpeg target"):
-                    main(["plan", "--abi-file", str(scan),
+                    main(["plan", "--recipe-file", str(scan),
                           "--output", str(root / "plan.json")])
 
     def test_force_input_can_publish_but_dry_run_cannot(self):
@@ -64,49 +64,33 @@ class MatrixAndPolicyTests(unittest.TestCase):
         workflow = yaml.load(path.read_text(encoding="utf-8"),
                              Loader=yaml.BaseLoader)
         self.assertIn("force", workflow["on"]["workflow_call"]["inputs"])
-        self.assertNotIn("!inputs.force", workflow["jobs"]["publish"]["if"])
-        self.assertIn("!inputs.dry_run", workflow["jobs"]["publish"]["if"])
+        self.assertNotIn("!inputs.force", yaml.load((ROOT / ".github/workflows/build-version.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)["jobs"]["publish"]["if"])
+        self.assertIn("!inputs.dry_run", yaml.load((ROOT / ".github/workflows/build-version.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)["jobs"]["publish"]["if"])
 
-    def test_all_worker_matrices_required_for_publication(self):
-        workflow = yaml.load((ROOT / ".github/workflows/build-release.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-        self.assertNotIn("build-extra", workflow["jobs"])
-        self.assertEqual(["select","plan","build"], workflow["jobs"]["publish"]["needs"])
-        self.assertIn("needs.build.result == 'success'", workflow["jobs"]["publish"]["if"])
-        self.assertNotIn("max-parallel", workflow["jobs"]["build"]["strategy"])
-        triplet = yaml.load((ROOT / ".github/workflows/build-triplet.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-        caller = workflow["jobs"]["build"]
-        self.assertEqual(["plan","download"], caller["needs"])
-        self.assertEqual("./.github/workflows/build-triplet.yml",caller["uses"])
-        self.assertEqual("false",caller["strategy"]["fail-fast"])
-        self.assertEqual("${{ toJSON(matrix.jobs) }}",caller["with"]["workers"])
-        self.assertEqual("prepare",triplet["jobs"]["build"]["needs"])
-        self.assertEqual("false",triplet["jobs"]["build"]["strategy"]["fail-fast"])
-        self.assertNotIn("max-parallel", triplet["jobs"]["build"]["strategy"])
-        self.assertIn("ffbuild.ci worker-package",str(triplet["jobs"]["build"]["steps"]))
 
     def test_version_pipeline_is_only_build_resource_gate(self):
-        for filename in ("build-release.yml", "build-triplet.yml", "build-all.yml", "auto-heal.yml"):
+        for filename in ("build-release.yml", "build-version.yml", "build-all.yml", "auto-heal.yml"):
             workflow = yaml.load((ROOT / ".github/workflows" / filename).read_text(encoding="utf-8"),
                                  Loader=yaml.BaseLoader)
             for name, job in workflow["jobs"].items():
                 with self.subTest(workflow=filename, job=name):
                     self.assertNotIn("timeout-minutes", job)
                     if filename == "build-all.yml" and name == "build":
-                        self.assertEqual("${{ fromJSON(needs.scan.outputs.parallel) }}", job["strategy"]["max-parallel"])
+                        self.assertEqual("${{ fromJSON(needs.plan.outputs.parallel) }}", job["strategy"]["max-parallel"])
                     else:
                         self.assertNotIn("max-parallel", job.get("strategy", {}))
-            if filename == "build-release.yml":
+            if filename == "build-version.yml":
                 self.assertIn("inputs.yaml", workflow["concurrency"]["group"])
                 self.assertEqual("false", workflow["concurrency"]["cancel-in-progress"])
                 self.assertEqual("max", workflow["concurrency"]["queue"])
-            elif filename in ("build-all.yml", "build-triplet.yml"):
+            elif filename in ("build-all.yml", "build-release.yml"):
                 self.assertNotIn("concurrency", workflow)
         self.assertNotIn("concurrency", yaml.load(
             (ROOT / ".github/workflows/auto-heal.yml").read_text(encoding="utf-8"),
             Loader=yaml.BaseLoader)["jobs"]["repair"])
 
     def test_failure_evidence_is_ci_only(self):
-        workflow = yaml.load((ROOT / ".github/workflows/build-triplet.yml").read_text(encoding="utf-8"),
+        workflow = yaml.load((ROOT / ".github/workflows/build-version.yml").read_text(encoding="utf-8"),
                              Loader=yaml.BaseLoader)
         for name in ("build",):
             steps = workflow["jobs"][name]["steps"]

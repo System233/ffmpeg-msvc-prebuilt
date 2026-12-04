@@ -1,7 +1,4 @@
-"""Select native ABI work units and emit a bounded single-version CI matrix.
-
-Planning consumes only verified native vcpkg ABI scans.
-"""
+"""Filter build recipes against the published catalog."""
 
 from __future__ import annotations
 
@@ -13,16 +10,11 @@ from .state import PublishedState
 
 
 
-def plan_native(scan: dict, *, state: PublishedState | None = None,
+def plan_builds(scan: dict, *, state: PublishedState | None = None,
                 force: bool = False) -> dict[str, Any]:
-    """Filter native vcpkg ABI results by publication state, without hashing.
-
-    The ABI scanner has already resolved the vcpkg graph, including the exact
-    Features and dependency ABI. Neither the Python Feature graph nor Git
-    change heuristics decide build identity here.
-    """
+    """Select recipe identities; legacy ABI rows are supported for old plans."""
     if scan.get("schema") != 3 or not isinstance(scan.get("jobs"), list):
-        raise ValueError("Expected a verified native vcpkg ABI scan (schema 3)")
+        raise ValueError("Expected build identity records (schema 3)")
     state = state if state is not None else PublishedState()
     jobs = []
     counts: dict[str, int] = {}
@@ -35,16 +27,18 @@ def plan_native(scan: dict, *, state: PublishedState | None = None,
     date_suffix(release_date)
     for record in scan["jobs"]:
         if not all(record.get(key) for key in
-                   ("id", "port", "package", "abi_hash", "triplet", "version")):
-            raise ValueError("Native vcpkg scan record is missing its build identity")
+                   ("id", "port", "package", "triplet", "version", "recipe_hash" if "recipe_hash" in record else "abi_hash")):
+            raise ValueError("Plan record is missing its build identity")
         if record.get("yaml") == "master" and (record.get("source_ref") == "0" * 40 or record.get("sha512") == "0" * 128):
-            raise ValueError("Recipe-only Master ABI cannot be used as a build plan; use the Master build workflow")
+            raise ValueError("Recipe-only Master cannot be used as a build plan; use the Master build workflow")
         record = dict(record, release_date=release_date)
         record.pop("revision", None)
         group = public_version(record)
         requested.setdefault(group, []).append(record)
         channel = "master" if record.get("yaml") == "master" else "release"
-        existing = None if force else state.find_abi(record["version"], record["triplet"], record["abi_hash"],
+        field = "recipe_hash" if "recipe_hash" in record else "abi_hash"
+        lookup = state.find_recipe if field == "recipe_hash" else state.find_abi
+        existing = None if force else lookup(record["version"], record["triplet"], record[field],
                                   channel=channel, source_commit=record.get("source_ref") or None)
         if force or not existing:
             jobs.append(record)
@@ -53,7 +47,7 @@ def plan_native(scan: dict, *, state: PublishedState | None = None,
             reused.append({"job": record, "record": existing})
     changed_groups = {public_version(job) for job in jobs}
     def matrix_identity(rows):
-        return {(row["version"], row["triplet"], row["linkage"], row["license"], row.get("abi_hash"), row.get("recipe_abi"))
+        return {(row["version"], row["triplet"], row["linkage"], row["license"], ("recipe_hash", row["recipe_hash"]) if "recipe_hash" in row else ("abi_hash", row.get("abi_hash")), row.get("recipe_abi"))
                 for row in rows}
     if not force:
         for group, wanted in requested.items():

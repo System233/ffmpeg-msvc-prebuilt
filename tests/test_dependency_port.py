@@ -9,7 +9,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ffbuild.deps import dependency_profile, generate_dependency_port, maximal_profiles
-from ffbuild.seed import aggregate_seed_identity, seed_hash, verify_target_coverage, SeedCoverageError
 from ffbuild.targets import Target, load_targets
 from ffbuild.versions import ROOT, generate_ports
 from ffbuild.master import recipe_snapshot
@@ -90,49 +89,7 @@ class DependencyPortTests(unittest.TestCase):
                 self.assertTrue(any(any(json.loads(d) == {"name": "ffmpeg-bin2c", "host": True}
                                          for d in c) for c in candidates))
 
-    def test_native_query_excludes_virtual_abi_and_retains_exact_host_specs(self):
-        t = "arm64-windows"
-        virtual = f"ffmpeg-deps_{t}"
-        graph = {virtual: "a"*64, f"zlib_{t}": "b"*64, "ffmpeg-bin2c_x64-windows": "c"*64}
-        specs = {virtual: f"ffmpeg-deps[arm64-windows-1,core]:{t}",
-                 f"zlib_{t}": f"zlib[core]:{t}", "ffmpeg-bin2c_x64-windows": "ffmpeg-bin2c[core]:x64-windows"}
-        def query(packages, triplet, **kwargs):
-            self.assertEqual(["ffmpeg-deps[arm64-windows-1]"], packages)
-            self.assertEqual(t, triplet)
-            kwargs["specs"].update(specs)
-            return graph
-        with patch("ffbuild.seed.native_abi_query", side_effect=query) as scan:
-            key, plan = aggregate_seed_identity(triplet=t, port=Path("ffmpeg-deps"), features=[t+"-1"])
-        scan.assert_called_once()
-        self.assertEqual(key, seed_hash(plan["batches"]))
-        self.assertEqual({k: v for k, v in graph.items() if k != virtual}, plan["batches"][0]["abis"])
-        self.assertEqual({k: v for k, v in specs.items() if k != virtual}, plan["batches"][0]["specs"])
-        with tempfile.TemporaryDirectory() as directory:
-            evidence = Path(directory)
-            target = dict(plan["batches"][0]["abis"], **{f"ffmpeg_{t}": "d"*64, f"ffmpeg-tester_{t}": "e"*64})
-            (evidence/"graph.json").write_text(json.dumps(target))
-            self.assertEqual(1, verify_target_coverage({t: plan}, evidence))
-            target[f"zlib_{t}"] = "f"*64
-            (evidence/"graph.json").write_text(json.dumps(target))
-            with self.assertRaises(SeedCoverageError):
-                verify_target_coverage({t: plan}, evidence)
 
-    def test_native_query_rejects_mixed_aggregate_profiles(self):
-        from ffbuild.native_abi import native_abi_query
-        with tempfile.TemporaryDirectory() as directory:
-            port = Path(directory)/"ffmpeg-deps"
-            port.mkdir()
-            (port/"vcpkg.json").write_text('{"name":"ffmpeg-deps","version":"1.0.0"}')
-            for packages in (
-                ["ffmpeg-deps[x64-windows-1,x64-windows-2]"],
-                ["ffmpeg-deps[x64-windows-1]", "ffmpeg-deps[x64-windows-2]"],
-                ["ffmpeg-deps[arm64-windows-1]"],
-                ["ffmpeg-deps[x64-windows-1]", "ffmpeg[all-gpl]"],
-            ):
-                with self.subTest(packages=packages), patch("ffbuild.native_abi.subprocess.run") as run:
-                    with self.assertRaises(ValueError):
-                        native_abi_query(packages, "x64-windows", binary=Path(__file__), port_overlay=port)
-                    run.assert_not_called()
 
     def test_bin2c_vendored_source_and_license(self):
         port = ROOT/"ports/ffmpeg-bin2c"

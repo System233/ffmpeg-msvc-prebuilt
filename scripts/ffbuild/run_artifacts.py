@@ -33,21 +33,35 @@ def plan_artifact(run_id: int, current: int, artifacts: list[dict],
         version = version_name(version)
     leaf = "plan-" + version if version else "plan"
     history = list(attempts(run_id, current))
+    # New maintenance runs have one real root Plan; nested preplanned jobs
+    # are skipped. Old runs had one plan-<version> producer per version.
     producers = [(n, j) for n, _, jobs in history for j in jobs
-                 if j.get("name", "").split(" / ")[-1] == leaf]
+                 if j.get("name", "").split(" / ")[-1] in (leaf, "plan")
+                 and j.get("conclusion") != "skipped"]
+    if version and any(j.get("name", "").split(" / ")[-1] == leaf for _, j in producers):
+        producers = [(n,j) for n,j in producers if j.get("name", "").split(" / ")[-1] == leaf]
     if not producers:
         return None
     number, producer = producers[-1]
     if sum(n == number for n, _ in producers) != 1:
-        raise ValueError("Ambiguous version plan producer")
+        raise ValueError("Ambiguous build plan producer")
     if producer.get("conclusion") != "success" or (expected is not None and expected != number):
         return None
-    matches = [a for a in artifacts if a.get("name") == (f"ffbuild-plan-{version}-a{number}" if version else f"ffbuild-plan-a{number}") and not a.get("expired")]
+    names = ([f"ffbuild-plans-a{number}", f"ffbuild-plan-{version}-a{number}"] if version
+             else [f"ffbuild-plan-a{number}"])
+    matches = [a for a in artifacts if a.get("name") in names and not a.get("expired")]
     if len(matches) != 1:
         return None
     if str(matches[0].get("created_at", "")) < str(producer.get("started_at", "")):
         return None
     return number, matches[0], history
+
+
+def plan_file(directory: Path, artifact_name: str, version: str | None) -> Path:
+    if artifact_name.startswith("ffbuild-plans-"):
+        from .autoheal.models import version_name
+        return directory / "versions" / version_name(version) / "ffbuild-plan.json"
+    return directory / "ffbuild-plan.json"
 
 
 def effective_workers(history: list, first: int, rows: list[dict]) -> dict:
@@ -102,7 +116,7 @@ def collect_release(plan_attempt: int, dest: Path, plan_path: Path, version: str
     with TemporaryDirectory(prefix="ffbuild-plan-") as tmp:
         path = Path(tmp)
         github.download_artifact(run_id, artifact["name"], path)
-        file = path / "ffbuild-plan.json"
+        file = plan_file(path, artifact["name"], version)
         if not file.is_file() or file.stat().st_size > 8_000_000:
             raise ValueError("Missing or oversized plan")
         plan = json.loads(file.read_text(encoding="utf-8-sig"))

@@ -11,10 +11,10 @@ from pathlib import Path
 
 
 def recipe_snapshot() -> dict[str, str]:
-    """Stable, offline source identity for recipe ABI queries, never a build pin.
+    """Stable, offline source identity for recipe hashing, never a build pin.
 
     Keep the version fixed so that only our recipe/dependency inputs determine
-    the native ABI; upstream HEAD cannot change this identity.
+    the project recipe hash; upstream HEAD cannot change this identity.
     """
     return {"ref": "n9.1-recipe", "commit": "0" * 40, "sha512": "0" * 128}
 

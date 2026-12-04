@@ -33,6 +33,7 @@ runs:
     - name: Save vcpkg root cache
       if: steps.vcpkg-root-restore.outputs.cache-hit != 'true'
       uses: actions/cache/save@v5
+      continue-on-error: true
       with:
         path: ${{ inputs.vcpkg-root }}
         key: ${{ format('vcpkg-root-{0}', inputs.tag) }}

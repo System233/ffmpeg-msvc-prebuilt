@@ -461,9 +461,9 @@ def _verify_compliance_archive(path: Path, record: dict, audit_file: Path) -> bo
             raise ValueError("Fresh artifact source recipes differ from the production build commit")
         if provenance.get("assets") != record["assets"]:
             raise ValueError("Audit evidence does not bind the distribution assets")
-        if record.get("abi_hash") and hashlib.sha256(archive.read("native/share/ffmpeg/vcpkg_abi_info.txt")).hexdigest() != record["abi_hash"]:
+        if not record.get("recipe_hash") and record.get("abi_hash") and hashlib.sha256(archive.read("native/share/ffmpeg/vcpkg_abi_info.txt")).hexdigest() != record["abi_hash"]:
             raise ValueError("Audit native ABI input differs")
-        for field in ("abi_hash", "triplet", "features", "variant_id", "package_spec"):
+        for field in ("recipe_hash", "abi_hash", "triplet", "features", "variant_id", "package_spec"):
             if field in record and provenance.get(field) != record[field]:
                 raise ValueError(f"Archive provenance differs on {field}: {path.name}")
         if record.get("release_date") and provenance.get("release_date") != record["release_date"]:
@@ -549,15 +549,16 @@ def _verify_compliance_archive(path: Path, record: dict, audit_file: Path) -> bo
 def _validate_dated_record(record: dict) -> None:
     if not record.get("release_date"):
         raise ValueError("Native dated release metadata is required")
-    abi = record.get("abi_hash")
-    if not isinstance(abi, str) or not re.fullmatch(r"[0-9a-f]{64}", abi):
-        raise ValueError("Native release requires a full ABI")
+    field = "recipe_hash" if "recipe_hash" in record else "abi_hash"
+    identity = record.get(field)
+    if not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity):
+        raise ValueError("Release requires a full build identity")
     if "revision" in record or record.get("channel") not in ("master", "release"):
         raise ValueError("Invalid dated release identity")
     if record.get("license") not in ("gpl", "lgpl") or record.get("port") != "ffmpeg":
         raise ValueError("Invalid native package or license")
     expected = variant_name(record["version"], 0, record["triplet"],
-                            record["linkage"], record["license"], abi_hash=abi)
+                            record["linkage"], record["license"], **{field: identity})
     if expected != record.get("variant_id"):
         raise ValueError("Dated record disagrees with native variant identity")
     if record.get("arch") != record["triplet"].split("-")[0]:
@@ -610,7 +611,7 @@ def _verify_distribution(record: dict, directory: Path, *, reused: bool = False)
 
 
 def _check_reuse(job: dict, record: dict) -> None:
-    for field in ("version", "triplet", "linkage", "license", "abi_hash"):
+    for field in ("version", "triplet", "linkage", "license", "recipe_hash" if "recipe_hash" in job else "abi_hash"):
         if job[field] != record.get(field):
             raise ValueError(f"Reuse record differs from planned {field}")
     _validate_dated_record(record)
@@ -646,7 +647,7 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
             raise ValueError(f"Invalid FFmpeg variant: {metadata}")
         if record.get("license") == "nonfree":
             raise ValueError("Nonfree FFmpeg artifacts must never be redistributed")
-        if not record.get("release_date") or not record.get("abi_hash"):
+        if not record.get("release_date") or not (record.get("recipe_hash") or record.get("abi_hash")):
             raise ValueError("Native dated release metadata is required")
         if record.get("abi_hash"):
             abi = record["abi_hash"]
@@ -669,7 +670,7 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
             raise RuntimeError(f"Missing planned variants: {sorted(missing)}" if records
                                else "Missing all planned build artifacts")
         for job in planned:
-            for field in ("version", "abi_hash", "port", "release_date"):
+            for field in ("version", "recipe_hash", "abi_hash", "port", "release_date"):
                 if job.get(field) and job[field] != records[job["id"]].get(field):
                     raise ValueError(f"Build Plan and artifact disagree on {field}: {job['id']}")
             record = records[job["id"]]
@@ -745,7 +746,7 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
                 len(groups) != 1):
             raise ValueError("Publication differs from verified production request")
         group = next(iter(groups.values()))
-        from .native_abi import build_requests
+        from .targets import build_requests
         expected_rows, blocked = build_requests(version=request["yaml"],
             snapshot={k: request[k] for k in ("ref", "commit", "sha512")} if request["yaml"] == "master" else None,
             release_date=request["date"])
@@ -782,7 +783,9 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
     from .state import PublishedState
     current_state = PublishedState(directory=data_dir)
     for source, _ in reused:
-        current = current_state.find_abi(source["version"], source["triplet"], source["abi_hash"],
+        field = "recipe_hash" if "recipe_hash" in source else "abi_hash"
+        lookup = current_state.find_recipe if field == "recipe_hash" else current_state.find_abi
+        current = lookup(source["version"], source["triplet"], source[field],
                                          channel=source["channel"], source_commit=source.get("source_commit"))
         if current != source:
             raise ValueError("Reusable variant changed or disappeared from current data")

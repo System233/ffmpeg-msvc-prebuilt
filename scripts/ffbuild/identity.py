@@ -25,7 +25,8 @@ def family_dir(version: str) -> str:
 
 
 def variant_name(version: str, revision: int, triplet: str,
-                 linkage: str, license_: str, *, abi_hash: str | None = None) -> str:
+                 linkage: str, license_: str, *, abi_hash: str | None = None,
+                 recipe_hash: str | None = None) -> str:
     if linkage not in ("static", "shared") or license_ not in ("lgpl", "gpl", "nonfree"):
         raise ValueError("Invalid variant linkage or license")
     if triplet not in ("x64-windows", "x86-windows", "arm-windows", "arm64-windows"):
@@ -35,6 +36,10 @@ def variant_name(version: str, revision: int, triplet: str,
         if not re.fullmatch(r"[0-9a-f]{64}", abi_hash):
             raise ValueError("Invalid native ABI")
         suffix = "-a" + abi_hash[:12]
+    if recipe_hash is not None:
+        if not re.fullmatch(r"[0-9a-f]{64}", recipe_hash) or abi_hash is not None:
+            raise ValueError("Invalid recipe identity")
+        suffix = "-r" + recipe_hash[:12]
     return f"ffmpeg-{version_dir(version, revision)}_{triplet}-{linkage}-{license_}{suffix}"
 
 

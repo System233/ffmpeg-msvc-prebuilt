@@ -1,10 +1,6 @@
-"""Generate a dependency-only vcpkg Port from actual FFmpeg manifests.
-
-Profiles preserve native dependency declarations. Select only maximal
-observed profiles, not arbitrary unions of incompatible feature sets.
-vcpkg remains responsible for transitive features and all package ABIs.
-A declaration subset is a candidate for reuse, not proof of ABI coverage;
-the release Plan must still verify its actual native dependency graph.
+"""Generate a dependency-only Port from project declarations.
+Profiles preserve separate dependency requests; vcpkg resolves the actual
+transitive graph at install time. A cache miss can fall back to native build.
 """
 from __future__ import annotations
 
@@ -115,10 +111,16 @@ def generate_dependency_port(ports: list[Path], destination: Path, *,
                              targets: tuple[Target, ...] | None = None,
                              tester: dict | None = None) -> dict[str, list[str]]:
     """Emit a virtual Port with isolated features per architecture/profile."""
+    manifests = [json.loads((port / "vcpkg.json").read_text(encoding="utf-8")) for port in ports]
+    return generate_dependency_manifest(manifests, destination, targets=targets, tester=tester)
+
+
+def generate_dependency_manifest(manifests: list[dict], destination: Path, *,
+                                 targets: tuple[Target, ...] | None = None,
+                                 tester: dict | None = None) -> dict[str, list[str]]:
     targets = load_targets() if targets is None else targets
     if tester is None:
         tester = json.loads((ROOT / "ports/ffmpeg-tester/vcpkg.json").read_text(encoding="utf-8"))
-    manifests = [json.loads((port / "vcpkg.json").read_text(encoding="utf-8")) for port in ports]
     if not manifests or not targets:
         raise ValueError("No generated FFmpeg Ports or dependency targets")
     features = {}

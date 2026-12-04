@@ -20,10 +20,10 @@ The checkboxes define required outcomes, not a workflow or an exhaustive list of
 - [ ] No required capability, behavior, public interface or compatibility guarantee is removed, disabled or weakened by the repair.
 - [ ] Every affected build configuration, including configurations not selected for native validation, remains compliant with its applicable licenses, including the complete dependency, linkage and redistribution obligations.
 - [ ] The complete effective candidate recipe and ordered patch series are valid for the pinned source; the repair does not depend on temporary buildtree edits.
-- [ ] The repair addresses the actual causal failure of every original failed job. Any grouping of jobs or representative validation is supported by evidence that the affected code and failure mechanism are covered.
+- [ ] The repair addresses every diagnosed in-scope source/build failure. Account for all original failed jobs, distinguish independent infrastructure or other out-of-scope errors, and do not claim missing or unverified evidence is a pass. Any grouping or representative validation must be supported by evidence of coverage. Full PR CI must still pass every variant.
 - [ ] No build, test, capability detection or other validation requirement is bypassed, weakened or falsified to obtain a successful result.
 - [ ] No harmful code, unintended behavior or changes unrelated to the repair are introduced, including changes inside source patch files.
-- [ ] No third-party dependency is recompiled during repair; the prepared native ABI cache is reused.
+- [ ] Reuse the prepared dependency cache; vcpkg may compile a missing dependency normally. Do not change dependency recipes merely to bypass a failure.
 - [ ] Every selected representative FFmpeg build and Consumer Tester compile/link check passes; target binaries match their intended architecture and applicable runtime checks pass. Unsupported runtime execution is not reported as a pass.
 - [ ] The final candidate is exactly the candidate supported by the actual validation results. Explain which original failures each local build covers; distinguish actual execution from inferred coverage and untested configurations.
 - [ ] All reported root causes, changes, validation coverage, results and limitations are consistent with the available evidence. No results, logs or evidence are fabricated or misrepresented.

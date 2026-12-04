@@ -270,7 +270,6 @@ class AuditProtocol(unittest.TestCase):
     def test_review_can_continue_past_previous_turn_and_call_budgets(self):
         cfg = APIConfig("https://example.invalid/v1", "test", "model")
         ctx = mock.Mock()
-        ctx.read_failed = False
         ctx.read.return_value = "{}"
         turns = [{"id": str(i), "output": [{"type": "function_call", "call_id": str(i),
                   "name": "read_context", "arguments": "{}"}]} for i in range(30)]
@@ -284,10 +283,22 @@ class AuditProtocol(unittest.TestCase):
         self.assertNotIn("max_output_tokens", response.call_args.args[1])
         self.assertEqual({}, response.call_args.kwargs)
 
+    def test_evidence_read_error_does_not_poison_later_review(self):
+        cfg = APIConfig("https://example.invalid/v1", "test", "model")
+        ctx = mock.Mock()
+        ctx.read.side_effect = [ValueError("missing file"), '{"text":"valid evidence"}']
+        turns = [{"id": str(i), "output": [{"type": "function_call", "call_id": str(i),
+                  "name": "read_context", "arguments": "{}"}]} for i in range(2)]
+        turns.append({"id": "done", "output": [{"type": "message", "role": "assistant",
+                       "content": [{"type": "output_text", "text": json.dumps(APPROVE)}]}]})
+        with mock.patch.object(audit, "responses", side_effect=turns) as response:
+            self.assertEqual((APPROVE, "done"), audit.review(cfg, "test", ctx))
+        self.assertEqual(2, ctx.read.call_count)
+        self.assertIn("Evidence unavailable", response.call_args.args[1]["input"][2]["output"])
+
     def test_refusal_or_incomplete_never_approve(self):
         cfg=APIConfig("https://example.invalid/v1","test","model")
         ctx=mock.Mock()
-        ctx.read_failed=False
         for output in ([],[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"no"}]}],
                        [{"type":"function_call","call_id":"bad","name":"powershell","arguments":"{}"}]):
             with mock.patch.object(audit,"responses",return_value={"id":"test","output":output}):

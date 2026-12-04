@@ -23,7 +23,7 @@ DIAGNOSTIC_PLAN_FIELDS = (
     "yaml", "id", "version", "source_version", "ref", "source_ref", "sha512",
     "release_date", "port", "tester_port", "triplet", "package", "features",
     "requested_features", "license", "linkage", "abi_hash", "expected_variants",
-    "native_graph_sha256",
+    "native_graph_sha256", "recipe_hash",
 )
 
 
@@ -107,26 +107,33 @@ def _signature(phase: str, classification: str, log: str, step: str) -> str:
 def _plan_from_artifact(run_id: int, attempt: int,
                         artifacts: list[dict], attempt_started: str, *, version: str | None = None) -> dict | None:
     plan_name = f"ffbuild-plan-{version_name(version)}-a{attempt}" if version else f"ffbuild-plan-a{attempt}"
-    plans = [a for a in artifacts if a.get("name") == plan_name and not a.get("expired")]
+    names = {plan_name}
+    if version:
+        names.add(f"ffbuild-plans-a{attempt}")
+    plans = [a for a in artifacts if a.get("name") in names and not a.get("expired")]
     # Old attempt's plan can accidentally be mistaken for a current attempt's.
     plans = [p for p in plans if str(p.get("created_at", "")) >= attempt_started]
     if len(plans) != 1:
         return None
     with tempfile.TemporaryDirectory(prefix="autoheal-plan-") as temporary:
         directory = Path(temporary)
-        github.download_artifact(run_id, plan_name, directory)
-        file = directory / "ffbuild-plan.json"
+        from ..run_artifacts import plan_file
+        artifact_name = plans[0]["name"]
+        github.download_artifact(run_id, artifact_name, directory)
+        file = plan_file(directory, artifact_name, version)
+        if artifact_name.startswith("ffbuild-plans-") and not file.is_file():
+            return None
         if not file.is_file() or file.stat().st_size > 8_000_000:
             raise ValueError("Missing or oversized ffbuild-plan.json")
         data = json.loads(file.read_text(encoding="utf-8"))
         if data.get("schema") != 3 or not isinstance(data.get("jobs"), list):
-            raise ValueError("Unsupported native ABI plan")
+            raise ValueError("Unsupported build plan")
         for row in data["jobs"]:
             if not isinstance(row, dict):
                 raise ValueError("Invalid planned FFmpeg build")
             version_name(row.get("yaml"))
-            if not all(row.get(k) for k in ("id", "abi_hash", "triplet", "package", "port")):
-                raise ValueError("Incomplete planned ABI identity")
+            if not all(row.get(k) for k in ("id", "triplet", "package", "port")) or not (row.get("recipe_hash") or row.get("abi_hash")):
+                raise ValueError("Incomplete planned recipe identity")
         if version and ((data.get("request") or {}).get("yaml") != version or
                         any(row["yaml"] != version for row in data["jobs"])):
             raise ValueError("Plan differs from requested version")
@@ -169,7 +176,8 @@ def analyze(run: dict, attempt: int, jobs: list[dict], artifacts: list[dict],
                         if step.get("conclusion") in ("failure", "timed_out")]
         entry = {
             "job_id": job["id"], "variant_id": plan_row["id"],
-            "triplet": plan_row["triplet"], "abi_hash": plan_row["abi_hash"],
+            "triplet": plan_row["triplet"],
+            **{key: plan_row[key] for key in ("recipe_hash", "abi_hash") if key in plan_row},
             "build_plan": {key: plan_row[key] for key in DIAGNOSTIC_PLAN_FIELDS if key in plan_row},
             "artifact": artifact if artifact in available else "",
             "failed_steps": failed_steps, "phase": phase,
@@ -182,25 +190,22 @@ def analyze(run: dict, attempt: int, jobs: list[dict], artifacts: list[dict],
         by_yaml[plan_row["yaml"]].append(entry)
     groups = []
     for yaml_name, units in sorted(by_yaml.items()):
-        # A single version receives one bounded diagnosis task. Different
-        # source diagnostics do not imply a common root cause. The Agent may
-        # propose a single scoped candidate or decline; all variants must pass.
-        # Missing evidence or explicit non-source failures remain fail closed.
-        fixable = all(unit["repairable"] for unit in units)
-        phases = {unit["phase"] for unit in units}
-        reasons = {unit["classification"] for unit in units}
-        signatures = {unit["signature"] for unit in units}
-        # The incident key represents the SET of observed diagnostics, not
-        # an assertion that they have one cause. Keep individual signatures.
-        signatures_match = len(signatures) == 1
+        # An independent runner/cache failure must not veto a real source
+        # failure in another variant. Retain all failures for the reviewer;
+        # only the diagnosed source failures determine repair eligibility.
+        candidates = [unit for unit in units if unit["repairable"]]
+        observed = candidates or units
+        phases = {unit["phase"] for unit in observed}
+        reasons = {unit["classification"] for unit in observed}
+        signatures = {unit["signature"] for unit in observed}
         signature = hashlib.sha256(
             (yaml_name + "\0" + "\0".join(sorted(signatures))).encode()).hexdigest()
         groups.append({
             "yaml": yaml_name,
             "phase": next(iter(phases)) if len(phases) == 1 else "mixed",
-            "classification": ("multiple_build_diagnostics" if fixable and not signatures_match else
+            "classification": ("multiple_build_diagnostics" if candidates and len(signatures) > 1 else
                                next(iter(reasons)) if len(reasons) == 1 else "mixed"),
-            "repairable": fixable and phases == {"build"},
+            "repairable": bool(candidates),
             "signature": signature,
             "jobs": units,
         })
@@ -318,19 +323,24 @@ def triage_run(run_id: int, attempt: int | None = None, *,
             plan = _plan_from_artifact(run_id, generation, artifacts, producer_artifact["created_at"], version=version)
             if not plan or not retry_plan_bound_to_run(plan.get("request") or {}, run, generation):
                 raise ValueError("Version plan differs from caller source")
-            # Use the actual nested job prefix, not another version's name,
-            # and retain this version's own non-worker diagnostics as well.
-            producer = next(j for n, _, history_jobs in attempt_history if n == generation
-                            for j in history_jobs if j.get("name", "").split(" / ")[-1] == f"plan-{version}")
-            prefix = producer["name"].removesuffix(f"plan-{version}")
-            if run.get("name") == "Build All" and not prefix:
-                raise ValueError("Missing version-local reusable workflow prefix")
-            jobs = [job for n, _, history_jobs in attempt_history if n == attempt
-                    for job in history_jobs if job.get("name", "").startswith(prefix)]
-            if direct:
+            if producer_artifact["name"].startswith("ffbuild-plans-"):
+                # All version plans share one producer. Exact matrix IDs
+                # select this version's jobs without another version scan.
+                jobs = [job for n, _, history_jobs in attempt_history if n == attempt
+                        for job in history_jobs if _matching_job(job, plan["jobs"])]
+                version_history = attempt_history
+            else:
+                producer = next(j for n, _, history_jobs in attempt_history if n == generation
+                                for j in history_jobs if j.get("name", "").split(" / ")[-1] == f"plan-{version}")
+                prefix = producer["name"].removesuffix(f"plan-{version}")
+                if run.get("name") == "Build All" and not prefix:
+                    raise ValueError("Missing version-local reusable workflow prefix")
+                jobs = [job for n, _, history_jobs in attempt_history if n == attempt
+                        for job in history_jobs if job.get("name", "").startswith(prefix)]
                 version_history = [(n, info, [job for job in history_jobs
                                                if job.get("name", "").startswith(prefix)])
                                    for n, info, history_jobs in attempt_history]
+            if direct:
                 effective = effective_workers(version_history, generation, plan["jobs"])
                 if len(effective) != len(plan["jobs"]) or any(
                         job.get("status") != "completed" for _, job in effective.values()):
@@ -370,9 +380,15 @@ def triage_run(run_id: int, attempt: int | None = None, *,
             if classify(job, "")[0] == "sdk":
                 sdk_artifact = f"sdk-consumer-a{attempt}-{matched['id']}"
                 if sdk_artifact in available and sdk_artifact not in sdk_samples:
-                    sdk_samples[sdk_artifact] = _sample_sdk(run_id, sdk_artifact)
+                    try:
+                        sdk_samples[sdk_artifact] = _sample_sdk(run_id, sdk_artifact)
+                    except (OSError, RuntimeError) as exc:
+                        print(f"Warning: consumer diagnostic unavailable: {sdk_artifact}: {exc}", flush=True)
             if artifact in available and artifact not in samples:
-                samples[artifact] = _sample_log(run_id, artifact)
+                try:
+                    samples[artifact] = _sample_log(run_id, artifact)
+                except (OSError, RuntimeError) as exc:
+                    print(f"Warning: build diagnostic unavailable: {artifact}: {exc}", flush=True)
     result = analyze(run, attempt, jobs, artifacts, plan, logs=samples, sdk_logs=sdk_samples)
     result["pr"] = ({"number": pr["number"], "head": pr["head"]["ref"],
                      "head_sha": pr["head"]["sha"], "author": pr["user"]["login"]}

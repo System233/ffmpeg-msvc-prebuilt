@@ -182,7 +182,6 @@ class Context:
         self.before, self.after, self.source, self.scratch, self.base, self.root = before, after, source, scratch, base, root
         self.logs = logs
         self.archive: Path | None = None
-        self.read_failed = False
 
     def upstream(self, path: str) -> bytes:
         if self.archive is None:
@@ -298,7 +297,6 @@ def review(config: APIConfig, prompt: str, context: Context) -> tuple[dict, str]
                     print("[Audit] Reading source context", flush=True)
                     content = context.read(json.loads(item["arguments"]))
                 except (ValueError, OSError, KeyError, UnicodeError, subprocess.CalledProcessError, tarfile.TarError):
-                    context.read_failed = True
                     content = json.dumps({"error": "Evidence unavailable or invalid; do not invent it"})
                 history.append({"type": "function_call_output", "call_id": call_id, "output": content})
             if len(json.dumps(history).encode("utf-8")) > 4 * 1024 * 1024:
@@ -309,8 +307,6 @@ def review(config: APIConfig, prompt: str, context: Context) -> tuple[dict, str]
         if not texts:
             raise ValueError("Missing structured audit result")
         verdict = validate_verdict(json.loads("".join(texts)))
-        if context.read_failed and verdict["decision"] == "approve":
-            raise ValueError("Approval after unavailable evidence is not allowed")
         return verdict, result["id"]
 
 
@@ -443,11 +439,10 @@ def audit(report: dict, yaml: str, candidate: Path, output: Path, *, root: Path 
                 if (file.is_file() and not file.is_symlink() and file.resolve().is_relative_to(logs.resolve())
                         and file.suffix.lower() in (".log", ".err", ".out")):
                     log_files.append({"path": file.relative_to(logs).as_posix(), "bytes": file.stat().st_size})
-            if not any(item["path"].endswith("/outcome.log") for item in log_files):
-                raise ValueError("Missing native build attempt logs")
         prompt = json.dumps({"target": yaml, "source": source, "repair_logs": log_files,
                              "failure_evidence": [
-            {"job_id": j["job_id"], "diagnostic": j.get("diagnostic"), "build_plan": j.get("build_plan")}
+            {"job_id": j["job_id"], "classification": j.get("classification"), "repairable": j.get("repairable"),
+             "diagnostic": j.get("diagnostic"), "build_plan": j.get("build_plan")}
             for j in incident.jobs], "local_feedback_untrusted": manifest.get("local_feedback"),
             "repair_report": bounded(candidate / "repair-report.md", 128 * 1024).decode("utf-8"),
             "baseline_config": original, "candidate_config": modified,

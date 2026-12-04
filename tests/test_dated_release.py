@@ -17,7 +17,7 @@ from compliance_fixture import make_compliance_fixture
 from ffbuild.identity import archive_name, record_release_tag, dated_variant_path, variant_name, audit_name
 from ffbuild.package import package_job
 from ffbuild.compliance import PUBLIC_COPYRIGHT, PUBLIC_SPDX
-from ffbuild.planner import plan_native
+from ffbuild.planner import plan_builds
 from ffbuild.publication import publish, _release_assets, _release_api
 from ffbuild.state import PublishedState
 from ffbuild import catalog
@@ -66,7 +66,7 @@ class DatedPublication(unittest.TestCase):
         self._verified_production_batch("workflow_dispatch", "Build All")
 
     def _verified_production_batch(self, event_name, workflow):
-        from ffbuild.native_abi import build_requests
+        from ffbuild.targets import build_requests
         from ffbuild import release_trigger
         day = "2026-11-25"
         commit = "a"*40
@@ -200,7 +200,7 @@ class DatedPublication(unittest.TestCase):
             register_release(data, [dict(prior, expected_variants=1)])
             unchanged = dict(old[0], release_date="2026-11-25")
             new = make_variant(root / "new", "2026-11-25", "arm64-windows", "static", b"new static")
-            result = plan_native({"schema": 3, "jobs": [unchanged, new[0]]},
+            result = plan_builds({"schema": 3, "jobs": [unchanged, new[0]]},
                                  state=PublishedState(directory=data))
             self.assertEqual([new[0]], result["jobs"])
             self.assertEqual(1, len(result["reuse"]))
@@ -242,7 +242,7 @@ class DatedPublication(unittest.TestCase):
             self.assertTrue(all("/ffmpeg-9.1-261125/" in a["url"] for a in catalog.release_assets(shard["releases"][0])))
             self.assertEqual("ffmpeg-9.1-261125", shard["releases"][0]["tag"])
             self.assertNotIn("revision", shard["releases"][0])
-            self.assertEqual([], plan_native({"schema": 3, "jobs": [unchanged, new[0]]},
+            self.assertEqual([], plan_builds({"schema": 3, "jobs": [unchanged, new[0]]},
                                             state=PublishedState(directory=data))["jobs"])
 
     def test_same_date_collision_rejected_before_upload(self):
@@ -660,7 +660,7 @@ class DatedPublication(unittest.TestCase):
             catalog.register_release(data,[dict(record,expected_variants=1)])
             state=PublishedState(directory=data)
             newer=dict(master[0],release_date="2026-11-26",expected_variants=1)
-            reused=plan_native({"schema":3,"jobs":[newer]},state=state)
+            reused=plan_builds({"schema":3,"jobs":[newer]},state=state)
             self.assertEqual([],reused["jobs"])
             self.assertTrue(reused["publication_required"])
             self.assertEqual("e"*64,reused["reuse"][0]["job"]["recipe_abi"])
@@ -710,7 +710,7 @@ class DatedPublication(unittest.TestCase):
             self.assertEqual(2, len(list(data.rglob("*.json"))))
             self.assertTrue(all(p.suffix == ".json" for p in data.rglob("*") if p.is_file()))
             audit.unlink()
-            self.assertEqual([], plan_native(scan, state=PublishedState(directory=data))["jobs"])
+            self.assertEqual([], plan_builds(scan, state=PublishedState(directory=data))["jobs"])
             from ffbuild.publication import _verify_distribution
             _verify_distribution(stored, output, reused=True)
             with self.assertRaisesRegex(ValueError, "Missing or invalid internal license audit"):
@@ -723,7 +723,7 @@ class DatedPublication(unittest.TestCase):
             shard["releases"][0]["variants"]["x64-windows-static-lgpl"]["format"] = 99
             catalog.write_json(location, shard)
             with self.assertRaisesRegex(ValueError, "Invalid catalog ABI or format"):
-                plan_native(scan, state=PublishedState(directory=data))
+                plan_builds(scan, state=PublishedState(directory=data))
 
     def test_public_copyright_reproduced_from_original_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -835,7 +835,7 @@ class DatedPublication(unittest.TestCase):
             register_release(data, [latest, dict(other, publication_date="2026-11-24")])
             scan = {"schema": 3, "jobs": [dict(old[0], release_date="2026-11-25"),
                                          dict(common[0], release_date="2026-11-25")]}
-            result = plan_native(scan, state=PublishedState(directory=data))
+            result = plan_builds(scan, state=PublishedState(directory=data))
             self.assertEqual([], result["jobs"])
             self.assertTrue(result["publication_required"])
             self.assertEqual(2, len(result["reuse"]))
@@ -852,7 +852,7 @@ class DatedPublication(unittest.TestCase):
                 self.assertEqual(["ffmpeg-9.1-261125"], publish(
                     artifacts_dir=root / "absent", data_dir=data, expected_plan=plan))
                 self.assertEqual(3, len(upload.call_args.args[1]))
-            current = plan_native(scan, state=PublishedState(directory=data))
+            current = plan_builds(scan, state=PublishedState(directory=data))
             self.assertFalse(current["publication_required"])
             self.assertEqual([], current["reuse"])
 

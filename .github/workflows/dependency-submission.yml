@@ -8,14 +8,19 @@ on:
       - ports/**
       - ffmpeg/**
       - triplets/**
-      - scripts/ffbuild/**
+      - scripts/ffbuild/port.py
+      - scripts/ffbuild/spec.py
+      - scripts/ffbuild/targets.py
+      - scripts/ffbuild/versions.py
+      - scripts/ffbuild/deps.py
+      - scripts/ffbuild/builder.py
       - scripts/ffvcpkg/**
       - requirements.txt
       - pyproject.toml
       - .github/actions/setup-vcpkg/**
       - .github/actions/vcpkg-bootstrap/**
       - .github/ci.env
-      - .github/workflows/build-release.yml
+      - .github/workflows/dependency-submission.yml
   schedule:
     - cron: '0 6 * * 1'
   workflow_dispatch:

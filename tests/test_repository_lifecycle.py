@@ -18,8 +18,8 @@ from ffbuild import catalog, publication, updates, run_artifacts
 from ffbuild.autoheal import pr_state, github
 from ffbuild.autoheal.scope import check_pr
 from ffbuild.identity import archive_name, variant_name, record_release_tag
-from ffbuild.native_abi import build_requests
-from ffbuild.planner import plan_native
+from ffbuild.targets import build_requests
+from ffbuild.planner import plan_builds
 from ffbuild.state import PublishedState
 from ffbuild.release_trigger import BOT
 
@@ -82,7 +82,7 @@ class CatalogLifecycle(unittest.TestCase):
         state=PublishedState(directory=self.root)
         latest=state.latest_release(r10[0])
         self.assertEqual("ffmpeg-8.1.3-261125R10", record_release_tag(latest["variants"][0]))
-        plan=plan_native({"schema":3,"jobs":r10},state=state)
+        plan=plan_builds({"schema":3,"jobs":r10},state=state)
         self.assertFalse(plan["publication_required"])
         self.assertEqual([],plan["jobs"])
 
@@ -216,6 +216,66 @@ class RetryLifecycle(unittest.TestCase):
             self.assertIsNone(run_artifacts.plan_artifact(1, 2, artifacts, expected=1, version="8.1.3"))
             history.append((3, {}, [plan("9.1", "failure")]))
             self.assertIsNone(run_artifacts.plan_artifact(1, 3, artifacts, version="9.1"))
+
+
+    def test_shared_plan_artifact_recovers_only_selected_version_and_latest_workers(self):
+        from ffbuild.autoheal.triage import _plan_from_artifact, production_request
+        import shutil
+        from ffbuild.recipe_plan import make_version_plan, write
+        from ffbuild.recipe import overlay_identity
+        from ffbuild.targets import select_targets
+        from ffbuild.state import PublishedState
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = root / "shared"
+            requests = {}
+            histories = [[], []]
+            artifacts = [{"name": "ffbuild-plans-a1", "created_at": "2026-12-01T01:00:00Z"}]
+            started = "2026-12-01T00:00:00Z"
+            histories[0].append({"name": "plan", "conclusion": "success", "started_at": started})
+            for version in ("8.1.3", "9.1"):
+                request = {"yaml": version, "date": "2026-12-01", "repository_commit": SHA,
+                           "production": True, "plan_attempt": 1}
+                plan, _ = make_version_plan(version, request=request, targets=select_targets(arch="x64-windows"),
+                    state=PublishedState(directory=root / "data"), force=True,
+                    destination=artifact, overlays=overlay_identity())
+                requests[version] = plan
+                write(artifact / "versions" / version / "ffbuild-plan.json", plan)
+                for index, row in enumerate(plan["jobs"]):
+                    # Retry one worker, keeping earlier successful siblings.
+                    attempt = 2 if index == 0 and version == "8.1.3" else 1
+                    job = {"name": f"build-{version} / build / ffbuild-{row['id']}",
+                           "conclusion": "success", "started_at": started}
+                    if attempt == 2:
+                        histories[0].append(dict(job, conclusion="failure"))
+                    histories[attempt-1].append(job)
+                    name = f"{row['id']}-a{attempt}"
+                    artifacts.append({"name": name, "created_at": "2026-12-01T01:00:00Z"})
+                    folder = root / name
+                    folder.mkdir()
+                    (folder / (row["id"]+".var.yaml")).write_text("fixture", encoding="utf-8")
+            history = [(i+1, {}, jobs) for i,jobs in enumerate(histories)]
+            def download(run_id, name, dest):
+                shutil.copytree(artifact if name == "ffbuild-plans-a1" else root/name, dest, dirs_exist_ok=True)
+            with patch.object(run_artifacts,"attempts",side_effect=lambda *a: iter(history)), \
+                 patch.object(github,"repository",return_value=REPO), \
+                 patch.object(github,"collection",return_value=artifacts), \
+                 patch.object(github,"download_artifact",side_effect=download), \
+                 patch.dict(os.environ, {"GITHUB_RUN_ID":"1","GITHUB_RUN_ATTEMPT":"2","GITHUB_SHA":SHA}):
+                chosen = run_artifacts.plan_artifact(1, 2, artifacts, version="8.1.3", expected=1)
+                self.assertEqual("ffbuild-plans-a1", chosen[1]["name"])
+                plan = _plan_from_artifact(1, 1, artifacts, started, version="8.1.3")
+                self.assertEqual(requests["8.1.3"], plan)
+                self.assertEqual(plan["request"], production_request(
+                    {"name":"Build All", "head_branch":"main", "head_sha":SHA, "event":"push"}, plan))
+                run_artifacts.collect_release(1, root/"collected", root/"plan.json", "8.1.3")
+                self.assertEqual(requests["8.1.3"],json.loads((root/"plan.json").read_text()))
+                self.assertEqual({r["id"]+".var.yaml" for r in plan["jobs"]},
+                                 {f.name for f in (root/"collected").iterdir()})
+                # New global Plan invalidates the previous generation.
+                history.append((3,{},[{"name":"plan","conclusion":"success","started_at":started}]))
+                artifacts.append({"name":"ffbuild-plans-a3","created_at":"2026-12-01T01:00:00Z"})
+                self.assertIsNone(run_artifacts.plan_artifact(1,3,artifacts,version="8.1.3",expected=1))
 
 
 class DuplicateLifecycle(unittest.TestCase):

@@ -22,17 +22,8 @@ TRIPLETS = tuple(sorted(PE_MACHINE))
 LICENSE_PROFILES = ("lgpl", "gpl", "nonfree")
 
 
-def verification_source_root() -> Path:
-    """Location reserved for the failed-source data in independent Verify."""
-    if os.environ.get("GITHUB_JOB") == "verify" and os.environ.get("GITHUB_ACTIONS") == "true":
-        return Path(os.environ["FFBUILD_REPAIR_DIR"]).resolve() / "candidate-source"
-    return ROOT
-
-
 def source_root() -> Path:
-    """Before preparation, inspection uses the trusted checkout."""
-    candidate = verification_source_root()
-    return candidate if candidate.is_dir() else ROOT
+    return ROOT
 
 
 def versions() -> list[str]:

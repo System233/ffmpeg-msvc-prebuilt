@@ -149,7 +149,7 @@ def package_job(package: Path, job: dict, output: Path,
                 source_tree: Path | None = None) -> Path:
     """Validate an already-built vcpkg package against its planned feature set."""
     port = job.get("port", "ffmpeg")
-    if not job.get("abi_hash") or not job.get("release_date"):
+    if not (job.get("recipe_hash") or job.get("abi_hash")) or not job.get("release_date"):
         raise ValueError("Native dated Build Plan is required")
     if port != "ffmpeg":
         raise ValueError("Expected the stable ffmpeg package identity")
@@ -157,7 +157,13 @@ def package_job(package: Path, job: dict, output: Path,
     date_suffix(job["release_date"])
     if job["yaml"] == "master" and not re.fullmatch(r"[0-9a-f]{40}", job.get("source_ref", "")):
         raise ValueError("Master requires the full pinned upstream commit")
-    _verify_native_package_abi(package, port, job["abi_hash"])
+    job = dict(job)
+    if "recipe_hash" in job:
+        abi_input = package / "share" / port / "vcpkg_abi_info.txt"
+        if abi_input.is_file():
+            job["abi_hash"] = hashlib.sha256(abi_input.read_bytes()).hexdigest()
+    else:
+        _verify_native_package_abi(package, port, job["abi_hash"])
     control_version, revision, features, deps = _read_control(package)
     linkage = _layout(package)
     actual_license = ("nonfree" if "license-nonfree" in features
@@ -174,7 +180,7 @@ def package_job(package: Path, job: dict, output: Path,
     if job["yaml"] != "master" and job["yaml"] != control_version:
         raise ValueError(f"Unexpected FFmpeg upstream version: {control_version}")
     identifier = variant_name(job["version"], 0, job["triplet"],
-                              linkage, actual_license, abi_hash=job["abi_hash"])
+                              linkage, actual_license, **({"recipe_hash": job["recipe_hash"]} if "recipe_hash" in job else {"abi_hash": job["abi_hash"]}))
     if identifier != job["id"]:
         raise ValueError("Build Plan variant identity mismatch")
     if installed_root is None or source_tree is None:
@@ -230,8 +236,11 @@ def package_job(package: Path, job: dict, output: Path,
         "assets": assets, "features": sorted(actual_features), "dependencies": sorted(deps),
     }
     record.update({"release_date": job["release_date"], "channel": "master" if job["yaml"] == "master" else "release",
-                   "port": port, "abi_hash": job["abi_hash"],
+                   "port": port,
                    "expected_variants": job.get("expected_variants", 0)})
+    for key in ("recipe_hash", "abi_hash"):
+        if key in job:
+            record[key] = job[key]
     if job["yaml"] == "master":
         record["source_commit"] = job["source_ref"]
         if "recipe_abi" in job:

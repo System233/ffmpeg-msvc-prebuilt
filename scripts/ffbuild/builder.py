@@ -52,61 +52,35 @@ def patch_arm_sdk() -> None:
 
 
 def submit_dependencies(*, vcpkg_root: Path, triplet: str | None = None) -> None:
-    """Request the native vcpkg dependency graph for GitHub submission."""
-    from .seed import seed_identity
+    """Submit dependency declarations using vcpkg's native manifest graph."""
     from .versions import generate_ports
     from .targets import configured_triplets
+    from .deps import dependency_port_profiles
     triplets = (triplet,) if triplet is not None else configured_triplets()
     if not set(triplets) <= set(configured_triplets()):
         raise ValueError("Dependency submission Triplet is not configured")
     executable = vcpkg_root / ("vcpkg.exe" if os.name == "nt" else "vcpkg")
     if not executable.is_file():
         raise FileNotFoundError(executable)
-    if "arm-windows" in triplets:
-        patch_arm_sdk()
-    generate_ports()
-    for target in triplets:
-        _, plan = seed_identity(triplet=target, binary=executable)
-        _submit_dependency_plan(vcpkg_root, executable, target, plan)
-
-
-def _submit_dependency_plan(vcpkg_root: Path, executable: Path, triplet: str, plan: dict) -> None:
-    from .native_abi import read_nuget_abis
+    port, = generate_ports(["deps"])
+    manifest = json.loads((port / "vcpkg.json").read_text(encoding="utf-8"))
+    profiles = dependency_port_profiles(port)
     env = os.environ.copy()
     env.pop("GITHUB_SERVER_URL", None)
     env.update({"VCPKG_FEATURE_FLAGS": "dependencygraph",
                 "VCPKG_OVERLAY_PORTS": str(ROOT / "ports"),
                 "VCPKG_OVERLAY_TRIPLETS": str(ROOT / "triplets"),
                 "VCPKG_ROOT": str(vcpkg_root)})
-    # vcpkg's native dependency submission is manifest-only. Use a temporary
-    # consumer project per compatible batch, NOT a generated cache Port.
-    for index, batch in enumerate(plan["batches"]):
-        dependencies = []
-        for spec in sorted(batch["specs"].values()):
-            name, features, arch = re.fullmatch(r"([a-z0-9-]+)\[([a-z0-9,-]+)\]:([a-z0-9-]+)", spec).groups()
-            dep = {"name": name, "default-features": False}
-            if arch != triplet:
-                dep["host"] = True
-            selected = sorted(set(features.split(",")) - {"core"})
-            if selected:
-                dep["features"] = selected
-            dependencies.append(dep)
-        with tempfile.TemporaryDirectory(prefix="ffbuild-dependency-submission-") as scratch:
-            project = Path(scratch)
-            (project / "vcpkg.json").write_text(json.dumps({"dependencies": dependencies}), encoding="utf-8")
-            # Use the same pinned built-in registry as classic-mode Seed
-            # installs. Importing a separate manifest registry baseline would
-            # silently select different ports (and can require a network fetch).
-            env["GITHUB_WORKFLOW"] = f"Dependency Submission ({triplet}, batch {index + 1})"
-            args = ["install", f"--triplet={triplet}", "--dry-run",
-                    f"--x-manifest-root={project}", f"--x-install-root={project / 'installed'}"]
-            output = project / "packages.config"
-            # Validate manifest mode against the classic native plan before
-            # enabling GitHub submission. No network submission during probe.
-            subprocess.run(vcpkg_command([*args, f"--x-write-nuget-packages-config={output}"],
-                                          binary=executable, env=dict(env, VCPKG_FEATURE_FLAGS="")), cwd=project,
-                           env=environment(dict(env, VCPKG_FEATURE_FLAGS="")), check=True)
-            if read_nuget_abis(output) != batch["abis"]:
-                raise RuntimeError("Dependency submission graph differs from native Seed plan")
-            subprocess.run(vcpkg_command(args, binary=executable, env=env), cwd=project,
-                           env=environment(env), check=True)
+    for target in triplets:
+        if target == "arm-windows":
+            patch_arm_sdk()
+        for feature in profiles[target]:
+            with tempfile.TemporaryDirectory(prefix="ffbuild-dependency-submission-") as scratch:
+                project = Path(scratch)
+                (project / "vcpkg.json").write_text(json.dumps({
+                    "dependencies": manifest["features"][feature]["dependencies"]}), encoding="utf-8")
+                env["GITHUB_WORKFLOW"] = f"Dependency Submission ({feature})"
+                args = ["install", f"--triplet={target}", "--dry-run",
+                        f"--x-manifest-root={project}", f"--x-install-root={project / 'installed'}"]
+                subprocess.run(vcpkg_command(args, binary=executable, env=env), cwd=project,
+                               env=environment(env), check=True)

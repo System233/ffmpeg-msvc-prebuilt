@@ -21,7 +21,7 @@ Build Release invokes Auto-Heal for its own failed production version, without
 waiting for sibling versions. Automatic version PRs trigger it after Validate
 completes. Manual dispatch identifies a completed run and version. Human/fork
 PRs and failures in shared planning, downloads, Seed, runner infrastructure,
-packaging or publication do not enter source repair.
+packaging or publication do not enter source repair on their own. A separately diagnosed source failure in another variant is still eligible; retain all other failures in the report, and require every variant to pass normal PR CI.
 
 New-version proposals first run ordinary PR CI. If compilation fails, Repair
 updates that existing proposal; no new PR containing the same broken version
@@ -86,7 +86,7 @@ Download the attempt-specific artifacts:
 
 - autoheal-triage: original failed run, target and diagnostic references.
 - autoheal-proposal: repair.patch, manifest.json and repair-report.md.
-- autoheal-repair-log: progress.log and per-attempt native build/helper logs.
+- autoheal-repair-log: progress.log and per-attempt native build/helper snapshots; diagnostic only. Missing log uploads or individual context reads do not automatically reject a candidate; the auditor must assess whether the remaining evidence is sufficient.
 - autoheal-audit: audit.json and audit-report.md; retained for 30 days.
 
 Source build logs remain in the original run. A failed explanatory comment

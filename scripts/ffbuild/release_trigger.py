@@ -99,10 +99,44 @@ def pr_gate(payload: dict, repo: str) -> dict:
     return {"version": version}
 
 
+def prior_source_pins(environ: dict[str, str]) -> dict[str, dict]:
+    attempt = int(environ.get("GITHUB_RUN_ATTEMPT") or "1")
+    if attempt <= 1:
+        return {}
+    from .autoheal import github
+    import tempfile
+    run_id = int(environ["GITHUB_RUN_ID"])
+    artifacts = github.collection(f"repos/{github.repository()}/actions/runs/{run_id}/artifacts", "artifacts")
+    candidates = [(int(m[1]), a) for a in artifacts
+                  if (m := re.fullmatch(r"ffbuild-plans-a([1-9]\d*)", a.get("name", ""))) and int(m[1]) < attempt]
+    if not candidates:
+        return {}
+    _, artifact = max(candidates, key=lambda item: item[0])
+    if artifact.get("expired"):
+        raise ValueError("Previous plan expired; start a new explicit build")
+    result = {}
+    with tempfile.TemporaryDirectory(prefix="ffbuild-source-") as tmp:
+        directory = Path(tmp)
+        github.download_artifact(run_id, artifact["name"], directory)
+        for file in (directory / "versions").glob("*/ffbuild-source.json"):
+            prior = json.loads(file.read_text(encoding="utf-8"))
+            name = version_name(file.parent.name)
+            if prior.get("repository_commit") != environ.get("GITHUB_SHA") or prior.get("version") != name or prior.get("production") != "true":
+                raise ValueError("Prior source pin differs from dispatch request")
+            date_suffix(prior["date"])
+            if name == "master":
+                snapshot({k: prior[k] for k in ("ref", "commit", "sha512")})
+            result[name] = prior
+    return result
+
+
 def prior_source_pin(environ: dict[str, str], version: str) -> dict | None:
     attempt = int(environ.get("GITHUB_RUN_ATTEMPT") or "1")
     if attempt <= 1:
         return None
+    modern = prior_source_pins(environ)
+    if modern:
+        return modern.get(version)
     from .autoheal import github
     import tempfile
     run_id = int(environ["GITHUB_RUN_ID"])
@@ -290,7 +324,7 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
         if environ.get("GITHUB_EVENT_NAME") == "pull_request":
             pin = master_pr_pin(payload["pull_request"])
         elif automatic:
-            # The native planning Runner compares recipe ABIs first.
+            # Offline planning compares the repository recipe first.
             pin = {"ref": "", "commit": "", "sha512": ""}
         else:
             from .master import master_metadata

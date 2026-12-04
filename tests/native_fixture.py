@@ -2,8 +2,8 @@
 import hashlib
 import json
 from ffbuild.identity import variant_name, archive_name
-from ffbuild.native_abi import build_requests
-from ffbuild.planner import plan_native
+from ffbuild.targets import build_requests
+from ffbuild.planner import plan_builds
 
 def scan_fixture(**kwargs):
     kwargs.setdefault("release_date", "2026-11-25")
@@ -15,7 +15,7 @@ def scan_fixture(**kwargs):
     return {"schema": 3, "jobs": jobs, "blocked": blocked}
 
 def plan_fixture(*, state, force=False, **kwargs):
-    return plan_native(scan_fixture(**kwargs), state=state, force=force)
+    return plan_builds(scan_fixture(**kwargs), state=state, force=force)
 
 def install_abi(package, job, content=b"native ABI"):
     path = package / "share/ffmpeg/vcpkg_abi_info.txt"

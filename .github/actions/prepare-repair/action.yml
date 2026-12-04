@@ -1,5 +1,5 @@
 name: Prepare native repair environment
-description: Bind the original source, restore exact native ABI dependencies and verify preparation
+description: Bind the original source, restore dependency caches and prepare the pinned source
 inputs:
   target:
     description: Authenticated failed FFmpeg version
@@ -36,61 +36,39 @@ runs:
         path: ${{ inputs.downloads-dir }}
         key: ${{ steps.source.outputs.download_key }}
         restore-keys: ${{ steps.source.outputs.download_prefix }}
-    - name: Resolve repair cache plan
-      id: cache-plan
-      shell: pwsh
-      env:
-        REPAIR_TRIPLETS: ${{ steps.source.outputs.triplets }}
-      run: python -m ffbuild.ci repair-cache-plan --triplets-env REPAIR_TRIPLETS
     - name: Restore native dependency cache 1
-      if: fromJSON(steps.cache-plan.outputs.seeds)[0] != null
+      if: fromJSON(steps.source.outputs.seeds)[0] != null
       uses: actions/cache/restore@v5
       with:
         path: ${{ inputs.cache-dir }}
-        key: ${{ fromJSON(steps.cache-plan.outputs.seeds)[0].key }}-restore
+        key: ${{ fromJSON(steps.source.outputs.seeds)[0].key }}
         restore-keys: |
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[0].key }}-repair-
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[0].key }}
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[0].previous_key }}
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[0].prefix }}
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[0].previous_prefix }}
+          ${{ fromJSON(steps.source.outputs.seeds)[0].prefix }}
     - name: Restore native dependency cache 2
-      if: fromJSON(steps.cache-plan.outputs.seeds)[1] != null
+      if: fromJSON(steps.source.outputs.seeds)[1] != null
       uses: actions/cache/restore@v5
       with:
         path: ${{ inputs.cache-dir }}
-        key: ${{ fromJSON(steps.cache-plan.outputs.seeds)[1].key }}-restore
+        key: ${{ fromJSON(steps.source.outputs.seeds)[1].key }}
         restore-keys: |
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[1].key }}-repair-
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[1].key }}
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[1].previous_key }}
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[1].prefix }}
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[1].previous_prefix }}
+          ${{ fromJSON(steps.source.outputs.seeds)[1].prefix }}
     - name: Restore native dependency cache 3
-      if: fromJSON(steps.cache-plan.outputs.seeds)[2] != null
+      if: fromJSON(steps.source.outputs.seeds)[2] != null
       uses: actions/cache/restore@v5
       with:
         path: ${{ inputs.cache-dir }}
-        key: ${{ fromJSON(steps.cache-plan.outputs.seeds)[2].key }}-restore
+        key: ${{ fromJSON(steps.source.outputs.seeds)[2].key }}
         restore-keys: |
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[2].key }}-repair-
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[2].key }}
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[2].previous_key }}
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[2].prefix }}
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[2].previous_prefix }}
+          ${{ fromJSON(steps.source.outputs.seeds)[2].prefix }}
     - name: Restore native dependency cache 4
-      if: fromJSON(steps.cache-plan.outputs.seeds)[3] != null
+      if: fromJSON(steps.source.outputs.seeds)[3] != null
       uses: actions/cache/restore@v5
       with:
         path: ${{ inputs.cache-dir }}
-        key: ${{ fromJSON(steps.cache-plan.outputs.seeds)[3].key }}-restore
+        key: ${{ fromJSON(steps.source.outputs.seeds)[3].key }}
         restore-keys: |
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[3].key }}-repair-
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[3].key }}
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[3].previous_key }}
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[3].prefix }}
-          ${{ fromJSON(steps.cache-plan.outputs.seeds)[3].previous_prefix }}
-    - name: Prepare MSVC and verify exact dependency cache coverage
+          ${{ fromJSON(steps.source.outputs.seeds)[3].prefix }}
+    - name: Prepare MSVC and pinned source
       env:
         FFBUILD_REPAIR_TARGET: ${{ inputs.target }}
         FFBUILD_REPAIR_BASE: ${{ steps.source.outputs.base }}
