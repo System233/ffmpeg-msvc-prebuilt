@@ -20,7 +20,7 @@ from ..sdk_validation import (_sdk_modules, expected_modules, tester_targets,
 from ..native_platform import (PE_MACHINE as _MACHINE, NATIVE_RUNTIME_TRIPLETS as _NATIVE_RUNTIME,
                                pe_machine, coff_archive_machines, can_execute)
 from ..process import PRIVATE_RUNNER_ENV as _PRIVATE_RUNNER_ENV
-from ..versions import GENERATED_PORTS, ROOT, TRIPLETS, config, generate_ports, source_root
+from ..versions import ROOT, TRIPLETS, config, generate_ports, source_root
 from .models import version_name
 from .scope import check_worktree
 
@@ -45,10 +45,24 @@ def context() -> dict:
     if hashlib.sha256(raw).hexdigest() != bindings()["context_sha256"]:
         raise ValueError("Prepared repair context was modified")
     data = json.loads(raw)
-    if (data["target_yaml"] != os.environ["FFBUILD_REPAIR_TARGET"]
-            or data["base_sha"] != os.environ["FFBUILD_REPAIR_BASE"]):
+    if (data["base_sha"] != os.environ["FFBUILD_REPAIR_BASE"]
+            or not isinstance(data.get("targets"),dict) or not data["targets"]):
         raise ValueError("Repair context is not bound to the supervisor")
+    from .models import commit_sha
+    commit_sha(data["base_sha"])
+    for version, target in data["targets"].items():
+        if (version_name(version) != target["target_yaml"] or target["base_sha"] != data["base_sha"]
+                or type(target["allow_new"]) is not bool
+                or not target["triplets"] or not set(target["triplets"]) <= set(TRIPLETS)):
+            raise ValueError("Invalid prepared target context")
     return data
+
+
+def target_context(version: str, data: dict) -> dict:
+    version = version_name(version)
+    if version not in data["targets"]:
+        raise ValueError("Version is not authorized for this repair")
+    return data["targets"][version]
 
 
 def runtime_dir() -> Path:
@@ -102,16 +116,17 @@ def contract(port: Path) -> dict:
             "policy": (port / "policy.cmake").read_text(encoding="utf-8")}
 
 
-def prepare_port(data: dict) -> Path:
-    check_worktree(data["target_yaml"], data["base_sha"], source_root(), allow_empty=True)
+def prepare_port(data: dict, workspace: dict) -> Path:
+    check_worktree({v:t["allow_new"] for v,t in workspace["targets"].items()}, workspace["base_sha"], source_root(), allow_empty=True)
     master = ({key: data["source_snapshot"][key] for key in ("ref", "commit", "sha512")}
               if data["target_yaml"] == "master" else None)
-    port = generate_ports([data["target_yaml"]], master=master)[0]
+    port = generate_ports([data["target_yaml"]], master=master,
+                          output=runtime_dir()/"ports")[0]
     raw = (runtime_dir() / "contract.json").read_bytes()
     if hashlib.sha256(raw).hexdigest() != bindings()["contract_sha256"]:
         raise ValueError("Prepared dependency contract was modified")
     original = json.loads(raw)
-    if contract(port) != original:
+    if contract(port) != original[data["target_yaml"]]:
         raise ValueError("Candidate changed the baseline dependency/feature/license contract")
     return port
 
@@ -134,18 +149,19 @@ def prefetch_source(data: dict) -> None:
     try:
         _run(vcpkg_command(["x-download", str(archive), digest,
                             f"--url=https://github.com/ffmpeg/ffmpeg/archive/{ref}.tar.gz"], env=os.environ),
-             env=dict(os.environ), log=runtime_dir() / "source-download.log")
+             env=dict(os.environ), log=runtime_dir() / "sources" / (data["target_yaml"] + ".log"))
     except (OSError, BuildFailure) as exc:
         raise EnvironmentFailure("Pinned FFmpeg source could not be prepared") from exc
 
 
-def preflight(data: dict) -> None:
+def preflight(workspace: dict) -> None:
     """Bind the source and toolchain; native install resolves actual dependencies."""
     ready = runtime_dir() / "ready.json"
     ready.unlink(missing_ok=True)
-    prepare_port(data)
-    prefetch_source(data)
-    if "arm-windows" in data["triplets"]:
+    for data in workspace["targets"].values():
+        prepare_port(data, workspace)
+        prefetch_source(data)
+    if any("arm-windows" in data["triplets"] for data in workspace["targets"].values()):
         from ..builder import patch_arm_sdk
         patch_arm_sdk()
     ready.write_text(json.dumps(bindings()), encoding="utf-8")
@@ -177,19 +193,31 @@ def _remove(path: Path) -> None:
         shutil.rmtree(path)
 
 
-def _layout_paths() -> tuple[Path, Path, Path]:
-    root = runtime_dir()
+def target_dir(version: str, spec: str) -> Path:
+    """Separate every fixed-name native package by version and target."""
+    version = version_name(version)
+    target = parse_spec(spec)
+    return runtime_dir()/"targets"/version/target.triplet/"-".join(target.roots)
+
+
+def job_dir(job: dict) -> Path:
+    return target_dir(job["yaml"], spec_string(job["package"], job["triplet"]))
+
+
+def _layout_paths(job: dict) -> tuple[Path, Path, Path]:
+    root = job_dir(job)
     return root / "installed", root / "buildtrees", root / "packages"
 
 
-def _native_paths() -> list[str]:
-    installed, buildtrees, packages = _layout_paths()
+def _native_paths(job: dict) -> list[str]:
+    installed, buildtrees, packages = _layout_paths(job)
     return [f"--x-install-root={installed}", f"--x-buildtrees-root={buildtrees}",
             f"--x-packages-root={packages}"]
 
 
-def _remove_targets(triplet: str, env: dict, ports: tuple[str, ...] = ("ffmpeg-tester", "ffmpeg")) -> None:
-    installed, _, _ = _layout_paths()
+def _remove_targets(job: dict, env: dict, ports: tuple[str, ...] = ("ffmpeg-tester", "ffmpeg")) -> None:
+    triplet = job["triplet"]
+    installed, _, _ = _layout_paths(job)
     status = installed / "vcpkg" / "status"
     if not status.is_file():
         return
@@ -200,12 +228,12 @@ def _remove_targets(triplet: str, env: dict, ports: tuple[str, ...] = ("ffmpeg-t
                and "Status: install ok installed" in entry for entry in text.split("\n\n")):
             targets.append(f"{port}:{triplet}")
     if targets:
-        _run(vcpkg_command(["remove", *targets, "--recurse", f"--overlay-triplets={ROOT / 'triplets'}", *_native_paths()], env=env),
-             env=env, log=runtime_dir() / "remove.log")
+        _run(vcpkg_command(["remove", *targets, "--recurse", f"--overlay-triplets={ROOT / 'triplets'}", *_native_paths(job)], env=env),
+             env=env, log=job_dir(job) / "remove.log")
 
 
 def verify_outputs(job: dict) -> dict:
-    installed, buildtrees, packages = _layout_paths()
+    installed, buildtrees, packages = _layout_paths(job)
     triplet = job["triplet"]
     package = packages / f"ffmpeg_{triplet}"
     _, _, features, _ = _read_control(package)
@@ -253,7 +281,7 @@ def verify_outputs(job: dict) -> dict:
         def isolated(bin_dir: Path) -> dict:
             return {k: v for k, v in _runtime_env(bin_dir).items()
                     if k.upper() not in _PRIVATE_RUNNER_ENV}
-        smoke = runtime_dir() / "smoke"
+        smoke = job_dir(job) / "smoke"
         _remove(smoke)
         smoke.mkdir(parents=True)
         count = 0
@@ -301,37 +329,45 @@ def verify_outputs(job: dict) -> dict:
 
 def candidate_tree(data: dict) -> str:
     root = source_root()
-    paths = check_worktree(data["target_yaml"], data["base_sha"], root, allow_empty=True)
+    paths = check_worktree({v:t["allow_new"] for v,t in data["targets"].items()}, data["base_sha"], root, allow_empty=True)
     if paths:
         subprocess.run(["git", "add", "--", *paths], cwd=root, check=True)
     return subprocess.check_output(["git", "write-tree"], cwd=root, text=True).strip()
 
 
-def build(value: str, *, clean: bool = False) -> dict:
-    data = context()
+def feedback_identity(job: dict, port: Path) -> str:
+    """Bind local native output to the exact pinned recipe and selected target."""
+    from ..recipe import digest, tree_hash, overlay_identity, triplet_identity, validation_identity
+    return digest({"port":tree_hash(port), "job":job,
+                   "overlays":overlay_identity(), "triplet":triplet_identity(job["triplet"]),
+                   "validation":validation_identity()})
+
+
+def build(version: str, value: str, *, clean: bool = False) -> dict:
+    workspace = context()
+    data = target_context(version, workspace)
     job = job_for(value, data)
-    port = prepare_port(data)
-    tree = candidate_tree(data)
+    port = prepare_port(data, workspace)
+    tree = candidate_tree(workspace)
+    identity = feedback_identity(job, port)
     triplet = job["triplet"]
     env = build_env(triplet)
-    installed, buildtrees, packages = _layout_paths()
-    root = runtime_dir()
-    state = root / "active-spec.txt"
-    current = spec_string(job["package"], triplet)
+    installed, buildtrees, packages = _layout_paths(job)
+    root = job_dir(job)
+    root.mkdir(parents=True, exist_ok=True)
     (root / "last-result.json").unlink(missing_ok=True)
-    if clean or not state.is_file() or state.read_text(encoding="utf-8") != current:
+    if clean:
         for path in (installed, buildtrees, packages):
             _remove(path)
     else:
-        _remove_targets(triplet, env)
+        _remove_targets(job, env)
     for name in ("ffmpeg", "ffmpeg-tester"):
         _remove(buildtrees / name)
         _remove(packages / f"{name}_{triplet}")
-    state.write_text(current, encoding="utf-8")
     log = root / "build.log"
     error = None
     try:
-        install_target(job, port=port, paths=_native_paths(), env=env,
+        install_target(job, port=port, paths=_native_paths(job), env=env,
                        run=lambda args: _run(args, env=env, log=log))
     except BuildFailure as exc:
         error = exc
@@ -342,49 +378,53 @@ def build(value: str, *, clean: bool = False) -> dict:
             raise EnvironmentFailure(str(error))
         raise error
     result = verify_outputs(job)
-    if candidate_tree(data) != tree:
+    if candidate_tree(workspace) != tree:
         raise BuildFailure("Candidate changed during the local build")
-    result["tree"] = tree
+    result.update(tree=tree, yaml=version, recipe_identity=identity)
     (root / "last-result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
 
 
-def test(value: str, *, rebuild_tester: bool = True) -> dict:
-    """Re-run consumer tests (or smoke only) on the exact active candidate."""
-    data = context()
+def test(version: str, value: str, *, rebuild_tester: bool = True) -> dict:
+    """Re-run consumer tests (or smoke only) on the exact selected target."""
+    workspace = context()
+    data = target_context(version, workspace)
     job = job_for(value, data)
-    port = prepare_port(data)
+    port = prepare_port(data, workspace)
     triplet = job["triplet"]
-    current = spec_string(job["package"], triplet)
-    root = runtime_dir()
+    root = job_dir(job)
     previous = root / "last-result.json"
-    tree = candidate_tree(data)
-    if not previous.is_file() or json.loads(previous.read_text(encoding="utf-8")).get("tree") != tree:
+    tree = candidate_tree(workspace)
+    identity = feedback_identity(job, port)
+    if not previous.is_file():
+        raise BuildFailure("Build the selected version and target before testing it")
+    prior = json.loads(previous.read_text(encoding="utf-8"))
+    if (prior.get("yaml") != version or prior.get("recipe_identity") != identity
+            or prior.get("spec") != spec_string(job["package"], triplet)
+            or any(prior.get(k) != "passed" for k in
+                   ("ffmpeg_build","consumer_compile_link","binary_inspection"))):
         raise BuildFailure("Build the current candidate before testing it")
-    state = root / "active-spec.txt"
-    if not state.is_file() or state.read_text(encoding="utf-8") != current:
-        raise BuildFailure("Build the selected variant first")
     previous.unlink(missing_ok=True)
-    installed, buildtrees, packages = _layout_paths()
+    installed, buildtrees, packages = _layout_paths(job)
     if rebuild_tester:
         env = build_env(triplet)
-        _remove_targets(triplet, env, ("ffmpeg-tester",))
+        _remove_targets(job, env, ("ffmpeg-tester",))
         _remove(buildtrees / "ffmpeg-tester")
         _remove(packages / f"ffmpeg-tester_{triplet}")
-        install_target(job, port=port, paths=_native_paths(), env=env,
+        install_target(job, port=port, paths=_native_paths(job), env=env,
                        run=lambda args: _run(args, env=env, log=root / "tester.log"))
     result = verify_outputs(job)
-    if candidate_tree(data) != tree:
+    if candidate_tree(workspace) != tree:
         raise BuildFailure("Candidate changed during local testing")
-    result["tree"] = tree
+    result.update(tree=tree, yaml=version, recipe_identity=identity)
     (root / "last-result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
 
 
-def record_feedback(action: str, spec: str, operation) -> dict:
+def record_feedback(action: str, version: str, spec: str, operation) -> dict:
     """Keep diagnostic snapshots without changing the native operation result."""
     from .repair import redact
-    outcome = {"action": action, "spec": spec, "status": "interrupted"}
+    outcome = {"action": action, "yaml": version, "spec": spec, "status": "interrupted"}
     try:
         result = operation()
         outcome.update(status="passed", result=result)
@@ -394,8 +434,8 @@ def record_feedback(action: str, spec: str, operation) -> dict:
         raise
     finally:
         try:
-            root = runtime_dir()
-            logs = root / "pi" / "build-logs"
+            root = target_dir(version, spec)
+            logs = runtime_dir() / "pi" / "build-logs"
             logs.mkdir(parents=True, exist_ok=True)
             folder = Path(tempfile.mkdtemp(prefix=f"{time.time_ns()}-{action}-", dir=logs))
             (folder / "outcome.log").write_text(redact(json.dumps(outcome, indent=2)), encoding="utf-8")
@@ -411,14 +451,50 @@ def record_feedback(action: str, spec: str, operation) -> dict:
                 with path.open(encoding="utf-8", errors="replace") as source, dest.open("w", encoding="utf-8") as stream:
                     for line in source:
                         stream.write(redact(line))
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             print("[Build feedback] Warning: " + redact(str(exc)), flush=True)
-        print(f"[Build feedback] {action} {spec}: {outcome['status']}", flush=True)
+        print(f"[Build feedback] {action} {version} {spec}: {outcome['status']}", flush=True)
+
+
+def results(version: str) -> list[dict]:
+    version = version_name(version)
+    records = []
+    for file in sorted((runtime_dir()/"targets"/version).glob("*/*/last-result.json")):
+        if (file.is_symlink() or not file.is_file() or file.stat().st_size > 2*1024*1024
+                or not file.resolve().is_relative_to(runtime_dir())):
+            raise ValueError("Invalid native feedback file")
+        record = json.loads(file.read_text(encoding="utf-8"))
+        if (record.get("yaml") != version
+                or target_dir(version,record["spec"])/"last-result.json" != file):
+            raise ValueError("Native feedback belongs to another target")
+        records.append(record)
+    return records
+
+
+def successful_feedback(version: str, workspace: dict) -> list[dict]:
+    """Require actual native feedback for the final version's effective recipe.
+
+    Unrelated later commits do not invalidate the native output. The record's
+    original Git tree is retained for review; acceptance identity is derived
+    anew from the selected pinned Port, target and validation contract.
+    """
+    data = target_context(version,workspace)
+    port = prepare_port(data,workspace)
+    matches = []
+    for result in results(version):
+        if any(result.get(k) != "passed" for k in
+               ("ffmpeg_build","consumer_compile_link","binary_inspection")):
+            continue
+        job = job_for(result["spec"],data)
+        if result.get("recipe_identity") == feedback_identity(job,port):
+            matches.append(result)
+    if not matches:
+        raise ValueError("No successful representative native build recorded for "+version)
+    return matches
 
 
 def status() -> dict:
-    data = context()
-    file = runtime_dir() / "last-result.json"
-    return {"target": data["target_yaml"], "triplets": data["triplets"],
-            "runtime_targets": [t for t in data["triplets"] if can_execute(t)],
-            "last_result": json.loads(file.read_text(encoding="utf-8")) if file.is_file() else None}
+    workspace = context()
+    return {"targets": {version:{"triplets":data["triplets"],
+            "runtime_targets":[t for t in data["triplets"] if can_execute(t)],
+            "results":results(version)} for version,data in workspace["targets"].items()}}

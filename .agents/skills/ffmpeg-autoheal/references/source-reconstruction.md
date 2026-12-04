@@ -2,7 +2,7 @@
 
 ## Incident inputs
 
-agent_context.json includes target_yaml, base_sha, workflow_run_id, run_attempt, source_snapshot (the recorded plan request, when available), failed_jobs and diagnostics. Each diagnostic contains the matched build_plan projection, job/variant, artifact, log_directory, failed_steps, phase, classification and signature. Do not infer missing fields from a variant filename. If an older report lacks the needed evidence, decline rather than silently choose current upstream.
+agent_context.json binds base_sha and targets keyed by version. Each target includes target_yaml, base_sha, workflow_run_id, run_attempt, source_snapshot (the recorded plan request, when available), failed_jobs and diagnostics. Each diagnostic contains the matched build_plan projection, job/variant, artifact, log_directory, failed_steps, phase, classification and signature. Do not infer missing fields from a variant filename. If an older report lacks the needed evidence, decline rather than silently choose current upstream.
 
 Stable: resolve source.ref and source.sha512 using read_spec and the exact target version (expand ${VERSION}). Master: use the actual build_plan.ref (describe), source_ref (full upstream commit), sha512; cross-check source_snapshot.ref/commit/sha512 when present. All Master variants must agree. The repository base_sha is NOT the upstream source commit. Stable plan rows intentionally have empty ref/source_ref/sha512; obtain the stable pin from the resolved YAML. For PRs, compare plan repository_commit/pr_head/pr_base with the checkout and inspect any configuration differences before using the pin.
 

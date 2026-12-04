@@ -54,6 +54,30 @@ def triplet_identity(triplet: str, root: Path = ROOT) -> str:
                    "downloaded_tools": ci_setting("VCPKG_FORCE_DOWNLOADED_BINARIES")})
 
 
+def validation_identity(root: Path = ROOT) -> str:
+    """Hash the actual build/acceptance contract, independently of the Port."""
+    modules = (
+        "ci.py", "native_build.py", "native_platform.py", "builder.py", "acceptance.py",
+        "sdk_validation.py", "process.py", "package.py", "symbols.py",
+        "compliance.py", "license_policy.py", "license_reviews.yaml",
+        "identity.py", "publication.py", "pr_acceptance.py", "run_artifacts.py",
+    )
+    files = {f"scripts/ffbuild/{name}": file_hash(root / "scripts/ffbuild" / name)
+             for name in modules}
+    for name in (".github/workflows/build-version.yml", ".github/workflows/validate.yml",
+                 ".github/workflows/build-release.yml", ".github/ci.env",
+                 "requirements.txt", "pyproject.toml"):
+        files[name] = file_hash(root / name)
+    for name in ("ports/ffmpeg-tester", "scripts/ffvcpkg",
+                 ".github/actions/setup-python", ".github/actions/setup-vcpkg",
+                 ".github/actions/vcpkg-bootstrap"):
+        directory = root / name
+        for path in directory.rglob("*"):
+            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
+                files[path.relative_to(root).as_posix()] = file_hash(path)
+    return digest(files)
+
+
 def rows_for(name: str, port: Path, *, targets, date: str, snapshot=None,
              identity_port: Path | None = None, overlays: str | None = None) -> list[dict]:
     from .targets import build_requests
@@ -65,7 +89,16 @@ def rows_for(name: str, port: Path, *, targets, date: str, snapshot=None,
     port_hash = tree_hash(identity_port or port)
     overlays = overlays or overlay_identity()
     triplets = {t.triplet: triplet_identity(t.triplet) for t in targets}
+    validation = validation_identity()
+    from .versions import config
+    source = config(name)["source"]
     for row in rows:
+        row["source_pin"] = {
+            "repository": source.get("repo", "ffmpeg/ffmpeg"),
+            "ref": row.get("source_ref") or source.get("ref", "n${VERSION}").replace("${VERSION}", row["version"]),
+            "sha512": row.get("sha512") or source.get("sha512"),
+        }
+        row["validation_hash"] = validation
         # Master uses its normalized recipe hash, and the actual upstream pin
         # is a separate part of the published identity.
         row["recipe_hash"] = digest({"port": port_hash, "overlays": overlays,

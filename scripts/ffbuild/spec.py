@@ -171,21 +171,27 @@ def validate_repair_declaration(document: dict) -> None:
         raise ValueError("Invalid recipe inheritance")
     if "source" in document:
         mapping(document["source"], ("method", "repo", "ref", "head_ref", "sha512"), "source")
-    build = document.get("build", {})
+    build = document.get("build")
+    if build is None:
+        build = {}
     mapping(build, ("base_options", "cmake_defines", "debug", "release", "host_deps"), "build")
-    if "base_options" in build:
+    if build.get("base_options") is not None:
         options(build["base_options"])
     for cfg in ("debug", "release"):
-        if cfg in build:
+        if build.get(cfg) is not None:
             mapping(build[cfg], ("options",), cfg)
-            if "options" in build[cfg]:
+            if build[cfg].get("options") is not None:
                 options(build[cfg]["options"])
-    defines = build.get("cmake_defines", {})
+    defines = build.get("cmake_defines")
+    if defines is None:
+        defines = {}
     mapping(defines, ("FFMPEG_NEED_BIN2C",), "cmake_defines")
-    if "FFMPEG_NEED_BIN2C" in defines and (type(defines["FFMPEG_NEED_BIN2C"]) is not bool
+    if defines.get("FFMPEG_NEED_BIN2C") is not None and (type(defines["FFMPEG_NEED_BIN2C"]) is not bool
             and defines["FFMPEG_NEED_BIN2C"] not in ("ON", "OFF")):
         raise ValueError("Invalid FFMPEG_NEED_BIN2C value")
-    features = document.get("features", {})
+    features = document.get("features")
+    if features is None:
+        features = {}
     if not isinstance(features, dict):
         raise ValueError("Invalid repair features")
     for name, info in features.items():
@@ -194,9 +200,9 @@ def validate_repair_declaration(document: dict) -> None:
         if info is None:
             continue  # inheritance deletion is checked by the full contract.
         mapping(info, ("depends", "description", "flag", "license", "pkgconfig", "platform", "version"), "feature")
-        if "flag" in info:
+        if info.get("flag") is not None:
             options(info["flag"])
-        if "pkgconfig" in info and (not isinstance(info["pkgconfig"], str)
+        if info.get("pkgconfig") is not None and (not isinstance(info["pkgconfig"], str)
                 or not re.fullmatch(r"[A-Za-z0-9_.+-]*", info["pkgconfig"])):
             raise ValueError("Unsafe pkg-config identifier")
     # Semantic dependency, license and feature closure equality is checked

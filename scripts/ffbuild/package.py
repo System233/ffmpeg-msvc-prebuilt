@@ -238,7 +238,7 @@ def package_job(package: Path, job: dict, output: Path,
     record.update({"release_date": job["release_date"], "channel": "master" if job["yaml"] == "master" else "release",
                    "port": port,
                    "expected_variants": job.get("expected_variants", 0)})
-    for key in ("recipe_hash", "abi_hash"):
+    for key in ("recipe_hash", "abi_hash", "validation_hash", "source_pin"):
         if key in job:
             record[key] = job[key]
     if job["yaml"] == "master":

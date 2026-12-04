@@ -22,7 +22,8 @@ class WorkflowReleasePolicyTests(unittest.TestCase):
             data = workflow(file.name)
             if "schedule" in data["on"]:
                 schedules[file.name] = [row["cron"] for row in data["on"]["schedule"]]
-        self.assertEqual({"scan-updates.yml": ["0 6 * * *"],
+        self.assertEqual({"auto-heal.yml": ["17,47 * * * *"],
+                          "scan-updates.yml": ["0 6 * * *"],
                           "build-master.yml": ["0 6 * * 5"],
                           "dependency-submission.yml": ["0 6 * * 1"],
                           "retention-cleanup.yml": ["0 0 * * 0"]}, schedules)

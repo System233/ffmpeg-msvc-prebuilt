@@ -11,7 +11,7 @@ from ffbuild.identity import archive_name, variant_name
 from ffbuild.state import PublishedState
 from ffbuild.symbols import pe_identity, pdb_identity, verify_symbols, verify_debug_layout
 from ffbuild.sdk_validation import (_assert_selection, _CORE_MODULES, _sdk_modules,
-                                     _assert_pkgconfig_selection, tester_targets)
+                                     _assert_pkgconfig_selection, tester_targets as _tester_targets)
 from symbol_fixture import GUID, pe, pdb
 
 
@@ -181,11 +181,11 @@ class PublicSDKModuleTests(unittest.TestCase):
             self.assertEqual(_CORE_MODULES | {"postproc"}, _sdk_modules(root, required=("postproc",), installed=True))
             with self.assertRaisesRegex(ValueError, "unknown"):
                 _sdk_modules(root)
-            cases = tester_targets(_CORE_MODULES | {"postproc"})
+            cases = _tester_targets(_CORE_MODULES | {"postproc"})
             self.assertIn("check-postproc", cases)
             self.assertEqual(10, len(cases))
             self.assertEqual({"check-full", "check-full-cpp"},
-                             tester_targets(_CORE_MODULES, "LEGACY"))
+                             _tester_targets(_CORE_MODULES, "LEGACY"))
 
     def test_independent_consumers_strip_runner_secrets_and_discovery_hints(self):
         import os

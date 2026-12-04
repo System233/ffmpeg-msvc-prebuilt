@@ -26,8 +26,9 @@ on:
   workflow_call:
     inputs:
       yaml:
+        description: Single version for explicit builds; PR scope is authenticated from the event
         type: string
-        required: true
+        default: ''
       target_arch:
         description: Optional validation Triplet
         type: string
@@ -60,7 +61,7 @@ jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
-      release: ${{ steps.plan.outputs.release }}
+      matrix: ${{ steps.plan.outputs.matrix }}
       seeds: ${{ steps.plan.outputs.seeds }}
       download_key: ${{ steps.plan.outputs.download_key }}
       download_prefix: ${{ steps.plan.outputs.download_prefix }}
@@ -94,11 +95,15 @@ jobs:
       download_prefix: ${{ needs.plan.outputs.download_prefix }}
   build:
     needs: [plan, seed]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && fromJSON(needs.plan.outputs.release).publication_required }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.seed.result == 'success' || needs.seed.result == 'skipped') && needs.plan.outputs.matrix != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     uses: ./.github/workflows/build-version.yml
     with:
-      yaml: ${{ inputs.yaml }}
-      planned: ${{ needs.plan.outputs.release }}
+      yaml: ${{ matrix.version }}
+      planned: ${{ toJSON(matrix) }}
       plan_attempt: ${{ needs.plan.outputs.attempt }}
       download_key: ${{ needs.plan.outputs.download_key }}
       dry_run: ${{ inputs.dry_run || false }}

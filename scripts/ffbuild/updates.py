@@ -64,14 +64,105 @@ def discover() -> list[str]:
     return select_new_versions(tags, [v for v in versions() if has_source(v)])
 
 
-def _reference(version: str) -> str:
-    """Pick a configuration parent, not an implementation to clone."""
-    family = ".".join(version.split(".")[:2])
-    if version != family and (ROOT / "ffmpeg" / f"{family}.yaml").is_file():
-        return family
-    # A new family starts from base.  The PR must receive independent patch
-    # review; never silently inherit an unrelated version's patch list.
-    return "base"
+def _eligible_publications(name: str, data: Path) -> list[dict]:
+    from . import catalog
+    from .release_trigger import parse_tag
+    from .targets import load_targets, parse_package
+    expected = set()
+    for target in load_targets():
+        _, roots = parse_package(target.package)
+        license_ = next(x.removeprefix("all-") for x in roots if x.startswith("all-"))
+        expected.add(f"{target.triplet}-{'static' if 'static' in roots else 'shared'}-{license_}")
+    result = []
+    for release in catalog.load_shard(data,"releases",name)["releases"]:
+        if (set(release["variants"]) != expected or any(
+                v.get("note") or not (v.get("recipe_hash") or v.get("abi"))
+                for v in release["variants"].values())):
+            continue
+        try:
+            if parse_tag(release["tag"]) != (name,release["date"]):
+                continue
+        except ValueError:
+            continue
+        result.append(release)
+    return result
+
+
+def published_predecessor(version: str, *, data: Path) -> tuple[str,str] | None:
+    """Choose the latest fully published and unflagged patch in the same series."""
+    from . import catalog
+    from .identity import release_order
+    requested = tuple(map(int,version.split(".")))
+    requested += (0,)*(3-len(requested))
+    candidates = []
+    for name in catalog.manifest(data)["releases"]:
+        number = tuple(map(int,name.split(".")))
+        number += (0,)*(3-len(number))
+        if number[:2] != requested[:2] or number >= requested:
+            continue
+        valid = _eligible_publications(name,data)
+        if valid:
+            latest = max(valid,key=lambda r:release_order(r["date"],r["tag"]))
+            candidates.append((number,name,latest["tag"]))
+    if not candidates:
+        return None
+    _,name,tag = max(candidates)
+    return name,tag
+
+
+def _recipe_delta(base: dict, desired: dict) -> dict:
+    """Materialize a snapshot delta, never an extends chain to an older patch."""
+    result = {}
+    for key in sorted(base.keys()-desired.keys()):
+        result[key] = None
+    for key,value in desired.items():
+        if key not in base:
+            result[key] = value
+        elif base[key] != value:
+            if isinstance(base[key],dict) and isinstance(value,dict):
+                result[key] = _recipe_delta(base[key],value)
+            else:
+                result[key] = value
+    return result
+
+
+def inherited_recipe(version: str, predecessor: tuple[str,str], base: str,
+                     *, source_root: Path, data: Path) -> dict:
+    """Read the exact published recipe at its Git tag; reject changed patch bytes."""
+    import tempfile
+    from . import catalog
+    from .autoheal.scope import _tree
+    from .autoheal.models import commit_sha
+    from .spec import read_spec
+    name,tag = predecessor
+    version_number = tuple(map(int,version.split(".")))
+    old_number = tuple(map(int,name.split(".")))
+    if old_number[:2] != version_number[:2] or old_number >= version_number:
+        raise ValueError("Inheritance must stay within the same older release family")
+    # A branch's commit message cannot invent a publication record.
+    if name not in catalog.manifest(data)["releases"] or not any(
+            r["tag"] == tag for r in _eligible_publications(name,data)):
+        raise ValueError("Inherited recipe is not an eligible published release")
+    base = commit_sha(base)
+    commit = commit_sha(_git("rev-parse",f"refs/tags/{tag}^{{commit}}").stdout.strip())
+    _git("merge-base","--is-ancestor",commit,base)
+    with tempfile.TemporaryDirectory(prefix="ffbuild-inherit-") as temp:
+        published=Path(temp)/"published"
+        _tree(ROOT,commit,published)
+        cfg,_=read_spec(name,directory=published/"ffmpeg")
+        if not cfg.get("source",{}).get("sha512"):
+            raise ValueError("Published predecessor lacks a pinned source")
+        for patch in cfg.get("patches",[]):
+            if not isinstance(patch,str) or not re.fullmatch(r"[0-9]+\.x/[A-Za-z0-9._-]+\.patch",patch):
+                raise ValueError("Unsafe published patch reference")
+            current=source_root/"patches"/patch
+            original=published/"patches"/patch
+            if (not current.is_file() or current.is_symlink() or
+                    not original.is_file() or current.read_bytes()!=original.read_bytes()):
+                raise ValueError("Published predecessor patch differs from current repository: "+patch)
+        cfg.pop("source",None)
+        cfg.pop("extends",None)
+        return cfg
 
 
 def _source_sha512(version: str) -> str:
@@ -83,28 +174,35 @@ def _source_sha512(version: str) -> str:
     return hasher.hexdigest()
 
 
-def _proposal_documents(version: str, checksum: str, *, read=None) -> dict[str, dict]:
-    """Compute the exact proposed YAML documents from one immutable base tree."""
-    if read is None:
-        def read(name):
-            file = ROOT / "ffmpeg" / f"{name}.yaml"
-            return yaml.safe_load(file.read_text(encoding="utf-8")) if file.is_file() else None
+def _proposal_documents(version: str, checksum: str, *, source_root: Path | None = None,
+                        inherited: dict | None = None) -> dict[str, dict]:
+    """Compute proposal data with the exact family-relative published recipe delta."""
+    from .spec import read_spec, load_recipe
+    root = source_root or ROOT
+    def read(name):
+        file=root/"ffmpeg"/f"{name}.yaml"
+        return load_recipe(file) if file.is_file() else None
     family = ".".join(version.split(".")[:2])
     old = read(version)
     docs = {}
     if version != family and read(family) is None:
-        docs[family] = {"extends": "base", "patches": []}
+        docs[family] = {"extends":"base","patches":[]}
     if old is not None:
-        if not isinstance(old, dict):
-            raise ValueError("Invalid version template")
         source = old.get("source") or {}
         if source.get("ref") and source.get("sha512"):
             raise ValueError("Source-backed version already exists")
         declaration = dict(old)
     else:
-        declaration = {"extends": family if version != family else "base"}
-    declaration["source"] = {"method": "git", "repo": "ffmpeg/ffmpeg",
-                             "ref": "n"+chr(36)+"{VERSION}", "sha512": checksum}
+        declaration = {"extends":family if version != family else "base"}
+    if inherited is not None:
+        if version == family or old is not None or read(family) is None:
+            raise ValueError("Published inheritance is only for a new patch in an existing family")
+        parent,_=read_spec(family,directory=root/"ffmpeg")
+        parent.pop("source",None)
+        parent.pop("extends",None)
+        declaration = {"extends":family,**_recipe_delta(parent,inherited)}
+    declaration["source"] = {"method":"git","repo":"ffmpeg/ffmpeg",
+                             "ref":"n"+chr(36)+"{VERSION}","sha512":checksum}
     docs[version] = declaration
     return docs
 
@@ -118,6 +216,23 @@ def _create_proposal(version: str, branch: str, label: str, docs: dict[str, dict
                     "--body", body], cwd=ROOT, check=True)
 
 
+def proposal_source(version: str, message: str) -> tuple[str,str] | None:
+    """Authenticate the scanner's narrow commit-message contract."""
+    subject = f"feat(ffmpeg): propose {version} build spec"
+    lines = message.rstrip().splitlines()
+    if lines == [subject]:
+        return None
+    if (len(lines) != 3 or lines[0] != subject or lines[1] != ""
+            or not lines[2].startswith("Recipe-Source: ")):
+        raise ValueError("Unexpected orphan proposal commit")
+    from .release_trigger import parse_tag
+    tag = lines[2].removeprefix("Recipe-Source: ")
+    name, _ = parse_tag(tag)
+    if name.split(".")[:2] != version.split(".")[:2] or tuple(map(int,name.split("."))) >= tuple(map(int,version.split("."))):
+        raise ValueError("Invalid published predecessor")
+    return name,tag
+
+
 def _recover_proposal(version: str, branch: str, remote: str, original: str, checksum: str) -> dict:
     from .autoheal import github
     from .autoheal.models import commit_sha
@@ -129,20 +244,21 @@ def _recover_proposal(version: str, branch: str, remote: str, original: str, che
     detail = github.api(f"repos/{github.repository()}/commits/{sha}?per_page=100")
     if (detail.get("author") or {}).get("login") != "ffmpeg-dev[bot]" or (detail.get("committer") or {}).get("login") != "ffmpeg-dev[bot]":
         raise ValueError("Orphan proposal is not authenticated Bot work")
-    if (detail.get("commit") or {}).get("message") != f"feat(ffmpeg): propose {version} build spec":
-        raise ValueError("Unexpected orphan proposal commit")
+    inherited = proposal_source(version,(detail.get("commit") or {}).get("message",""))
     parents = detail.get("parents") or []
     if len(parents) != 1:
         raise ValueError("Orphan proposal must be one commit")
     parent = commit_sha(parents[0]["sha"])
     _git("fetch", "origin", sha)
     _git("merge-base", "--is-ancestor", parent, original)
-    def read(name):
-        found = subprocess.run(["git", "show", f"{parent}:ffmpeg/{name}.yaml"], cwd=ROOT,
-                               capture_output=True, text=True)
-        return yaml.safe_load(found.stdout) if found.returncode == 0 else None
-    docs = _proposal_documents(version, checksum, read=read)
-    paths = check_pr(version, original, sha, ROOT, allow_new=True)
+    import tempfile
+    from .autoheal.scope import _tree
+    with tempfile.TemporaryDirectory(prefix="ffbuild-proposal-") as temp:
+        source=Path(temp)/"base"
+        _tree(ROOT,parent,source)
+        recipe=inherited_recipe(version,inherited,parent,source_root=source,data=ROOT/"data") if inherited else None
+        docs=_proposal_documents(version,checksum,source_root=source,inherited=recipe)
+    paths = check_pr({version:True}, original, sha, ROOT)
     if set(paths) != {f"ffmpeg/{v}.yaml" for v in docs}:
         raise ValueError("Orphan proposal changed unexpected files")
     for name, expected in docs.items():
@@ -193,7 +309,9 @@ def apply_versions(new: list[str], *, sha512: str = "") -> None:
                 docs = _recover_proposal(version, branch, remote, original, checksum)
                 _create_proposal(version, branch, ensure_label(version), docs)
                 continue
-            docs = _proposal_documents(version, checksum)
+            predecessor = published_predecessor(version,data=ROOT/"data")
+            recipe = inherited_recipe(version,predecessor,original,source_root=ROOT,data=ROOT/"data") if predecessor else None
+            docs = _proposal_documents(version, checksum, inherited=recipe)
             label = ensure_label(version)
             _git("switch", "-c", branch)
             try:
@@ -201,8 +319,11 @@ def apply_versions(new: list[str], *, sha512: str = "") -> None:
                     path = ROOT / "ffmpeg" / f"{name}.yaml"
                     path.write_text(yaml.safe_dump(declaration, sort_keys=False), encoding="utf-8")
                     _git("add", f"ffmpeg/{name}.yaml")
-                _git("commit", "-m", f"feat(ffmpeg): propose {version} build spec")
-                check_pr(version, original, _git("rev-parse", "HEAD").stdout.strip(), ROOT, allow_new=True)
+                message = ["-m", f"feat(ffmpeg): propose {version} build spec"]
+                if predecessor:
+                    message.extend(["-m","Recipe-Source: "+predecessor[1]])
+                _git("commit", *message)
+                check_pr({version:True}, original, _git("rev-parse", "HEAD").stdout.strip(), ROOT)
                 _git("push", "-u", "origin", branch)
                 _create_proposal(version, branch, label, docs)
             finally:

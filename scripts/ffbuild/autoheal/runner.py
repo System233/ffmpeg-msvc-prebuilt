@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import time
 import json
 import os
 import re
@@ -64,7 +66,7 @@ def public_progress(event: dict) -> str:
         if isinstance(path, str) and re.fullmatch(r"(?:ffmpeg|patches|error_logs)/[A-Za-z0-9_./+-]+", path):
             return f"[Agent] {tool} {path}"
         if isinstance(command, str):
-            match = re.fullmatch(r"python -m ffbuild autoheal (build|test|smoke|status)(?: [\x22\x27]?((?:ffmpeg\[all-(?:gpl|lgpl|nonfree)(?:,static)?\]:[a-z0-9-]+)))?[\x22\x27]?(?: --clean)?", command.strip())
+            match = re.fullmatch(r"python -m ffbuild autoheal (build|test|smoke|status)(?: ((?:master|[0-9]+(?:\.[0-9]+){1,2})) [\x22\x27]?((?:ffmpeg\[all-(?:gpl|lgpl|nonfree)(?:,static)?\]:[a-z0-9-]+)))?[\x22\x27]?(?: --clean)?", command.strip())
             if match:
                 return "[Agent] " + " ".join(part for part in match.groups() if part)
         return f"[Agent] {tool}"
@@ -178,42 +180,85 @@ def _declined(base: str) -> bool:
     return git("rev-parse", "HEAD") == base and not git("status", "--porcelain", "--untracked-files=no")
 
 
+def progress_identity(root: Path, directory: Path) -> str:
+    """Progress means changed source, report, or native evidence, not more turns."""
+    digest = hashlib.sha256()
+    digest.update(git("rev-parse","HEAD^{tree}").encode())
+    digest.update(subprocess.check_output(["git","diff","--binary","HEAD","--","ffmpeg","patches"],cwd=root))
+    paths = subprocess.check_output(["git","ls-files","--others","--exclude-standard","-z","--","ffmpeg","patches"],
+                                    cwd=root).decode("utf-8").split("\0")
+    files = [root/path for path in sorted(p for p in paths if p)]
+    files += [root/"fix_report.md"]
+    files += sorted((directory/"targets").glob("*/*/*/last-result.json"))
+    # Include the most recent native diagnostic outcome, not timestamps or
+    # growing agent transcripts. Repeating identical work is not progress.
+    logs = sorted((directory/"pi/build-logs").glob("*/outcome.log"))
+    if logs:
+        files.append(logs[-1])
+    for file in files:
+        if file.is_file() and not file.is_symlink() and file.stat().st_size <= 16*1024*1024:
+            digest.update(file.name.encode())
+            digest.update(file.read_bytes())
+    return digest.hexdigest()
+
+
 def supervise() -> int:
     """Let the Agent build and iterate; the standard PR CI owns final acceptance."""
     data = native.context()
-    base, target = data["base_sha"], data["target_yaml"]
+    base = data["base_sha"]
+    from .series import repair_feedback
+    from .projection import authorization
+    authorized = authorization(data)
     root = Path.cwd()
     if git("rev-parse", "HEAD") != base or git("status", "--porcelain", "--untracked-files=no"):
         raise ValueError("Repair must start on the exact clean failed source")
     directory = native.runtime_dir()
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / "last-result.json").unlink(missing_ok=True)
+    for file in (directory/"targets").glob("*/*/*/last-result.json"):
+        file.unlink()
     command, env = configure_pi(directory / "pi")
     prompt = Path("scripts/ffbuild/autoheal/prompts/repair.md").read_text(encoding="utf-8")
-    # Bounded continuation handles incomplete turns, not a second build system.
-    for turn in range(3):
-        if run_pi(command, env, prompt, resume=bool(turn)):
-            prompt = "The previous Pi turn failed. Continue the same incident if possible."
-            continue
+    # No fixed repair-round cap: continue while the actual candidate or
+    # native feedback changes, subject to no-progress and the runner budget.
+    deadline = time.monotonic() + 5*60*60
+    previous = None
+    unchanged = 0
+    turn = 0
+    while time.monotonic() < deadline:
+        code = run_pi(command,env,prompt,resume=bool(turn))
+        turn += 1
+        partial = False
         try:
+            if code:
+                raise ValueError("Previous Pi turn failed; continue the incident if possible")
             if _declined(base):
-                if check_worktree(target, base, root, allow_empty=True):
+                if check_worktree(authorized, base, root, allow_empty=True):
                     raise ValueError("A declined repair cannot leave candidate changes")
                 return 3
-            check_worktree(target, base, root)
-            if git("rev-parse", "HEAD") != base:
-                raise ValueError("Leave the candidate in the worktree; do not commit")
             from .repair import candidate_report
             candidate_report(Path("fix_report.md"))
-            result = json.loads((directory / "last-result.json").read_text(encoding="utf-8"))
-            if (result.get("tree") != native.candidate_tree(data) or
-                    any(result.get(key) != "passed" for key in ("ffmpeg_build", "consumer_compile_link", "binary_inspection"))):
-                raise ValueError("No successful representative native build recorded")
-            print("[Repair] Candidate and local feedback ready; full PR CI is pending", flush=True)
-            return 0
+            manifest,feedback = repair_feedback(root,data)
+            unresolved = sorted(set(authorized)-set(feedback))
+            print(f"[Repair] {len(manifest['commits'])} committed versions with current native feedback; "
+                  f"{len(unresolved)} unresolved; full PR CI pending", flush=True)
+            if not unresolved:
+                return 0
+            # A valid partial candidate is not a reason to stop investigating
+            # other authorized failures while the Agent is making progress.
+            prompt = ("Continue investigating unresolved versions: "+", ".join(unresolved)+
+                      ". Preserve validated commits, finish feasible repairs, and explain genuine blockers in fix_report.md.")
+            partial = True
         except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as exc:
-            prompt = "Finish the repair within scope and run a representative native build. " + str(exc)[-1000:]
+            prompt = "Finish the authorized commit series and verify each completed version with current native feedback. " + str(exc)[-1000:]
             print("[Repair] " + prompt, flush=True)
+        current = progress_identity(root,directory)
+        unchanged = unchanged+1 if current == previous else 0
+        previous = current
+        if unchanged >= 2:
+            print("[Repair] Stopping after repeated turns without candidate or native feedback progress",flush=True)
+            if partial:
+                return 0
+            break
     return 6
 
 

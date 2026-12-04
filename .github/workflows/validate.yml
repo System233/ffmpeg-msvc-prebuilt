@@ -16,10 +16,10 @@ permissions:
   actions: read
 
 jobs:
-  validate:
-    runs-on: windows-2022
+  scope:
+    runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.scope.outputs.version }}
+      versions: ${{ steps.scope.outputs.versions }}
     steps:
       # The guard must be loaded from the trusted base, never the PR.
       - uses: actions/checkout@v6
@@ -41,48 +41,69 @@ jobs:
           git fetch --no-tags origin "refs/pull/$PR_NUMBER/head"
           test "$(git rev-parse FETCH_HEAD)" = "$PR_HEAD"
           python -m ffbuild.release_trigger pr-gate --github-output
+  validate:
+    needs: scope
+    if: needs.scope.outputs.versions == ''
+    runs-on: windows-2022
+    steps:
       - uses: actions/checkout@v6
-        if: steps.scope.outputs.version == ''
         with:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-python
-        if: steps.scope.outputs.version == ''
       - name: Validate tool recipes
-        if: steps.scope.outputs.version == ''
         run: python -m ffbuild validate
       - name: Test build tools
-        if: steps.scope.outputs.version == ''
         run: python -m unittest discover -s tests
 
   build:
-    needs: validate
-    if: ${{ needs.validate.outputs.version != '' }}
+    needs: scope
+    if: ${{ needs.scope.outputs.versions != '' }}
     uses: ./.github/workflows/build-release.yml
     permissions:
       contents: read
       actions: read
       pull-requests: read
     with:
-      yaml: ${{ needs.validate.outputs.version }}
       dry_run: true
-      force: true
       skip_publish: true
 
   all-checks-passed:
-    needs: [validate, build]
+    needs: [scope, validate, build]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Require correct event-specific checks
         env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
           VALIDATE_RESULT: ${{ needs.validate.result }}
           BUILD_RESULT: ${{ needs.build.result }}
-          VERSION: ${{ needs.validate.outputs.version }}
+          VERSIONS: ${{ needs.scope.outputs.versions }}
         run: |
-          test "$VALIDATE_RESULT" = success
-          if [[ -n "$VERSION" ]]; then
+          test "$SCOPE_RESULT" = success
+          if [[ -n "$VERSIONS" ]]; then
+            test "$VALIDATE_RESULT" = skipped
             test "$BUILD_RESULT" = success
           else
+            test "$VALIDATE_RESULT" = success
             test "$BUILD_RESULT" = skipped
           fi
+      - uses: actions/checkout@v6
+        if: needs.scope.outputs.versions != ''
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python
+        if: needs.scope.outputs.versions != ''
+      - uses: actions/checkout@v6
+        if: needs.scope.outputs.versions != ''
+        with:
+          ref: data
+          path: data
+          persist-credentials: false
+      - name: Verify complete acceptance matrix
+        if: needs.scope.outputs.versions != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m ffbuild.pr_acceptance

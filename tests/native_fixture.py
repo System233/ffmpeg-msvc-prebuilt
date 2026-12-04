@@ -34,3 +34,19 @@ def release_record(job):
         row["assets"][kind] = {"file": archive_name(row, kind=kind),
                                "size": 100, "digest": "sha256:" + "b"*64}
     return row
+
+
+def successful_worker(row, *, job_id=1, started="2026-12-01T00:00:00Z"):
+    names = [
+        "Prepare architecture-specific MSVC host",
+        "Build and test via native vcpkg",
+        "Verify and package installed vcpkg result",
+        "Validate extracted public SDK and CLI",
+        "Upload distribution and internal audit evidence",
+        "Record completed worker acceptance",
+        "Upload compact acceptance record",
+    ]
+    if row["linkage"] == "static":
+        names.append("Validate independent installed SDK consumers")
+    return {"id":job_id, "name":"build / ffbuild-"+row["id"], "conclusion":"success",
+            "started_at":started, "steps":[{"name":name,"conclusion":"success"} for name in names]}

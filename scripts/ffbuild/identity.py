@@ -6,6 +6,20 @@ import re
 from datetime import date, datetime, timezone
 
 
+def source_pin_key(pin: dict | None) -> tuple[str, str, str] | None:
+    """Missing historical pins never match a fully pinned modern target."""
+    if pin is None:
+        return None
+    if (not isinstance(pin, dict) or set(pin) != {"repository", "ref", "sha512"}
+            or not isinstance(pin["repository"], str) or not pin["repository"]
+            or not isinstance(pin["ref"], str) or not pin["ref"]
+            or not isinstance(pin["sha512"], str)
+            or not re.fullmatch(r"[0-9a-f]{128}", pin["sha512"])
+            or pin["sha512"] == "0"*128):
+        raise ValueError("Invalid upstream source pin")
+    return pin["repository"], pin["ref"], pin["sha512"]
+
+
 def normalize_version(version: str) -> str:
     value = version.removeprefix("n").split("+", 1)[0]
     if not re.fullmatch(r"\d+\.[A-Za-z0-9.+-]+", value):

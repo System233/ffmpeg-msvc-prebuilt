@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from ffbuild.autoheal import delivery, policy, repair, triage
+from ffbuild.autoheal import policy, repair, collect
 from test_autoheal import artifact, job, plan_row, run_data, SOURCE_LOG, SHA
 
 
@@ -22,19 +22,11 @@ def failed_patch(root, line=7816, index="001", patch="0068-dependencies-master.p
 
 
 class DiagnosisPolicy(unittest.TestCase):
-    def test_patch_context_and_cross_arch_identity(self):
-        a = failed_patch("D:/a/_work/ffmpeg-master/patches")
-        b = failed_patch("C:/runner/other/patches", 7982, "004")
-        self.assertEqual(("build", "source_patch", True), policy.classify(job(plan_row()), a))
-        self.assertEqual("patch:0068-dependencies-master.patch", policy.patch_failure_key(a))
-        self.assertEqual(policy.patch_failure_key(a), policy.patch_failure_key(b))
-        self.assertEqual(triage._signature("build", "source_patch", a, "build"),
-                         triage._signature("build", "source_patch", b, "build"))
-        c = failed_patch("D:/a", patch="0069-lensfun-configure-fix-master.patch")
-        self.assertNotEqual(policy.patch_failure_key(a), policy.patch_failure_key(c))
-        # stderr is sampled before stdout, including a repeated diagnostic.
-        self.assertEqual(policy.patch_failure_key(a),
-                         policy.patch_failure_key("error: patch failed: configure:7816\n" + a))
+    def test_patch_failures_across_architectures_are_diagnosable(self):
+        for root,line,index in (("D:/a/_work/ffmpeg-master/patches",7816,"001"),
+                                ("C:/runner/other/patches",7982,"004")):
+            self.assertEqual(("build","source_patch",True),
+                             policy.classify(job(plan_row()),failed_patch(root,line,index)))
 
     def test_unknown_diagnostics_allowed_not_just_source_filenames(self):
         for log in (
@@ -76,186 +68,43 @@ class DiagnosisPolicy(unittest.TestCase):
         j["steps"].append({"name": "Unrecognized failed cleanup", "conclusion": "failure"})
         self.assertFalse(policy.classify(j, SOURCE_LOG)[2])
 
-    def test_sdk_failures_are_classified_and_report_evidence_is_retained(self):
-        row = plan_row()
-        report_name = f"sdk-consumer-a1-{row['id']}"
-        for step, category in (
-                ("Validate independent installed SDK consumers", "installed_consumer"),
-                ("Validate extracted public SDK and CLI", "distribution_consumer")):
-            failed = job(row, step=step)
-            self.assertEqual(("sdk", category, False), policy.classify(failed, SOURCE_LOG))
-            evidence = "public-sdk-tests.json: unresolved exported symbol"
-            result = triage.analyze(run_data(), 1, [failed], [artifact(row), {"name":report_name}],
-                                    {"jobs":[row]}, logs={artifact(row)["name"]:SOURCE_LOG},
-                                    sdk_logs={report_name:evidence})
-            entry = result["groups"][0]["jobs"][0]
-            self.assertEqual(report_name, entry["sdk_artifact"])
-            self.assertEqual(evidence, entry["diagnostic"])
-            self.assertFalse(result["groups"][0]["repairable"])
-
-    def test_sixteen_workers_same_patch_one_stable_incident(self):
-        rows = [plan_row("master", f"variant-{i}", triplet)
-                for i, triplet in enumerate(
-                    ["x86-windows", "x64-windows", "arm-windows", "arm64-windows"] * 4)]
-        logs = {artifact(r)["name"]: failed_patch(f"D:/runner-{i}/patches", 7816+i)
-                for i, r in enumerate(rows)}
-        report = triage.analyze(run_data(), 1, [job(r) for r in rows],
-                                [artifact(r) for r in rows], {"jobs": rows}, logs=logs)
-        g = report["groups"][0]
-        self.assertTrue(g["repairable"])
-        self.assertEqual("source_patch", g["classification"])
-        self.assertEqual(1, len({j["signature"] for j in g["jobs"]}))
-        self.assertEqual(16, len(g["jobs"]))
-        single = triage.analyze(run_data(), 1, [job(rows[0])], [artifact(rows[0])],
-                                {"jobs": rows[:1]}, logs=logs)
-        self.assertEqual(g["signature"], single["groups"][0]["signature"])
-
-    def test_multiple_diagnostics_and_independent_failures(self):
-        rows = [plan_row("master", "left"), plan_row("master", "right")]
-        logs = {artifact(rows[0])["name"]: failed_patch("D:/a"),
-                artifact(rows[1])["name"]: "ERROR: configure option unsupported"}
-        def analyze(order, evidence):
-            return triage.analyze(run_data(), 1, [job(r) for r in order],
-                                  [artifact(r) for r in order], {"jobs": order}, logs=evidence)["groups"][0]
-        g = analyze(rows, logs)
-        self.assertTrue(g["repairable"])
-        self.assertEqual("multiple_build_diagnostics", g["classification"])
-        self.assertEqual(g["signature"], analyze(rows[::-1], logs)["signature"])
-        for evidence in ({artifact(rows[0])["name"]: logs[artifact(rows[0])["name"]]},
-                         dict(logs, **{artifact(rows[1])["name"]: "error: building openssl:arm-windows failed"})):
-            partial = analyze(rows, evidence)
-            self.assertTrue(partial["repairable"])
-            self.assertEqual("source_patch", partial["classification"])
-            self.assertEqual([True, False], [j["repairable"] for j in partial["jobs"]])
-        self.assertFalse(analyze(rows, {})["repairable"])
-
-
-class RepairEvidenceContract(unittest.TestCase):
-    def test_context_contains_exact_matched_native_plan_rows(self):
-        import hashlib
-        from ffbuild.targets import build_requests
-        from ffbuild.identity import variant_name
-
-        pin = {"ref": "n9.2-dev-1234-gabcdef0", "commit": "a"*40, "sha512": "b"*128}
-        for target in ("9.1", "master"):
-            with self.subTest(target=target), tempfile.TemporaryDirectory() as temporary:
-                rows, blocked = build_requests(version=target, snapshot=pin if target == "master" else None,
-                                               release_date="2026-11-26")
-                self.assertFalse(blocked)
-                self.assertEqual(16, len(rows))
-                # Use real request expansion and synthetic ABI values; no build or native scan.
-                rows = [rows[0], rows[-1]]
-                for i, row in enumerate(rows):
-                    row["abi_hash"] = hashlib.sha256(str(i).encode()).hexdigest()
-                    row["id"] = variant_name(row["version"], 0, row["triplet"],
-                                             row["linkage"], row["license"], abi_hash=row["abi_hash"])
-                    row["unrelated_field"] = "must not be propagated"
-                jobs = [job(row) for row in rows]
-                for i, entry in enumerate(jobs):
-                    entry["id"] = 1000 + i
-                report = triage.analyze(run_data(), 1, jobs, [artifact(r) for r in rows],
-                                        {"jobs": rows}, logs={artifact(r)["name"]: SOURCE_LOG for r in rows})
-                self.assertTrue(report["groups"][0]["repairable"])
-                if target == "master":
-                    report["source"]["request"] = pin
-                report["trusted_repair_source"] = True
-                expected = {r["id"]: {k: v for k, v in r.items() if k != "unrelated_field"} for r in rows}
-                old = Path.cwd()
-                os.chdir(temporary)
-                try:
-                    Path("fix_report.md").write_text("Decision: no_safe_fix\nRoot cause: test only\n", encoding="utf-8")
-                    def fake_git(*args):
-                        return SHA if args[:2] == ("rev-parse", "HEAD") else ""
-                    def inspect_context(*args, **kwargs):
-                        context = json.loads(Path("agent_context.json").read_text(encoding="utf-8"))
-                        self.assertEqual(target, context["target_yaml"])
-                        self.assertEqual(SHA, context["base_sha"])
-                        self.assertEqual([1000, 1001], context["failed_jobs"])
-                        self.assertEqual(pin if target == "master" else {}, context["source_snapshot"])
-                        self.assertEqual(2, len(context["diagnostics"]))
-                        for d in context["diagnostics"]:
-                            row = expected[d["variant_id"]]
-                            self.assertEqual(row, d["build_plan"])
-                            self.assertEqual(row["triplet"], d["triplet"])
-                            self.assertEqual(row["abi_hash"], d["abi_hash"])
-                            self.assertEqual(artifact(row)["name"], d["artifact"])
-                            self.assertEqual("error_logs/" + d["artifact"], d["log_directory"])
-                            self.assertEqual(["Build and test via native vcpkg"], d["failed_steps"])
-                            self.assertEqual("build", d["phase"])
-                            if target != "master":
-                                self.assertEqual("", d["build_plan"]["source_ref"])
-                                self.assertEqual("", d["build_plan"]["sha512"])
-                        self.assertEqual("master" if target == "master" else "9.1",
-                                         kwargs["env"]["FFBUILD_REPAIR_TARGET"])
-                        return mock.Mock(returncode=3)
-                    with mock.patch.object(repair, "_git", side_effect=fake_git), \
-                         mock.patch.object(repair.github, "download_artifact") as download, \
-                         mock.patch.object(repair.subprocess, "run", side_effect=inspect_context), \
-                         mock.patch.object(repair, "require_ready"), mock.patch.object(repair, "check_worktree", return_value=[]) as check:
-                        repair.prepare_context(report, target)
-                        repair.repair(report, target, Path("out"))
-                        self.assertEqual(2, download.call_count)
-                        check.assert_called_once()
-                        self.assertFalse(Path("out/repair.patch").exists())
-                finally:
-                    os.chdir(old)
+    def test_sdk_report_is_retained_in_collect_context(self):
+        row=plan_row()
+        failed=job(row,step="Validate extracted public SDK and CLI")
+        failed["started_at"]="2026-12-04T00:00:00Z"
+        report_name=f"sdk-consumer-a1-{row['id']}"
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            def logs(run,name,destination):
+                path=destination/name/"public-sdk-tests.json"
+                path.parent.mkdir(parents=True,exist_ok=True)
+                path.write_text("public-sdk-tests.json: unresolved exported symbol",encoding="utf-8")
+                return [path]
+            with mock.patch.object(collect,"_artifact_logs",side_effect=logs), \
+                 mock.patch.object(collect,"_job_log",side_effect=ValueError("fixture no job log")):
+                result=collect.capture(1,1,row,failed,[{"name":report_name,"created_at":"2026-12-04T00:01:00Z"}],root)
+            self.assertEqual("distribution_consumer",result["classification"])
+            self.assertIn("unresolved exported symbol",result["diagnostic"])
+            self.assertEqual(1,len(result["logs"]))
 
 
 class DeclineContract(unittest.TestCase):
-    def setUp(self):
-        row = plan_row("master")
-        self.report = triage.analyze(run_data(), 1, [job(row)], [artifact(row)],
-                                     {"jobs": [row]}, logs={artifact(row)["name"]: "configure: unsupported option"})
-        self.report["trusted_repair_source"] = True
-        self.identity = {"schema": 3, "decision": "no_safe_fix", "yaml": "master",
-                         "run_id": self.report["source"]["run_id"],
-                         "run_attempt": 1, "base_sha": SHA}
-
-    def test_decline_never_uses_privileged_writer(self):
+    def test_repair_worker_declines_without_candidate(self):
+        from ffbuild.autoheal import build
         with tempfile.TemporaryDirectory() as temp:
-            out = Path(temp)
-            (out / "manifest.json").write_text(json.dumps(self.identity), encoding="utf-8")
-            with mock.patch.object(delivery, "run") as run, mock.patch.object(delivery, "git") as git, \
-                 mock.patch.object(delivery.github, "api") as api:
-                delivery.deliver(self.report, "master", out)
-                for action in (run, git, api):
-                    action.assert_not_called()
-                (out / "repair.patch").write_bytes(b"unexpected")
-                with self.assertRaisesRegex(ValueError, "Decline must not contain|Candidate does not match"):
-                    delivery.deliver(self.report, "master", out)
-                (out / "repair.patch").unlink()
-                (out / "manifest.json").write_text(json.dumps(dict(self.identity, run_id=999)), encoding="utf-8")
-                with self.assertRaisesRegex(ValueError, "Decline must not contain|Candidate does not match"):
-                    delivery.deliver(self.report, "master", out)
-                for action in (run, git, api):
-                    action.assert_not_called()
-
-    def test_repair_worker_emits_only_decline_artifact(self):
-        with tempfile.TemporaryDirectory() as temp:
-            old = Path.cwd()
-            os.chdir(temp)
-            try:
-                Path("fix_report.md").write_text("Decision: no_safe_fix\nRoot cause: needs third-party Port change\n", encoding="utf-8")
-                def git(*args):
-                    if args[:2] == ("rev-parse", "HEAD"):
-                        return SHA
-                    return ""
-                with mock.patch.object(repair, "_git", side_effect=git), \
-                     mock.patch.object(repair.github, "download_artifact"), \
-                     mock.patch.object(repair.subprocess, "run", return_value=mock.Mock(returncode=3)), \
-                     mock.patch.object(repair, "require_ready"), mock.patch.object(repair, "check_worktree", return_value=[]) as scope:
-                    out = Path("out")
-                    repair.repair(self.report, "master", out)
-                    self.assertEqual(self.identity, json.loads((out / "manifest.json").read_text(encoding="utf-8")))
-                    self.assertTrue((out / "repair-report.md").is_file())
-                    self.assertFalse((out / "repair.patch").exists())
-                    scope.assert_called_once()
-                    # A declaration cannot hide a tracked modification.
-                    scope.return_value = ["ffmpeg/master.yaml"]
-                    with self.assertRaises(ValueError):
-                        repair.repair(self.report, "master", Path("invalid"))
-            finally:
-                os.chdir(old)
+            data={"base_sha":SHA,"targets":{"master":{"allow_new":False}}}
+            with mock.patch.object(build,"context",return_value=data), \
+                 mock.patch.object(repair,"_git",return_value=SHA), \
+                 mock.patch.object(repair.subprocess,"run",return_value=mock.Mock(returncode=3)), \
+                 mock.patch.object(repair,"require_ready"), \
+                 mock.patch.object(repair,"check_worktree",return_value=[]) as scope:
+                out=Path(temp)/"out"
+                self.assertFalse(repair.repair(out))
+                self.assertFalse(out.exists())
+                scope.assert_called_once()
+                scope.return_value=["ffmpeg/master.yaml"]
+                with self.assertRaises(ValueError):
+                    repair.repair(out)
 
 
 

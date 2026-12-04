@@ -89,7 +89,6 @@ class DynamicCIConfiguration(unittest.TestCase):
     def test_axes_expand_and_change_every_consumer(self):
         from ffbuild.targets import build_requests
         from ffbuild.targets import load_targets, configured_triplets, select_targets, require_complete_targets
-        from ffbuild.release_trigger import complete_pr_build
         from ffbuild import ci
         for env, count in (
             ({"TRIPLETS":"x64-windows","LICENSES":"lgpl","LINKAGES":"shared"}, 1),
@@ -107,9 +106,6 @@ class DynamicCIConfiguration(unittest.TestCase):
                 require_complete_targets(rows,version="8.1.3",targets=targets)
                 for i,row in enumerate(rows):
                     row["id"]=str(i)
-                jobs=[{"name":"build / "+row["triplet"]+" / ffbuild-"+row["id"],"conclusion":"success"} for row in rows]
-                self.assertTrue(complete_pr_build("8.1.3",rows,jobs))
-                self.assertFalse(complete_pr_build("8.1.3",rows[:-1],jobs))
                 with self.assertRaisesRegex(ValueError,"Incomplete CI target matrix"):
                     require_complete_targets([rows[0]]*count if count>1 else [],version="8.1.3",targets=targets)
                 path=Path(directory)/"plan.json"
@@ -152,8 +148,9 @@ class DynamicCIConfiguration(unittest.TestCase):
             self.assertEqual(env["VCPKG_DOWNLOADS"],emitted["downloads_dir"])
             self.assertNotIn("triplets",emitted)
             with patch.dict(os.environ,env):
-                source=ci.cache_request("downloads",tag=env["VCPKG_TAG"],deps_hash="c"*64)
-                self.assertIn("2031.02.03",source["key"])
+                from ffbuild.recipe_plan import global_dependency_plan
+                source = global_dependency_plan({},Path(directory)/"deps")
+                self.assertIn("2031.02.03",source["download_key"])
 
 
     def test_force_plan_does_not_touch_publication_state(self):

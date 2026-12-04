@@ -7,14 +7,6 @@ from pathlib import Path
 from .builder import patch_arm_sdk, submit_dependencies
 
 
-def cache_request(kind: str, *, tag: str, deps_hash: str) -> dict[str, str]:
-    # Compatibility for Repair's original declaration digest. No ABI input.
-    if kind != "downloads":
-        raise ValueError("Only source downloads use this request")
-    prefix = f"ffbuild-downloads-{tag}-"
-    return {"key": prefix + deps_hash[:16], "prefix": prefix}
-
-
 def _cache_outputs(request: dict, path: Path | None = None) -> None:
     with open(path or os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         for key, value in request.items():
@@ -25,11 +17,18 @@ def write_json(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
+def verify_validation_identity(job: dict) -> None:
+    from .recipe import validation_identity
+    if "validation_hash" in job and job["validation_hash"] != validation_identity():
+        raise ValueError("Worker acceptance contract differs from Build Plan")
+
+
 def worker_build() -> None:
     from .native_build import load_job, install_target
     from .port import ffmpeg_port_name
     from ffvcpkg import environment
     job = load_job("FFBUILD_JOB")
+    verify_validation_identity(job)
     cache = Path(os.environ["FFBUILD_CACHE_DIR"])
     env = environment(dict(os.environ, VCPKG_BINARY_SOURCES=f"clear;files,{cache},read"))
     port = Path("build-plan/ports") / ffmpeg_port_name(job["yaml"])
@@ -45,6 +44,7 @@ def worker_package() -> None:
     from .publication import publish
     root = Path(os.environ["VCPKG_ROOT"])
     job = load_job("FFBUILD_JOB")
+    verify_validation_identity(job)
     package_job(root / "packages" / f"{job['port']}_{job['triplet']}", job, Path("Release"),
                 installed_root=root / "installed", source_tree=find_ffmpeg_source(root / "buildtrees"))
     publish(artifacts_dir=Path("Release"), data_dir=Path("data"), dry_run=True)

@@ -104,6 +104,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Upload distribution and internal audit evidence
+        id: distribution
         uses: actions/upload-artifact@v6
         if: ${{ !inputs.skip_release }}
         with:
@@ -115,6 +116,21 @@ jobs:
           if-no-files-found: error
           retention-days: 5
           compression-level: 0
+      - name: Record completed worker acceptance
+        if: ${{ !inputs.skip_release }}
+        env:
+          PLAN_ATTEMPT: ${{ inputs.plan_attempt }}
+          DISTRIBUTION_ID: ${{ steps.distribution.outputs.artifact-id }}
+          DISTRIBUTION_DIGEST: ${{ steps.distribution.outputs.artifact-digest }}
+        run: python -m ffbuild.acceptance
+      - name: Upload compact acceptance record
+        if: ${{ !inputs.skip_release }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: acceptance-a${{ github.run_attempt }}-${{ matrix.id }}
+          path: worker-acceptance.json
+          if-no-files-found: error
+          retention-days: 5
       - uses: actions/upload-artifact@v6
         continue-on-error: true
         if: success() || failure()
@@ -175,19 +191,3 @@ jobs:
           GIT_COMMITTER_NAME: ffmpeg-dev
           GIT_COMMITTER_EMAIL: ffmpeg-dev@users.noreply.github.com
         run: python -m ffbuild publish --artifacts-dir artifacts --data-dir data --plan-file ffbuild-plan.json
-
-
-  auto-heal:
-    needs: build
-    if: ${{ !cancelled() && needs.build.result == 'failure' && github.ref == 'refs/heads/main' && fromJSON(inputs.planned).production && !inputs.dry_run && !inputs.skip_publish }}
-    uses: ./.github/workflows/auto-heal.yml
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
-    with:
-      yaml: ${{ inputs.yaml }}
-      run_id: ${{ github.run_id }}
-      attempt: ${{ github.run_attempt }}
-      plan_attempt: ${{ inputs.plan_attempt }}
-    secrets: inherit

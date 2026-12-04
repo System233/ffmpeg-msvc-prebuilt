@@ -18,90 +18,9 @@ def _patch_list(document: object) -> set[str]:
     return set(patches)
 
 
-def _inherits_from(root: Path, child: str, ancestor: str) -> bool:
-    """Conservatively reject repairing a YAML inherited by another version."""
-    seen: set[str] = set()
-    current = child
-    while current and current != "base":
-        if current in seen:
-            raise ValueError("Cyclic FFmpeg inheritance")
-        seen.add(current)
-        path = root / "ffmpeg" / f"{current}.yaml"
-        if not path.is_file():
-            raise ValueError(f"Unresolved FFmpeg inheritance: {current}")
-        document = pyyaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        if not isinstance(document, dict):
-            raise ValueError("Invalid FFmpeg inheritance document")
-        parent = document.get("extends") or (
-            ".".join(current.split(".")[:2]) if len(current.split(".")) == 3
-            else "base")
-        if parent == ancestor:
-            return True
-        current = parent
-    return False
-
-
-def validate_changes(target: str, changed: list[tuple[str, str]],
-                     root: Path, before: str | None = None) -> list[str]:
-    """Check (git status, path) and target-exclusive patch references.
-
-    Only additions of new FFmpeg source patch files are accepted.  Patch names
-    under an already shared family are NOT implicitly writable.
-    """
-    target = version_name(target)
-    yaml_path = f"ffmpeg/{target}.yaml"
-    if not changed:
-        raise ValueError("Empty auto-heal change set")
-    paths = []
-    patch_paths = []
-    for status, path in changed:
-        if not isinstance(path, str) or not path or "\\" in path or ".." in path.split("/"):
-            raise ValueError("Unsafe patch file path")
-        if status not in ("A", "M"):
-            raise ValueError(f"Disallowed git change kind: {status}")
-        if path == yaml_path and status == "M":
-            paths.append(path)
-            continue
-        if not re.fullmatch(r"patches/[0-9]+\.x/[A-Za-z0-9._-]+\.patch", path):
-            raise ValueError(f"Out of scope: {path}")
-        if status != "A":
-            raise ValueError(f"Existing or shared patches cannot be modified: {path}")
-        if target != "master" and path.split("/")[1] != f"{target.split('.')[0]}.x":
-            raise ValueError(f"Source patch is outside the target major family: {path}")
-        patch_paths.append(path)
-        paths.append(path)
-    if len(paths) != len(set(paths)):
-        raise ValueError("Duplicate paths in repair patch")
-    if yaml_path not in paths:
-        raise ValueError("Repair must modify its target YAML")
-    for other in (root / "ffmpeg").glob("*.yaml"):
-        if other.stem != target and _inherits_from(root, other.stem, target):
-            raise ValueError(f"Cannot auto-repair inherited/shared YAML: {target}")
-    path = root / yaml_path
-    current = _patch_list(pyyaml.safe_load(path.read_text(encoding="utf-8")))
-    original = _patch_list(pyyaml.safe_load(before)) if before is not None else set()
-    for name in patch_paths:
-        short = name.removeprefix("patches/")
-        patch = root / name
-        if not patch.is_file() or patch.is_symlink():
-            raise ValueError(f"Missing, invalid or symlink source patch: {name}")
-        if short not in current or short in original:
-            raise ValueError(f"Added patch must be exclusively newly referenced: {name}")
-        for other in (root / "ffmpeg").glob("*.yaml"):
-            if other.stem == target:
-                continue
-            others = _patch_list(pyyaml.safe_load(other.read_text(encoding="utf-8")))
-            if short in others:
-                raise ValueError(f"New patch is referenced by another version: {name}")
-    for name in current:
-        if name.startswith("/") or ".." in name.split("/") or "\\" in name:
-            raise ValueError("Unsafe FFmpeg patch reference")
-    return paths
-
-
 def _git(root: Path, *args: str) -> bytes:
     import subprocess
-    return subprocess.check_output(["git", *args], cwd=root)
+    return subprocess.check_output(["git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null", *args], cwd=root)
 
 
 def _delta(root: Path, *args: str) -> list[tuple[str, str]]:
@@ -154,86 +73,87 @@ def version_recipe_changed(target: str, base: str, head: str, root: Path) -> boo
     return False
 
 
-def _rules(target: str, changed: list[tuple[str, str]], before: Path, after: Path,
-           *, allow_new: bool = False) -> list[str]:
-    from ..spec import read_spec
-    target = version_name(target)
-    target_path = f"ffmpeg/{target}.yaml"
-    new = not (before / target_path).is_file()
-    if new and not allow_new:
+def _rules(authorized: dict[str, bool], changed: list[tuple[str, str]], before: Path,
+           after: Path) -> list[str]:
+    """One scope gate for an authorized version set, including shared new patches."""
+    from ..spec import read_spec, load_recipe
+    if not authorized or any(version_name(v) != v or type(new) is not bool for v,new in authorized.items()):
+        raise ValueError("Invalid authorized version set")
+    targets = {f"ffmpeg/{v}.yaml":v for v in authorized}
+    new_targets = {v for v in authorized if not (before/"ffmpeg"/f"{v}.yaml").is_file()}
+    if any(not authorized[v] for v in new_targets):
         raise ValueError("Repair cannot create a different version")
     if not changed:
         raise ValueError("Empty automatic version change set")
+    families = {f"ffmpeg/{'.'.join(v.split('.')[:2])}.yaml" for v in new_targets
+                if len(v.split(".")) == 3}
     paths = []
     new_patches = []
-    family = ".".join(target.split(".")[:2]) if target != "master" else ""
-    family_path = f"ffmpeg/{family}.yaml"
     for status, path in changed:
-        if path in paths or "\\" in path or ".." in path.split("/"):
+        if path in paths or not isinstance(path,str) or "\\" in path or ".." in path.split("/"):
             raise ValueError(f"Unsafe or duplicate change: {path}")
         paths.append(path)
         if status not in ("A", "M"):
             raise ValueError(f"Disallowed change kind {status}: {path}")
-        if path == target_path and status == ("A" if new else "M"):
+        if path in targets and status == ("A" if targets[path] in new_targets else "M"):
             pass
-        elif new and len(target.split(".")) == 3 and path == family_path and status == "A":
-            if (before / path).exists() or pyyaml.safe_load((after / path).read_text(encoding="utf-8")) != {"extends": "base", "patches": []}:
+        elif path in families and status == "A":
+            if (before/path).exists() or load_recipe(after/path) != {"extends":"base", "patches":[]}:
                 raise ValueError("New family must be an empty, previously nonexistent template")
         elif re.fullmatch(r"patches/[0-9]+\.x/[A-Za-z0-9._-]+\.patch", path) and status == "A":
-            if (before / path).exists():
+            if (before/path).exists():
                 raise ValueError(f"Existing patch cannot be changed: {path}")
-            if target != "master" and path.split("/")[1] != target.split(".")[0] + ".x":
-                raise ValueError(f"Patch outside target major family: {path}")
             new_patches.append(path.removeprefix("patches/"))
         else:
             raise ValueError(f"Out of scope: {path}")
-        file = after / path
-        if not file.is_file() or file.is_symlink() or any(p.is_symlink() for p in file.parents if p != after and after in p.parents):
+        file = after/path
+        if (not file.is_file() or file.is_symlink() or
+                any(parent.is_symlink() for parent in file.parents if after in parent.parents)):
             raise ValueError(f"Expected regular file: {path}")
-    if target_path not in paths:
-        raise ValueError("Automatic change must include target YAML")
-    target_doc = pyyaml.safe_load((after / target_path).read_text(encoding="utf-8"))
-    direct = _patch_list(target_doc)
-    if not new:
-        old_doc = pyyaml.safe_load((before / target_path).read_text(encoding="utf-8"))
-        old_direct = _patch_list(old_doc)
-        if new_patches and any(p in old_direct for p in new_patches):
-            raise ValueError("New patch must be newly referenced")
-        # The upstream stable source is immutable. Changing source is not a repair.
-        old_source = read_spec(target, directory=before / "ffmpeg")[0].get("source") or {}
-        new_source = read_spec(target, directory=after / "ffmpeg")[0].get("source") or {}
-        # A source-less family template may acquire a pinned source only in a
-        # new-version proposal. The semantic comparison below still protects all children.
-        if old_source != new_source and not (allow_new and target != "master" and
-                not (old_source.get("ref") and old_source.get("sha512"))):
-            raise ValueError("Existing source identity must not change")
+    if not set(targets) <= set(paths):
+        raise ValueError("Automatic change must include every authorized target YAML")
+    references = {}
+    original_references = {}
+    for target in authorized:
+        target_path = f"ffmpeg/{target}.yaml"
+        references[target] = _patch_list(load_recipe(after/target_path))
+        if target not in new_targets:
+            original_references[target] = _patch_list(load_recipe(before/target_path))
+            old_source = read_spec(target,directory=before/"ffmpeg")[0].get("source") or {}
+            new_source = read_spec(target,directory=after/"ffmpeg")[0].get("source") or {}
+            if old_source != new_source and not (authorized[target] and target != "master" and
+                    not (old_source.get("ref") and old_source.get("sha512"))):
+                raise ValueError("Existing source identity must not change")
+        cfg, _ = read_spec(target,directory=after/"ffmpeg")
+        if target != "master":
+            source = cfg.get("source",{})
+            if (source.get("method") != "git" or source.get("repo") != "ffmpeg/ffmpeg"
+                    or source.get("ref") not in ("n${VERSION}", "n"+target)
+                    or not re.fullmatch("[0-9a-f]{128}",str(source.get("sha512","")))):
+                raise ValueError("Target must retain a pinned upstream FFmpeg stable source")
+        for name in cfg.get("patches",[]):
+            if not isinstance(name,str) or not re.fullmatch(r"[0-9]+\.x/[A-Za-z0-9._-]+\.patch",name):
+                raise ValueError(f"Unsafe target patch reference: {name}")
+            file = after/"patches"/name
+            if not file.is_file() or file.is_symlink():
+                raise ValueError(f"Missing target patch: {name}")
     for name in new_patches:
-        if name not in direct:
+        owners = [v for v in authorized if name in references[v] and name not in original_references.get(v,set())]
+        if not owners:
             raise ValueError(f"New patch is not directly referenced by target: {name}")
-    target_config, _ = read_spec(target, directory=after / "ffmpeg")
-    if target != "master":
-        source = target_config.get("source", {})
-        if (source.get("method") != "git" or source.get("repo") != "ffmpeg/ffmpeg" or source.get("ref") not in ("n${VERSION}", "n"+target)
-                or not re.fullmatch("[0-9a-f]{128}", str(source.get("sha512", "")))):
-            raise ValueError("Target must retain a pinned upstream FFmpeg stable source")
-    for name in target_config.get("patches", []):
-        if not isinstance(name, str) or not re.fullmatch(r"[0-9]+\.x/[A-Za-z0-9._-]+\.patch", name):
-            raise ValueError(f"Unsafe target patch reference: {name}")
-        file = after / "patches" / name
-        if not file.is_file() or file.is_symlink():
-            raise ValueError(f"Missing target patch: {name}")
-    # Exact semantic comparison using the same resolver as Port generation.
-    # Unchanged generator/triplet/port code and patch bytes then imply unchanged
-    # generated Port for every old version, without executing candidate code.
-    for file in sorted((before / "ffmpeg").glob("*.yaml")):
+        if not any(v == "master" or name.split("/")[0] == v.split(".")[0]+".x" for v in owners):
+            raise ValueError(f"Patch outside target major family: {name}")
+    # Compare resolved declarations of every non-authorized historical version,
+    # including inheritance provenance and references to newly added files.
+    for file in sorted((before/"ffmpeg").glob("*.yaml")):
         other = file.stem
-        if other in (target, "base"):
+        if other in authorized or other == "base":
             continue
-        old, old_files = read_spec(other, directory=before / "ffmpeg")
-        new_config, new_files = read_spec(other, directory=after / "ffmpeg")
-        if old != new_config or [p.name for p in old_files] != [p.name for p in new_files]:
+        old, old_files = read_spec(other,directory=before/"ffmpeg")
+        new, new_files = read_spec(other,directory=after/"ffmpeg")
+        if old != new or [p.name for p in old_files] != [p.name for p in new_files]:
             raise ValueError(f"Target change affects existing version: {other}")
-        if set(new_patches).intersection(new_config.get("patches", [])):
+        if set(new_patches).intersection(new.get("patches",[])):
             raise ValueError(f"New patch is referenced by another version: {other}")
     return paths
 
@@ -247,7 +167,7 @@ def _regular_git_modes(root: Path, *args: str) -> None:
             raise ValueError("Only non-executable regular files may be changed")
 
 
-def check_pr(target: str, base: str, head: str, root: Path, *, allow_new: bool = False) -> list[str]:
+def check_pr(authorized: dict[str,bool], base: str, head: str, root: Path) -> list[str]:
     import tempfile
     from .models import commit_sha
     base, head = commit_sha(base), commit_sha(head)
@@ -258,10 +178,10 @@ def check_pr(target: str, base: str, head: str, root: Path, *, allow_new: bool =
         before, after = Path(temp) / "before", Path(temp) / "after"
         _tree(root, merge_base, before)
         _tree(root, head, after)
-        return _rules(target, delta, before, after, allow_new=allow_new)
+        return _rules(authorized, delta, before, after)
 
 
-def check_worktree(target: str, base: str, root: Path, *, allow_new: bool = False,
+def check_worktree(authorized: dict[str,bool], base: str, root: Path, *,
                    allow_empty: bool = False) -> list[str]:
     """Check current candidate, including uncommitted and newly created files."""
     import tempfile
@@ -275,14 +195,17 @@ def check_worktree(target: str, base: str, root: Path, *, allow_new: bool = Fals
     for status, path in staged:
         if path not in delta:
             raise ValueError(f"Staged change hidden by worktree: {path}")
-    runtime_files = {"agent_context.json", "failed_steps_hint.txt", "fix_report.md", "autoheal-triage.json"}
-    runtime_dirs = {"error_logs"}
+    runtime_files = {"agent_context.json", "fix_report.md"}
+    runtime_dirs = set()
     for path in _git(root, "ls-files", "--others", "--exclude-standard", "-z").decode("utf-8").split("\0"):
         if not path or path in runtime_files or path.split("/")[0] in runtime_dirs:
             continue
         delta[path] = "A"
     if allow_empty and not delta and not staged:
         return []
+    def subset(changes):
+        paths = {p for _,p in changes}
+        return {v:new for v,new in authorized.items() if f"ffmpeg/{v}.yaml" in paths}
     with tempfile.TemporaryDirectory(prefix="ffbuild-scope-") as temp:
         before = Path(temp) / "before"
         _tree(root, base, before)
@@ -290,6 +213,84 @@ def check_worktree(target: str, base: str, root: Path, *, allow_new: bool = Fals
             staged_tree = _git(root, "write-tree").decode().strip()
             staged_snapshot = Path(temp) / "staged"
             _tree(root, staged_tree, staged_snapshot)
-            _rules(target, staged, before, staged_snapshot, allow_new=allow_new)
-        return _rules(target, [(status, path) for path, status in sorted(delta.items())],
-                      before, root, allow_new=allow_new)
+            _rules(subset(staged), staged, before, staged_snapshot)
+        changes = [(status,path) for path,status in sorted(delta.items())]
+        return _rules(subset(changes), changes, before, root)
+
+
+def check_series(base: str, head: str, authorized: dict[str, bool], root: Path) -> list[dict]:
+    """Check one Agent-authored commit per authorized version, without executing it.
+
+    Each commit has an independent scope and preserves every other existing
+    recipe. A newly introduced patch can therefore be referenced by later
+    authorized commits, but cannot be edited or introduced without an owner.
+    A completed subset of authorized versions is a valid candidate.
+    """
+    import hashlib
+    import tempfile
+    from .models import commit_sha
+    from ..spec import read_spec, load_recipe, validate_repair_declaration
+    from .audit import check_source_patches
+
+    base, head = commit_sha(base), commit_sha(head)
+    if (not authorized or any(type(allow_new) is not bool for allow_new in authorized.values())
+            or any(version_name(v) != v for v in authorized)):
+        raise ValueError("Missing authorized version set")
+    # Bound the number of commits, reject empty histories and merge commits.
+    commits = _git(root, "rev-list", "--reverse", f"--max-count={len(authorized)+1}",
+                   f"{base}..{head}").decode().splitlines()
+    if not commits or len(commits) > len(authorized):
+        raise ValueError("Expected at most one final commit per authorized version")
+    parent = base
+    used = set()
+    result = []
+    with tempfile.TemporaryDirectory(prefix="ffbuild-series-") as temp:
+        scratch = Path(temp)
+        before = scratch/"base"
+        _tree(root, base, before)
+        for index, commit in enumerate(commits):
+            commit = commit_sha(commit)
+            parents = _git(root,"rev-list","--parents","-n","1",commit).decode().split()
+            if parents != [commit,parent]:
+                raise ValueError("Candidate history must be linear and descend from the exact base")
+            changed = _delta(root,parent,commit)
+            _regular_git_modes(root,parent,commit)
+            paths = {path for _,path in changed}
+            candidates = [v for v in authorized if f"ffmpeg/{v}.yaml" in paths]
+            if len(candidates) != 1:
+                raise ValueError("Each commit must change exactly one authorized version YAML")
+            target = candidates[0]
+            if target in used:
+                raise ValueError(f"Duplicate version commit: {target}")
+            after = scratch/str(index)
+            _tree(root,commit,after)
+            validated = _rules({target:authorized[target]},changed,before,after)
+            document = load_recipe(after/"ffmpeg"/f"{target}.yaml")
+            validate_repair_declaration(document)
+            check_source_patches(after,validated)
+            source = (read_spec(target,directory=before/"ffmpeg")[0].get("source") or {}
+                      if (before/"ffmpeg"/f"{target}.yaml").is_file() else {})
+            is_new = target != "master" and (authorized[target] or not (source.get("ref") and source.get("sha512")))
+            message = _git(root,"show","-s","--format=%B",commit).decode("utf-8").rstrip()
+            subject = message.splitlines()[0] if message else ""
+            prefix = f"feat(ffmpeg): add {target}" if is_new else f"fix({target}): "
+            if (len(subject) > 120 or len(message.encode("utf-8")) > 16384
+                    or not subject.startswith(prefix)
+                    or (not is_new and not subject[len(prefix):].strip())
+                    or (is_new and subject != prefix and not subject[len(prefix):].startswith(" "))
+                    or any(ord(c)<32 and c not in "\n\t" for c in message)):
+                raise ValueError(f"Invalid final commit message for {target}")
+            if not is_new:
+                from ..messages import repair_title
+                repair_title(target, subject)
+            patch = _git(root,"diff","--binary","--full-index","--no-renames",
+                         "--no-ext-diff","--no-color",parent,commit)
+            result.append({"target":target,"commit":commit,"parent":parent,
+                           "tree":commit_sha(_git(root,"rev-parse",f"{commit}^{{tree}}").decode().strip()),
+                           "delta_sha256":hashlib.sha256(patch).hexdigest(),
+                           "paths":sorted(validated),"subject":subject})
+            used.add(target)
+            parent, before = commit, after
+    if parent != head:
+        raise ValueError("Candidate series does not end at the bound head")
+    return result

@@ -78,7 +78,7 @@ class NativeValidation(unittest.TestCase):
                 for name in names:
                     pe(trees/"ffmpeg-tester"/f"{triplet}-{suffix}"/name,machine)
             pe(prefix/"tools/ffmpeg/ffmpeg.exe",machine)
-            job = {"triplet":triplet,"package":"ffmpeg[all-gpl]","features":["ffmpeg"],"linkage":"shared"}
+            job = {"yaml":"8.1.3","triplet":triplet,"package":"ffmpeg[all-gpl]","features":["ffmpeg"],"linkage":"shared"}
             with mock.patch.object(build,"_layout_paths",return_value=(installed,trees,packages)), \
                  mock.patch.object(build,"_read_control",return_value=(None,None,{"ffmpeg","core"},None)), \
                  mock.patch.object(build,"_layout",return_value="shared"), \
@@ -97,7 +97,7 @@ class NativeValidation(unittest.TestCase):
                 with self.assertRaisesRegex(build.BuildFailure,"architecture mismatch"):
                     build.verify_outputs(job)
                 pe(prefix/"bin/avcodec-1.dll",machine)
-                with mock.patch.object(build,"can_execute",return_value=True), mock.patch.object(build,"runtime_dir",return_value=root), mock.patch("ffbuild.sdk_validation._runtime_env",return_value={}):
+                with mock.patch.object(build,"can_execute",return_value=True), mock.patch.object(build,"job_dir",return_value=root), mock.patch("ffbuild.sdk_validation._runtime_env",return_value={}):
                     result=build.verify_outputs(job)
                     self.assertEqual(18,result["runtime"]["tester_executions"])
                     self.assertEqual(19,run.call_count)
@@ -113,6 +113,126 @@ class NativeValidation(unittest.TestCase):
                 result = build.verify_outputs(job)
                 self.assertEqual({"release": 11, "debug": 11}, result["tester_targets"])
 
+
+    def test_native_workspace_isolation_and_recipe_bound_retest(self):
+        """Run real directory management with the native compiler boundary simulated."""
+        spec = "ffmpeg[all-gpl]:x64-windows"
+        static = "ffmpeg[all-gpl,static]:x64-windows"
+        versions = ("7.1.5","8.1.3")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = {"base_sha":"a"*40,"targets":{
+                v:{"target_yaml":v,"base_sha":"a"*40,"triplets":["x64-windows"]}
+                for v in versions}}
+            current = {"tree":"b"*40,"changed":False}
+            calls = []
+            def job_for(value, data):
+                selected = build.parse_spec(value)
+                return {"yaml":data["target_yaml"],"package":selected.package,"triplet":selected.triplet,
+                        "linkage":"static" if "static" in selected.roots else "shared"}
+            def install(job, *, paths, **kw):
+                calls.append((job["yaml"],job["package"],tuple(paths)))
+                installed,trees,packages=build._layout_paths(job)
+                for directory in (installed,trees,packages):
+                    directory.mkdir(parents=True,exist_ok=True)
+                    (directory/"sentinel").write_text(job["yaml"]+job["package"],encoding="utf-8")
+            def verify(job):
+                return {"spec":build.spec_string(job["package"],job["triplet"]),
+                        "ffmpeg_build":"passed","consumer_compile_link":"passed","binary_inspection":"passed"}
+            def identity(job,port):
+                return job["yaml"]+job["package"]+("-changed" if current["changed"] and job["yaml"]=="7.1.5" else "")
+            with mock.patch.object(build,"runtime_dir",return_value=root), \
+                 mock.patch.object(build,"context",return_value=workspace), \
+                 mock.patch.object(build,"job_for",side_effect=job_for), \
+                 mock.patch.object(build,"prepare_port",return_value=root/"port"), \
+                 mock.patch.object(build,"candidate_tree",side_effect=lambda _:current["tree"]), \
+                 mock.patch.object(build,"feedback_identity",side_effect=identity), \
+                 mock.patch.object(build,"build_env",return_value={}), \
+                 mock.patch.object(build,"install_target",side_effect=install), \
+                 mock.patch.object(build,"verify_outputs",side_effect=verify):
+                build.build(versions[0],spec)
+                build.build(versions[1],spec)
+                build.build(versions[0],static)
+                dirs=[build.target_dir(v,s) for v,s in ((versions[0],spec),(versions[1],spec),(versions[0],static))]
+                self.assertEqual(3,len(set(dirs)))
+                for d in dirs:
+                    for n in ("installed","buildtrees","packages"):
+                        self.assertTrue((d/n/"sentinel").is_file())
+                self.assertEqual(3,len({paths for _,_,paths in calls}))
+                (dirs[1]/"installed/keep").touch()
+                (dirs[2]/"packages/keep").touch()
+                (dirs[0]/"installed/remove").touch()
+                build.build(versions[0],spec,clean=True)
+                self.assertFalse((dirs[0]/"installed/remove").exists())
+                self.assertTrue((dirs[1]/"installed/keep").is_file())
+                self.assertTrue((dirs[2]/"packages/keep").is_file())
+                # A different version's commit changes the Git tree without
+                # changing this target's generated native recipe.
+                current["tree"]="c"*40
+                self.assertEqual("b"*40,build.successful_feedback(versions[1],workspace)[0]["tree"])
+                self.assertEqual("c"*40,build.test(versions[1],spec,rebuild_tester=False)["tree"])
+                current["changed"]=True
+                with self.assertRaisesRegex(ValueError,"No successful"):
+                    build.successful_feedback(versions[0],workspace)
+                with self.assertRaisesRegex(build.BuildFailure,"current candidate"):
+                    build.test(versions[0],spec,rebuild_tester=False)
+                self.assertEqual(2,len(build.results(versions[0])))
+                self.assertEqual(1,len(build.results(versions[1])))
+                with self.assertRaisesRegex(ValueError,"not authorized"):
+                    build.build("9.1",spec)
+                with self.assertRaises(ValueError):
+                    build.target_dir("../escape",spec)
+                self.assertFalse((root/"active-spec.txt").exists())
+
+    def test_prepare_multiple_versions_shares_exact_ci_dependency_plan(self):
+        from ffbuild.autoheal import repair
+        from ffbuild.recipe_plan import global_dependency_plan
+        from ffbuild.targets import ci_setting
+        from ffbuild.port import ffmpeg_port_name
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            sha="a"*40
+            workspace={"base_sha":sha,"targets":{
+                "7.1.5":{"base_sha":sha,"allow_new":False,"target_yaml":"7.1.5","triplets":["x64-windows"],
+                         "source_snapshot":{"vcpkg_tag":ci_setting("VCPKG_TAG")}},
+                "8.1.3":{"base_sha":sha,"allow_new":False,"target_yaml":"8.1.3","triplets":["arm64-windows","x64-windows"],
+                         "source_snapshot":{"vcpkg_tag":ci_setting("VCPKG_TAG")}}}}
+            old=Path.cwd()
+            try:
+                os.chdir(root)
+                with mock.patch.object(build,"runtime_dir",return_value=root/"runtime"), \
+                     mock.patch.object(repair,"_git",return_value=sha):
+                    prepared=repair.prepare_workspace(workspace)
+                    self.assertEqual(["arm64-windows","x64-windows"],json.loads(prepared["triplets"]))
+                    ports={v:root/"runtime/ports"/ffmpeg_port_name(v) for v in workspace["targets"]}
+                    self.assertEqual(2,len(set(ports.values())))
+                    for port in ports.values():
+                        self.assertEqual("ffmpeg",json.loads((port/"vcpkg.json").read_text())["name"])
+                    ci=global_dependency_plan(ports,root/"ci")
+                    self.assertEqual(ci["download_key"],prepared["download_key"])
+                    self.assertEqual(ci["download_prefix"],prepared["download_prefix"])
+                    self.assertEqual([s for s in ci["seeds"] if s["triplet"] in
+                                      ("arm64-windows","x64-windows")],json.loads(prepared["seeds"]))
+                    self.assertEqual({v:build.contract(port) for v,port in ports.items()},
+                                     json.loads((root/"runtime/contract.json").read_text()))
+                    self.assertEqual(workspace,json.loads((root/"agent_context.json").read_text()))
+                    # Context and contract digests bind the entire authorized set.
+                    with mock.patch.object(build,"ROOT",root), mock.patch.dict(os.environ,{
+                        "FFBUILD_REPAIR_BASE":sha,
+                        "FFBUILD_REPAIR_CONTEXT_SHA256":prepared["context_sha256"],
+                        "FFBUILD_REPAIR_CONTRACT_SHA256":prepared["contract_sha256"]}):
+                        self.assertEqual(workspace,build.context())
+                        (root/"agent_context.json").write_text("{}")
+                        with self.assertRaisesRegex(ValueError,"context was modified"):
+                            build.context()
+                    with mock.patch.object(build,"prefetch_source") as source, \
+                         mock.patch.object(build,"prepare_port") as port, \
+                         mock.patch.object(build,"bindings",return_value={"context_sha256":"fixture"}):
+                        build.preflight(workspace)
+                    self.assertEqual(2,port.call_count)
+                    self.assertEqual(2,source.call_count)
+            finally:
+                os.chdir(old)
 
     def test_invalid_binary(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -155,14 +275,14 @@ class NativeValidation(unittest.TestCase):
     def test_preflight_only_prepares_source_and_toolchain(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
-            data={"triplets":["x64-windows"]}
+            data={"targets":{"8.1.3":{"triplets":["x64-windows"]}}}
             with mock.patch.object(build,"prepare_port") as port, \
                  mock.patch.object(build,"prefetch_source") as source, \
                  mock.patch.object(build,"runtime_dir",return_value=root), \
                  mock.patch.object(build,"bindings",return_value={"context_sha256":"a"}):
                 build.preflight(data)
-            port.assert_called_once_with(data)
-            source.assert_called_once_with(data)
+            port.assert_called_once_with(data["targets"]["8.1.3"],data)
+            source.assert_called_once_with(data["targets"]["8.1.3"])
             self.assertTrue((root/"ready.json").is_file())
 
     def test_audit_artifacts_are_attempt_scoped(self):
@@ -184,18 +304,19 @@ class NativeValidation(unittest.TestCase):
     def test_native_feedback_preserves_results_and_redacts_logs(self):
         with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-secret"}):
             root = Path(temp)
-            native = root / "buildtrees" / "ffmpeg" / "compile.err"
+            target = root/"targets/8.1.3/x64-windows/all-gpl"
+            native = target / "buildtrees" / "ffmpeg" / "compile.err"
             native.parent.mkdir(parents=True)
             def attempt(value, fail):
                 native.write_text(value + " fixture-secret", encoding="utf-8")
-                (root / "build.log").write_text(value, encoding="utf-8")
+                (target / "build.log").write_text(value, encoding="utf-8")
                 if fail:
                     raise build.BuildFailure("fixture failure")
                 return {"tree": "a"*40, "ffmpeg_build": "passed"}
             with mock.patch.object(build, "runtime_dir", return_value=root):
                 with self.assertRaises(build.BuildFailure):
-                    build.record_feedback("build", "fixture", lambda: attempt("first", True))
-                build.record_feedback("build", "fixture", lambda: attempt("second", False))
+                    build.record_feedback("build", "8.1.3", "ffmpeg[all-gpl]:x64-windows", lambda: attempt("first", True))
+                build.record_feedback("build", "8.1.3", "ffmpeg[all-gpl]:x64-windows", lambda: attempt("second", False))
             snapshots = {}
             for folder in (root / "pi/build-logs").iterdir():
                 status = json.loads((folder / "outcome.log").read_text())["status"]
@@ -207,8 +328,8 @@ class NativeValidation(unittest.TestCase):
     def test_log_storage_failure_does_not_change_build_result(self):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(build, "runtime_dir", return_value=Path(temp)):
             with mock.patch.object(build.tempfile, "mkdtemp", side_effect=OSError("fixture disk error")):
-                self.assertEqual({"result": "pass"}, build.record_feedback("build", "fixture", lambda: {"result": "pass"}))
+                self.assertEqual({"result": "pass"}, build.record_feedback("build", "8.1.3", "ffmpeg[all-gpl]:x64-windows", lambda: {"result": "pass"}))
                 def fail():
                     raise build.BuildFailure("actual build failure")
                 with self.assertRaisesRegex(build.BuildFailure, "actual build failure"):
-                    build.record_feedback("build", "fixture", fail)
+                    build.record_feedback("build", "8.1.3", "ffmpeg[all-gpl]:x64-windows", fail)

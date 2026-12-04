@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .identity import utc_release_date, date_suffix, public_version
+from .identity import utc_release_date, date_suffix, public_version, source_pin_key
 from .state import PublishedState
 
 
 
 def plan_builds(scan: dict, *, state: PublishedState | None = None,
-                force: bool = False) -> dict[str, Any]:
+                force: bool = False, validation: bool = False) -> dict[str, Any]:
     """Select recipe identities; legacy ABI rows are supported for old plans."""
     if scan.get("schema") != 3 or not isinstance(scan.get("jobs"), list):
         raise ValueError("Expected build identity records (schema 3)")
@@ -38,8 +38,11 @@ def plan_builds(scan: dict, *, state: PublishedState | None = None,
         channel = "master" if record.get("yaml") == "master" else "release"
         field = "recipe_hash" if "recipe_hash" in record else "abi_hash"
         lookup = state.find_recipe if field == "recipe_hash" else state.find_abi
-        existing = None if force else lookup(record["version"], record["triplet"], record[field],
-                                  channel=channel, source_commit=record.get("source_ref") or None)
+        options = {"channel": channel, "source_commit": record.get("source_ref") or None}
+        if field == "recipe_hash":
+            options["validation_hash"] = record.get("validation_hash")
+            options["source_pin"] = record.get("source_pin")
+        existing = None if force else lookup(record["version"], record["triplet"], record[field], **options)
         if force or not existing:
             jobs.append(record)
             counts[record["version"]] = counts.get(record["version"], 0) + 1
@@ -47,7 +50,7 @@ def plan_builds(scan: dict, *, state: PublishedState | None = None,
             reused.append({"job": record, "record": existing})
     changed_groups = {public_version(job) for job in jobs}
     def matrix_identity(rows):
-        return {(row["version"], row["triplet"], row["linkage"], row["license"], ("recipe_hash", row["recipe_hash"]) if "recipe_hash" in row else ("abi_hash", row.get("abi_hash")), row.get("recipe_abi"))
+        return {(row["version"], row["triplet"], row["linkage"], row["license"], ("recipe_hash", row["recipe_hash"]) if "recipe_hash" in row else ("abi_hash", row.get("abi_hash")), row.get("recipe_abi"), row.get("validation_hash"), source_pin_key(row.get("source_pin")))
                 for row in rows}
     if not force:
         for group, wanted in requested.items():
@@ -56,14 +59,34 @@ def plan_builds(scan: dict, *, state: PublishedState | None = None,
             latest = state.latest_release(wanted[0])
             if not latest or matrix_identity(wanted) != matrix_identity(latest.get("variants", [])):
                 changed_groups.add(group)
-    selected_reuse = [row for row in reused if public_version(row["job"]) in changed_groups]
+    selected_reuse = [row for row in reused if validation or public_version(row["job"]) in changed_groups]
     descriptions = sorted({record["version"] for record in scan["jobs"]})
-    return {"schema": 3, "jobs": jobs,
+    required = [row for group, wanted in requested.items() if validation or group in changed_groups for row in wanted]
+    result = {"schema": 3, "jobs": jobs, "required": required,
             "release_date": release_date, "publication_required": bool(changed_groups),
             "reuse": selected_reuse,
             "blocked": scan.get("blocked", []),
             "versions": [{"version": version, "pending_variants": counts.get(version, 0)}
                          for version in descriptions]}
+    require_coverage(result)
+    return result
+
+
+def require_coverage(plan: dict) -> None:
+    """The scheduled and reused rows must partition the exact required matrix."""
+    if "required" not in plan:  # historical plans, never cross-run evidence
+        return
+    required = plan["required"]
+    actual = [*plan["jobs"], *(entry["job"] for entry in plan["reuse"])]
+    def index(rows):
+        by_id = {}
+        for row in rows:
+            if row["id"] in by_id:
+                raise ValueError("Duplicate required or accepted variant")
+            by_id[row["id"]] = row
+        return by_id
+    if index(required) != index(actual):
+        raise ValueError("Incomplete or inconsistent acceptance matrix")
 
 
 def write_github_output(result: dict, path: Path, *, matrix: list[dict] | None = None) -> None:

@@ -16,7 +16,7 @@ import yaml
 from compliance_fixture import make_compliance_fixture
 from ffbuild.identity import archive_name, record_release_tag, dated_variant_path, variant_name, audit_name
 from ffbuild.package import package_job
-from ffbuild.compliance import PUBLIC_COPYRIGHT, PUBLIC_SPDX
+from ffbuild.compliance import PUBLIC_COPYRIGHT, PUBLIC_SPDX, _source_provenance
 from ffbuild.planner import plan_builds
 from ffbuild.publication import publish, _release_assets, _release_api
 from ffbuild.state import PublishedState
@@ -56,6 +56,48 @@ def package_variant(variant, output):
 
 
 class DatedPublication(unittest.TestCase):
+    def test_promoted_worker_preserves_build_date_and_payload(self):
+        from ffbuild.acceptance import target_identity, payload_hashes
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            variant = make_variant(root/"build","2026-12-03","x64-windows","static",b"fixture")
+            job = variant[0]
+            job.pop("abi_hash")
+            job.update(recipe_hash="a"*64,validation_hash="b"*64,
+                       source_pin={"repository":"ffmpeg/ffmpeg","ref":"n9.1","sha512":_source_provenance(job)["source_sha512"]},
+                       expected_variants=1)
+            job["id"] = variant_name(job["version"],0,job["triplet"],job["linkage"],job["license"],
+                                     recipe_hash=job["recipe_hash"])
+            out = root/"out"
+            producer="d"*40
+            with patch.dict(os.environ,{"GITHUB_SHA":producer,"GITHUB_REPOSITORY":"test/repo"}):
+                record = package_variant(variant,out)
+            current = dict(job,release_date="2026-12-04")
+            evidence = {"target":target_identity(current),"variant":job["id"],"files":payload_hashes(out),
+                        "repository_commit":producer}
+            plan = {"schema":3,"required":[current],"jobs":[],"reuse":[
+                {"job":current,"worker":{"release_date":job["release_date"],"record":evidence}}]}
+            path = root/"plan.json"
+            path.write_text(json.dumps(plan),encoding="utf-8")
+            self.assertEqual(["ffmpeg-9.1-261204"],publish(artifacts_dir=out,data_dir=root/"data",
+                             expected_plan=path,dry_run=True))
+            self.assertEqual("2026-12-03",yaml.safe_load(next(out.glob("*.var.yaml")).read_text())["release_date"])
+            # Real compliance archive verification in production context:
+            # its original PR merge commit must remain unchanged.
+            from ffbuild.publication import _verify_distribution
+            with patch.dict(os.environ,{"FFBUILD_PUBLISH":"true","GITHUB_SHA":"e"*40,"GITHUB_REPOSITORY":"test/repo"}):
+                self.assertEqual(["ffmpeg-9.1-261204"],publish(artifacts_dir=out,data_dir=root/"data",
+                                 expected_plan=path,dry_run=True))
+                _verify_distribution(record,out,producer_commit=producer)
+                with self.assertRaisesRegex(ValueError,"source recipes differ"):
+                    _verify_distribution(record,out)
+                with self.assertRaisesRegex(ValueError,"source recipes differ"):
+                    _verify_distribution(record,out,producer_commit="f"*40)
+            evidence["files"][job["id"]+".var.yaml"] = "0"*64
+            path.write_text(json.dumps(plan),encoding="utf-8")
+            with self.assertRaisesRegex(ValueError,"payload"):
+                publish(artifacts_dir=out,data_dir=root/"data",expected_plan=path,dry_run=True)
+
     def test_production_tag_only_after_verified_complete_batch(self):
         self._verified_production_batch("workflow_dispatch", "Build Release")
 

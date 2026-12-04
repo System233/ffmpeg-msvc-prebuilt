@@ -443,7 +443,7 @@ def _verify_public_members(public: zipfile.ZipFile, record: dict, *, kind: str) 
     return public_names
 
 
-def _verify_compliance_archive(path: Path, record: dict, audit_file: Path) -> bool:
+def _verify_compliance_archive(path: Path, record: dict, audit_file: Path, *, producer_commit: str | None = None) -> bool:
     """Revalidate original installed evidence and reproduce public license files."""
     summary = record["compliance"]
     if not audit_file.is_file() or _digest(audit_file) != summary.get("audit_sha256"):
@@ -455,7 +455,7 @@ def _verify_compliance_archive(path: Path, record: dict, audit_file: Path) -> bo
         public_names = _verify_public_members(public, record, kind="binary")
         provenance = json.loads(archive.read("metadata/BUILD_PROVENANCE.json"))
         if os.environ.get("FFBUILD_PUBLISH") == "true" and (
-                provenance.get("ci_commit") != os.environ.get("GITHUB_SHA") or
+                provenance.get("ci_commit") != (producer_commit or os.environ.get("GITHUB_SHA")) or
                 provenance.get("ci_repository") != os.environ.get("GITHUB_REPOSITORY") or
                 not re.fullmatch(r"[0-9a-f]{40}", str(provenance.get("ci_commit", "")))):
             raise ValueError("Fresh artifact source recipes differ from the production build commit")
@@ -463,13 +463,20 @@ def _verify_compliance_archive(path: Path, record: dict, audit_file: Path) -> bo
             raise ValueError("Audit evidence does not bind the distribution assets")
         if not record.get("recipe_hash") and record.get("abi_hash") and hashlib.sha256(archive.read("native/share/ffmpeg/vcpkg_abi_info.txt")).hexdigest() != record["abi_hash"]:
             raise ValueError("Audit native ABI input differs")
-        for field in ("recipe_hash", "abi_hash", "triplet", "features", "variant_id", "package_spec"):
+        for field in ("recipe_hash", "abi_hash", "validation_hash", "triplet", "features", "variant_id", "package_spec"):
             if field in record and provenance.get(field) != record[field]:
                 raise ValueError(f"Archive provenance differs on {field}: {path.name}")
         if record.get("release_date") and provenance.get("release_date") != record["release_date"]:
             raise ValueError(f"Archive provenance differs on release_date: {path.name}")
         if record.get("source_commit") and provenance.get("source", {}).get("upstream_ref") != record["source_commit"]:
             raise ValueError(f"Archive provenance differs on source commit: {path.name}")
+        if "source_pin" in record:
+            from .identity import source_pin_key
+            source = provenance.get("source", {})
+            actual = {"repository":source.get("upstream_repository"),
+                      "ref":source.get("upstream_ref"), "sha512":source.get("source_sha512")}
+            if source_pin_key(record["source_pin"]) != source_pin_key(actual):
+                raise ValueError("Archive provenance differs from exact source pin")
         installed = provenance.get("installed_packages", [])
         if len(installed) != summary["package_count"]:
             raise ValueError(f"Installed package evidence count differs: {path.name}")
@@ -575,7 +582,7 @@ def _validate_dated_record(record: dict) -> None:
         raise ValueError("Tagged release requires a numeric upstream version")
 
 
-def _verify_distribution(record: dict, directory: Path, *, reused: bool = False) -> None:
+def _verify_distribution(record: dict, directory: Path, *, reused: bool = False, producer_commit: str | None = None) -> None:
     # Fresh artifacts always need the full CI evidence. Previously published
     # assets are trusted only by the current-format Data index and exact bytes.
     if int(record.get("package_format", 0)) != PACKAGE_FORMAT_VERSION or (not reused and not record.get("compliance")):
@@ -596,7 +603,7 @@ def _verify_distribution(record: dict, directory: Path, *, reused: bool = False)
     if reused:
         return
     system_dependency = _verify_compliance_archive(directory / record["assets"]["binary"]["file"],
-                                                  record, directory / audit_name(record))
+                                                  record, directory / audit_name(record), producer_commit=producer_commit)
     if record["linkage"] == "shared":
         with zipfile.ZipFile(directory / record["assets"]["binary"]["file"]) as binary, \
                 zipfile.ZipFile(directory / record["assets"]["debug"]["file"]) as debug:
@@ -614,6 +621,10 @@ def _check_reuse(job: dict, record: dict) -> None:
     for field in ("version", "triplet", "linkage", "license", "recipe_hash" if "recipe_hash" in job else "abi_hash"):
         if job[field] != record.get(field):
             raise ValueError(f"Reuse record differs from planned {field}")
+    if job.get("validation_hash") != record.get("validation_hash"):
+        raise ValueError("Reuse record differs from planned validation identity")
+    if job.get("source_pin") != record.get("source_pin"):
+        raise ValueError("Reuse record differs from exact source pin")
     _validate_dated_record(record)
     if int(record.get("package_format", 0)) != PACKAGE_FORMAT_VERSION:
         raise ValueError("Cannot reuse an undated or outdated distribution")
@@ -637,9 +648,36 @@ def _fetch_reused(record: dict, directory: Path) -> None:
     _verify_distribution(record, directory, reused=True)
 
 
+def _promoted_commit(job: dict, promotion: dict, record: dict, directory: Path) -> str:
+    """Bind every original byte and the producer commit before archive validation."""
+    from .acceptance import target_identity, sha256
+    from .autoheal.models import commit_sha
+    evidence = promotion["worker"]["record"]
+    if (evidence["target"] != target_identity(job) or evidence["variant"] != job["id"]):
+        raise ValueError("Promoted worker identity differs from plan")
+    source_date = promotion["worker"]["release_date"]
+    if source_date != record["release_date"] or source_date > job["release_date"]:
+        raise ValueError("Promoted artifact date differs from publication request")
+    files = {job["id"]+".var.yaml", job["id"]+".audit.zip",
+             *(a["file"] for a in record["assets"].values())}
+    if (set(evidence["files"]) != files or any(
+            Path(name).name != name or not (directory/name).is_file()
+            or (directory/name).is_symlink() or sha256(directory/name) != evidence["files"][name]
+            for name in files)):
+        raise ValueError("Promoted worker payload differs from evidence")
+    return commit_sha(evidence["repository_commit"])
+
+
 def publish(*, artifacts_dir: Path, data_dir: Path,
             expected_plan: Path | None = None, dry_run: bool = False) -> list[str]:
     artifacts_dir = artifacts_dir.resolve()
+    plan = None
+    promoted = {}
+    if expected_plan is not None:
+        from .planner import require_coverage
+        plan = json.loads(expected_plan.read_text(encoding="utf-8"))
+        require_coverage(plan)
+        promoted = {entry["job"]["id"]: entry for entry in plan.get("reuse", []) if "worker" in entry}
     records = {}
     for metadata in sorted(artifacts_dir.glob("*.var.yaml")):
         record = yaml.safe_load(metadata.read_text(encoding="utf-8"))
@@ -658,22 +696,34 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
             raise ValueError(f"Duplicate FFmpeg variant: {record['variant_id']}")
         if record.get("release_date") and record.get("publication_date"):
             raise ValueError("Fresh artifact cannot claim a reuse publication date")
-        _verify_distribution(record, artifacts_dir)
+        promotion = promoted.get(record["variant_id"])
+        if promotion is None:
+            _verify_distribution(record, artifacts_dir)
+        else:
+            producer = _promoted_commit(promotion["job"], promotion, record, artifacts_dir)
+            _verify_distribution(record, artifacts_dir, producer_commit=producer)
         records[record["variant_id"]] = record
 
     reused = []
     if expected_plan is not None:
-        plan = json.loads(expected_plan.read_text(encoding="utf-8"))
-        planned = plan["jobs"]
+        planned = [*plan["jobs"], *(entry["job"] for entry in promoted.values())]
         missing = {job["id"] for job in planned} - records.keys()
         if missing:
             raise RuntimeError(f"Missing planned variants: {sorted(missing)}" if records
                                else "Missing all planned build artifacts")
         for job in planned:
-            for field in ("version", "recipe_hash", "abi_hash", "port", "release_date"):
+            promotion = promoted.get(job["id"])
+            source_date = promotion["worker"]["release_date"] if promotion else job["release_date"]
+            for field in ("version", "recipe_hash", "abi_hash", "validation_hash", "source_pin", "port"):
                 if job.get(field) and job[field] != records[job["id"]].get(field):
                     raise ValueError(f"Build Plan and artifact disagree on {field}: {job['id']}")
             record = records[job["id"]]
+            if source_date != record.get("release_date"):
+                raise ValueError("Build Plan and artifact disagree on original build date")
+            if promotion:
+                # Already validated against the producer record and exact
+                # original payload before opening the compliance archive.
+                record["publication_date"] = job["release_date"]
             for field in ("triplet", "features", "license", "linkage"):
                 if field in job and job[field] != record.get(field):
                     raise ValueError(f"Build Plan and artifact disagree on {field}: {job['id']}")
@@ -692,6 +742,8 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
         if set(records) - {job["id"] for job in planned}:
             raise ValueError("Unplanned build artifacts")
         for entry in plan.get("reuse", []):
+            if "worker" in entry:
+                continue
             job, source = entry["job"], entry["record"]
             _check_reuse(job, source)
             # Original archive name/date and SHA remain unchanged.
@@ -785,8 +837,11 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
     for source, _ in reused:
         field = "recipe_hash" if "recipe_hash" in source else "abi_hash"
         lookup = current_state.find_recipe if field == "recipe_hash" else current_state.find_abi
-        current = lookup(source["version"], source["triplet"], source[field],
-                                         channel=source["channel"], source_commit=source.get("source_commit"))
+        options = {"channel": source["channel"], "source_commit": source.get("source_commit")}
+        if field == "recipe_hash":
+            options["validation_hash"] = source.get("validation_hash")
+            options["source_pin"] = source.get("source_pin")
+        current = lookup(source["version"], source["triplet"], source[field], **options)
         if current != source:
             raise ValueError("Reusable variant changed or disappeared from current data")
     with tempfile.TemporaryDirectory(prefix="ffbuild-reuse-") as scratch:

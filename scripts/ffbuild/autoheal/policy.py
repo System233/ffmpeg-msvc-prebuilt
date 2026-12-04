@@ -42,23 +42,6 @@ VCPKG_PACKAGE_FAILURE = re.compile(
 TARGET_PORTS = frozenset({"ffmpeg", "ffmpeg-tester"})
 
 
-def patch_failure_key(log: str) -> str | None:
-    """Identify the failing patch, independent of runner path and hunk offsets."""
-    applications = list(re.finditer(
-        r"(?im)^\s*(?:--\s*)?Applying patch\s+([^\r\n]+?\.patch)\s*$", log))
-    failed = set()
-    for i, item in enumerate(applications):
-        end = applications[i + 1].start() if i + 1 < len(applications) else len(log)
-        if not PATCH_ERROR.search(log[item.end():end]):
-            continue
-        name = item.group(1).replace("\\", "/").split("/")[-1]
-        # Generated native Ports prefix original patch names with their index.
-        failed.add(re.sub(r"^\d{3}-(?=\d{4}-)", "", name).lower())
-    # stderr may contain the failure before the stdout fragment containing
-    # the application and its matching failure. Never bind an unproven patch.
-    return "patch:" + "|".join(sorted(failed)) if failed else None
-
-
 def classify(job: dict, log_text: str) -> tuple[str, str, bool]:
     """Return phase, evidence category, and eligibility for scoped Agent diagnosis.
 

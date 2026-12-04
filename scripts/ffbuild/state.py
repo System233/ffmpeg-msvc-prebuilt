@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .compliance import PACKAGE_FORMAT_VERSION
 from . import catalog
-from .identity import record_release_tag, release_order, public_version, archive_name, expected_asset_kinds
+from .identity import record_release_tag, release_order, public_version, archive_name, expected_asset_kinds, source_pin_key
 from .versions import ROOT
 
 
@@ -66,7 +66,7 @@ class PublishedState:
                     except (KeyError, ValueError):
                         continue
                     field = "recipe_hash" if "recipe_hash" in row else "abi_hash"
-                    identity = (field, row["version"], row["triplet"], row[field], row.get("source_commit"))
+                    identity = (field, row["version"], row["triplet"], row[field], row.get("source_commit"), row.get("validation_hash"), source_pin_key(row.get("source_pin")))
                     old = lookup.get(identity)
                     if old is not None and (old["linkage"], old["license"]) != (row["linkage"], row["license"]):
                         raise ValueError("One native ABI maps to different public slots")
@@ -82,20 +82,21 @@ class PublishedState:
             raise ValueError("Full native vcpkg ABI required")
         name = "master" if channel == "master" else version
         self._catalog_lookup(name)
-        return self._abi[name].get(("abi_hash", version, triplet, abi_hash, source_commit))
+        return self._abi[name].get(("abi_hash", version, triplet, abi_hash, source_commit, None, None))
 
     def find_recipe(self, version: str, triplet: str, recipe_hash: str, *,
-                    channel: str | None = None, source_commit: str | None = None) -> dict | None:
+                    channel: str | None = None, source_commit: str | None = None,
+                    validation_hash: str | None = None, source_pin: dict | None = None) -> dict | None:
         name = "master" if channel == "master" else version
         self._catalog_lookup(name)
-        return self._abi[name].get(("recipe_hash", version, triplet, recipe_hash, source_commit))
+        return self._abi[name].get(("recipe_hash", version, triplet, recipe_hash, source_commit, validation_hash, source_pin_key(source_pin)))
 
-    def master_recipes_match(self, current: dict[tuple[str, str, str], str]) -> bool:
+    def master_recipes_match(self, current: dict[tuple[str, str, str], tuple[str, str]]) -> bool:
         self._catalog_lookup("master")
         latest = self._latest["master"]
         return bool(latest and current and {
-            (r["triplet"], r["linkage"], r["license"]): r.get("recipe_hash")
-            for r in latest["variants"] if r.get("package_format") == PACKAGE_FORMAT_VERSION
+            (r["triplet"], r["linkage"], r["license"]): (r.get("recipe_hash"), r.get("validation_hash"))
+            for r in latest["variants"] if r.get("package_format") == PACKAGE_FORMAT_VERSION and r.get("source_pin")
         } == current)
 
     def latest_release(self, job: dict) -> dict | None:

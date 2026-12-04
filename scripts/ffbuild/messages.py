@@ -99,12 +99,12 @@ def proposal_message(version: str, parent: str, paths: list[str]) -> str:
 
 
 def repair_title(version: str, subject: str) -> str:
-    """Validate the auditor's title; never invent a fallback."""
+    """Validate the repair Agent's title; never invent a fallback."""
     version_name(version)
     prefix = f"fix({version}): "
     if (not isinstance(subject, str) or not subject.startswith(prefix)
             or len(subject) > 120 or subject != subject.strip()
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .,/_()+:\-]*", subject[len(prefix):])
             or subject[len(prefix):].lower() in {"repair failed msvc build", "fix build", "fix compilation error", "repair build", "fix msvc build"}):
-        raise ValueError("Audit must provide a concrete repair title for the target version")
+        raise ValueError("Agent must provide a concrete repair title for the target version")
     return subject

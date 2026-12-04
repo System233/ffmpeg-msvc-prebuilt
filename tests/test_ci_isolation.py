@@ -98,7 +98,7 @@ class IsolatedE2ETests(unittest.TestCase):
         self.assertEqual(args["dry_run"], args["skip_publish"])
         self.assertNotIn("skip_release", args)
         nested = workflow("build-release.yml")
-        for name in ("publish", "auto-heal"):
+        for name in ("publish",):
             condition = workflow("build-version.yml")["jobs"][name]["if"]
             self.assertIn("github.ref == 'refs/heads/main'", condition)
             self.assertIn("!inputs.dry_run", condition)

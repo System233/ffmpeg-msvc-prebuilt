@@ -3,8 +3,6 @@ description: Select unpublished project recipes without invoking vcpkg
 outputs:
   matrix:
     value: ${{ steps.plan.outputs.matrix }}
-  release:
-    value: ${{ steps.plan.outputs.release }}
   seeds:
     value: ${{ steps.plan.outputs.seeds }}
   download_key:
@@ -20,7 +18,7 @@ runs:
   steps:
     - uses: ./.github/actions/setup-python
     - uses: actions/checkout@v6
-      if: env.VALIDATION_ONLY != 'true' && env.REQUESTED_FORCE != 'true'
+      if: env.REQUESTED_FORCE != 'true' && (env.VALIDATION_ONLY != 'true' || github.event_name == 'pull_request')
       with:
         ref: data
         path: data

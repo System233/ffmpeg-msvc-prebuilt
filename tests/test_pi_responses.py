@@ -18,7 +18,7 @@ class PiResponsesIntegration(unittest.TestCase):
     def test_search_tool_execution_and_resume(self):
         requests = []
         tool_name = "powershell" if os.name == "nt" else "bash"
-        tool_command = 'python -m ffbuild autoheal build "ffmpeg[all-gpl]:x64-windows"'
+        tool_command = 'python -m ffbuild autoheal build 8.1.1 "ffmpeg[all-gpl]:x64-windows"'
         source_url = "https://ffmpeg.org/documentation.html"
 
         class Handler(BaseHTTPRequestHandler):
@@ -103,7 +103,7 @@ class PiResponsesIntegration(unittest.TestCase):
                                                for name in ("last-stderr.log", "last-events.jsonl"))
                         self.assertEqual(0, rc, diagnostic)
                     progress = (directory / "progress.log").read_text(encoding="utf-8")
-                    self.assertIn("[Agent] build ffmpeg[all-gpl]:x64-windows", progress)
+                    self.assertIn("[Agent] build 8.1.1 ffmpeg[all-gpl]:x64-windows", progress)
                     self.assertEqual(1, progress.count("[Build] fixture-stream-marker"))
                     self.assertIn("[Build] responses-native-tool-ok", progress)
                     self.assertEqual(3, len(requests))

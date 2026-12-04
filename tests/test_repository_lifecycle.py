@@ -15,7 +15,7 @@ from unittest.mock import patch, Mock
 import yaml
 
 from ffbuild import catalog, publication, updates, run_artifacts
-from ffbuild.autoheal import pr_state, github
+from ffbuild.autoheal import github, collect
 from ffbuild.autoheal.scope import check_pr
 from ffbuild.identity import archive_name, variant_name, record_release_tag
 from ffbuild.targets import build_requests
@@ -60,7 +60,7 @@ def records(rows, tag=None):
 def pr(number, head, *, master=False, author=BOT):
     version = "master" if master else "8.1.3"
     return {"number":number,"state":"open","user":{"login":author},
-            "head":{"ref":pr_state.repair_branch(version,number,1),"sha":head,"repo":{"full_name":REPO}},
+            "head":{"ref":f"autoheal/{version}/{number:016x}","sha":head,"repo":{"full_name":REPO}},
             "base":{"ref":"main","sha":"f"*40},"labels":[{"name":"version:"+version}]}
 
 
@@ -166,13 +166,13 @@ class GateLifecycle(unittest.TestCase):
         legacy=pr(80,SHA,master=True)
         legacy["head"]["ref"]="fix/ffmpeg-master-r2"
         legacy["labels"]=[{"name":"ffmpeg-master"}]
-        with self.assertRaisesRegex(ValueError,"Invalid automatic"):
+        with self.assertRaisesRegex(ValueError,"Automatic PR requires unique version labels"):
             automatic_pr(legacy,REPO)
 
 
 class RetryLifecycle(unittest.TestCase):
     def test_PR_retry_plan_binds_PR_head_not_synthetic_merge_commit(self):
-        from ffbuild.autoheal.triage import retry_plan_bound_to_run
+        from ffbuild.autoheal.collect import retry_plan_bound_to_run
         request={"plan_attempt":1,"repository_commit":"d"*40,"pr_head":SHA,"pr_base":"f"*40}
         self.assertTrue(retry_plan_bound_to_run(request,{"event":"pull_request","head_sha":SHA},1))
         self.assertFalse(retry_plan_bound_to_run(request,{"event":"pull_request","head_sha":"c"*40},1))
@@ -184,13 +184,13 @@ class RetryLifecycle(unittest.TestCase):
             return {"name":"build / "+("x64-windows / " if name.endswith("-a") else "arm-windows / " if name.endswith("-b") else "")+name,"conclusion":status,"started_at":"2026-11-25T00:00:00Z"}
         history=[(1,{},[job("plan","success"),job("ffbuild-ffmpeg-a","success"),job("ffbuild-ffmpeg-b","failure")]),
                  (2,{},[job("ffbuild-ffmpeg-b","success")])]
-        artifacts=[{"name":n,"created_at":"2026-11-25T01:00:00Z"} for n in ("ffbuild-plan-a1","ffmpeg-a-a1","ffmpeg-b-a2")]
+        artifacts=[{"name":n,"created_at":"2026-11-25T01:00:00Z"} for n in ("ffbuild-plans-a1","ffmpeg-a-a1","ffmpeg-b-a2")]
         with patch.object(run_artifacts,"attempts",return_value=iter(history)):
             selected=run_artifacts.plan_artifact(1,2,artifacts,expected=1)
         self.assertEqual(1,selected[0])
         self.assertEqual({"ffmpeg-a":"ffmpeg-a-a1","ffmpeg-b":"ffmpeg-b-a2"},run_artifacts.select_artifacts(rows,history,1,artifacts))
         history.append((3,{},[job("plan","success"),job("ffbuild-ffmpeg-b","success")]))
-        artifacts.append({"name":"ffbuild-plan-a3","created_at":"2026-11-25T01:00:00Z"})
+        artifacts.append({"name":"ffbuild-plans-a3","created_at":"2026-11-25T01:00:00Z"})
         with patch.object(run_artifacts,"attempts",return_value=iter(history)):
             self.assertIsNone(run_artifacts.plan_artifact(1,3,artifacts,expected=1))
         with self.assertRaisesRegex(ValueError,"Incomplete"):
@@ -199,27 +199,53 @@ class RetryLifecycle(unittest.TestCase):
             run_artifacts.select_artifacts(rows,history[:2]+[(3,{},[job("ffbuild-ffmpeg-a","failure")])],1,artifacts)
 
 
-    def test_sibling_plan_retry_never_invalidates_this_version(self):
-        def plan(version, status="success"):
-            return {"name": f"build ({version}) / plan-{version}", "conclusion": status,
-                    "started_at": "2026-11-30T00:00:00Z"}
-        history = [(1, {}, [plan("9.1"), plan("master")]),
-                   (2, {}, [plan("master")])]
-        artifacts = [{"name": name, "created_at": "2026-11-30T01:00:00Z"} for name in
-                     ("ffbuild-plan-9.1-a1", "ffbuild-plan-master-a1", "ffbuild-plan-master-a2")]
-        with patch.object(run_artifacts, "attempts", side_effect=lambda *a: iter(history)):
-            self.assertEqual("ffbuild-plan-9.1-a1",
-                run_artifacts.plan_artifact(1, 2, artifacts, expected=1, version="9.1")[1]["name"])
-            self.assertEqual("ffbuild-plan-master-a2",
-                run_artifacts.plan_artifact(1, 2, artifacts, expected=2, version="master")[1]["name"])
-            self.assertIsNone(run_artifacts.plan_artifact(1, 2, artifacts, expected=1, version="master"))
-            self.assertIsNone(run_artifacts.plan_artifact(1, 2, artifacts, expected=1, version="8.1.3"))
-            history.append((3, {}, [plan("9.1", "failure")]))
-            self.assertIsNone(run_artifacts.plan_artifact(1, 3, artifacts, version="9.1"))
+    def test_root_plan_generation_failure_never_falls_back_for_publication(self):
+        def job(name,status="success"):
+            return {"name":name,"conclusion":status,"started_at":"2026-11-30T00:00:00Z"}
+        history=[(1,{},[job("plan")]),(2,{},[job("plan","failure")])]
+        artifacts=[{"name":"ffbuild-plans-a1","created_at":"2026-11-30T01:00:00Z"}]
+        self.assertEqual({1:artifacts[0],2:None},run_artifacts.plan_generations(history,artifacts))
+        with patch.object(run_artifacts,"attempts",return_value=iter(history)):
+            self.assertIsNone(run_artifacts.plan_artifact(1,2,artifacts))
+        history[1][2].append(job("build / plan"))
+        with self.assertRaisesRegex(ValueError,"Ambiguous root Plan"):
+            run_artifacts.plan_generations(history,artifacts)
 
+
+    def test_prior_pin_survives_a_newer_plan_that_omits_the_version(self):
+        from ffbuild.release_trigger import prior_source_pins
+        from ffbuild.recipe_plan import write
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            artifacts=[]
+            history=[]
+            for attempt,version in [(1,"master"),(2,"8.1.3")]:
+                started="2026-12-01T01:00:00Z"
+                name=f"ffbuild-plans-a{attempt}"
+                request={"yaml":version,"date":"2026-12-01","production":True,
+                         "repository_commit":SHA,"plan_attempt":attempt,
+                         "ref":"n9.2-1-gabcdef0" if version=="master" else "",
+                         "commit":"b"*40 if version=="master" else "",
+                         "sha512":"c"*128 if version=="master" else ""}
+                write(root/name/"versions"/version/"ffbuild-plan.json",
+                      {"schema":3,"required":[],"jobs":[],"reuse":[],"request":request})
+                artifacts.append({"name":name,"created_at":started,"id":attempt,"digest":"d"*64})
+                history.append((attempt,{},[{"name":"plan","conclusion":"success","started_at":started}]))
+            def download(run_id,name,dest):
+                import shutil
+                shutil.copytree(root/name,dest,dirs_exist_ok=True)
+            env={"GITHUB_RUN_ID":"42","GITHUB_RUN_ATTEMPT":"3","GITHUB_SHA":SHA}
+            with patch.object(run_artifacts,"attempts",return_value=iter(history)), \
+                 patch.object(github,"repository",return_value=REPO), \
+                 patch.object(github,"collection",return_value=artifacts), \
+                 patch.object(github,"download_artifact",side_effect=download):
+                pins=prior_source_pins(env)
+            self.assertEqual({"master","8.1.3"},set(pins))
+            self.assertEqual("b"*40,pins["master"]["commit"])
+            self.assertEqual("2026-12-01",pins["master"]["date"])
 
     def test_shared_plan_artifact_recovers_only_selected_version_and_latest_workers(self):
-        from ffbuild.autoheal.triage import _plan_from_artifact, production_request
+        from ffbuild.autoheal.collect import production_request
         import shutil
         from ffbuild.recipe_plan import make_version_plan, write
         from ffbuild.recipe import overlay_identity
@@ -244,16 +270,32 @@ class RetryLifecycle(unittest.TestCase):
                 for index, row in enumerate(plan["jobs"]):
                     # Retry one worker, keeping earlier successful siblings.
                     attempt = 2 if index == 0 and version == "8.1.3" else 1
-                    job = {"name": f"build-{version} / build / ffbuild-{row['id']}",
-                           "conclusion": "success", "started_at": started}
+                    from native_fixture import successful_worker
+                    job = successful_worker(row, job_id=len(artifacts)+1, started=started)
+                    job["name"] = f"build-{version} / " + job["name"]
                     if attempt == 2:
                         histories[0].append(dict(job, conclusion="failure"))
                     histories[attempt-1].append(job)
                     name = f"{row['id']}-a{attempt}"
-                    artifacts.append({"name": name, "created_at": "2026-12-01T01:00:00Z"})
+                    distribution = {"name": name, "created_at": "2026-12-01T01:00:00Z",
+                                    "id": len(artifacts)+1, "digest": "sha256:"+"e"*64}
+                    artifacts.append(distribution)
                     folder = root / name
                     folder.mkdir()
-                    (folder / (row["id"]+".var.yaml")).write_text("fixture", encoding="utf-8")
+                    for suffix in (".var.yaml", ".audit.zip"):
+                        (folder / (row["id"]+suffix)).write_text("fixture", encoding="utf-8")
+                    from ffbuild.acceptance import record_worker
+                    reports = {}
+                    for suite in ("verify-sdk", "verify-installed-sdk") if row["linkage"] == "static" else ("verify-sdk",):
+                        report = root / (suite+".json")
+                        write(report, {"schema":1, "suite":suite, "passed":True, "results":[{"id":"fixture"}]})
+                        reports[suite] = report
+                    evidence = record_worker(artifact/"versions"/version/"ffbuild-plan.json", row,
+                        folder, run_id=1, attempt=attempt, repository_commit=SHA, plan_attempt=1,
+                        artifact=distribution, reports=reports)
+                    evidence_name = f"acceptance-a{attempt}-{row['id']}"
+                    artifacts.append({"name":evidence_name, "created_at":"2026-12-01T01:00:00Z"})
+                    write(root/evidence_name/"worker-acceptance.json", evidence)
             history = [(i+1, {}, jobs) for i,jobs in enumerate(histories)]
             def download(run_id, name, dest):
                 shutil.copytree(artifact if name == "ffbuild-plans-a1" else root/name, dest, dirs_exist_ok=True)
@@ -262,42 +304,20 @@ class RetryLifecycle(unittest.TestCase):
                  patch.object(github,"collection",return_value=artifacts), \
                  patch.object(github,"download_artifact",side_effect=download), \
                  patch.dict(os.environ, {"GITHUB_RUN_ID":"1","GITHUB_RUN_ATTEMPT":"2","GITHUB_SHA":SHA}):
-                chosen = run_artifacts.plan_artifact(1, 2, artifacts, version="8.1.3", expected=1)
+                chosen = run_artifacts.plan_artifact(1, 2, artifacts, expected=1)
                 self.assertEqual("ffbuild-plans-a1", chosen[1]["name"])
-                plan = _plan_from_artifact(1, 1, artifacts, started, version="8.1.3")
+                plan = json.loads(run_artifacts.plan_file(artifact,"8.1.3").read_text(encoding="utf-8"))
                 self.assertEqual(requests["8.1.3"], plan)
                 self.assertEqual(plan["request"], production_request(
                     {"name":"Build All", "head_branch":"main", "head_sha":SHA, "event":"push"}, plan))
                 run_artifacts.collect_release(1, root/"collected", root/"plan.json", "8.1.3")
                 self.assertEqual(requests["8.1.3"],json.loads((root/"plan.json").read_text()))
-                self.assertEqual({r["id"]+".var.yaml" for r in plan["jobs"]},
+                self.assertEqual({r["id"]+suffix for r in plan["jobs"] for suffix in (".var.yaml",".audit.zip")},
                                  {f.name for f in (root/"collected").iterdir()})
                 # New global Plan invalidates the previous generation.
                 history.append((3,{},[{"name":"plan","conclusion":"success","started_at":started}]))
                 artifacts.append({"name":"ffbuild-plans-a3","created_at":"2026-12-01T01:00:00Z"})
-                self.assertIsNone(run_artifacts.plan_artifact(1,3,artifacts,version="8.1.3",expected=1))
-
-
-class DuplicateLifecycle(unittest.TestCase):
-    def test_all_occurrences_filter_human_prs(self):
-        first, second, human = pr(1,SHA),pr(2,"c"*40),pr(3,"d"*40,author="human")
-        with patch.dict(os.environ,{"GITHUB_REPOSITORY":REPO}),patch.object(github,"collection",return_value=[first,second,human]):
-            self.assertEqual([1,2],[x["number"] for x in pr_state.open_repairs("8.1.3")])
-
-    def test_report_without_patch_cannot_trigger_delivery(self):
-        from ffbuild.autoheal.delivery import deliver
-        source={"schema":1,"trusted_repair_source":True,"automatic_version_pr":True,
-                "source":{"run_id":100,"run_attempt":1,"head_sha":SHA},
-                "pr":{"number":1,"head":pr_state.repair_branch("8.1.3",100,1),"head_sha":SHA},
-                "groups":[{"yaml":"8.1.3","signature":SIG,"phase":"build","repairable":True,
-                           "jobs":[{"variant_id":"a","abi_hash":"d"*64}]}]}
-        with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp)
-            (root/"manifest.json").write_text(json.dumps({"schema":1,"mode":"duplicate-only"}))
-            with patch("ffbuild.autoheal.delivery.run") as run:
-                with self.assertRaisesRegex(ValueError,"Candidate does not match"):
-                    deliver(source,"8.1.3",root)
-                run.assert_not_called()
+                self.assertIsNone(run_artifacts.plan_artifact(1,3,artifacts,expected=1))
 
 
 class ScannerLifecycle(unittest.TestCase):
@@ -318,9 +338,9 @@ class ScannerLifecycle(unittest.TestCase):
             self.assertEqual("base",docs["10.0"]["extends"])
             (root/"ffmpeg/10.0.yaml").write_text(yaml.safe_dump(docs["10.0"]))
             git("add",".");git("commit","-qm","proposal")
-            self.assertEqual(["ffmpeg/10.0.yaml"],check_pr("10.0",base,git("rev-parse","HEAD"),root,allow_new=True))
+            self.assertEqual(["ffmpeg/10.0.yaml"],check_pr({"10.0":True},base,git("rev-parse","HEAD"),root))
             with self.assertRaisesRegex(ValueError,"source identity"):
-                check_pr("10.0",base,git("rev-parse","HEAD"),root)
+                check_pr({"10.0":False},base,git("rev-parse","HEAD"),root)
 
     def test_recover_orphan_from_real_git_objects(self):
         with tempfile.TemporaryDirectory() as tmp:

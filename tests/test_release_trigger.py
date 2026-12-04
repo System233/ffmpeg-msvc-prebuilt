@@ -32,14 +32,23 @@ def pr(version="8.1.3", *, bot=True, kind="new", same_repo=True, labels=None):
 
 class TriggerTests(unittest.TestCase):
     def test_only_authorized_bot_version_pr_compiles(self):
-        self.assertEqual(("8.1.3", "new"), trigger.automatic_pr(pr(), REPO))
-        self.assertEqual(("master", "repair"), trigger.automatic_pr(pr("master", kind="repair"), REPO))
+        self.assertEqual({"8.1.3":True}, trigger.automatic_pr(pr(), REPO))
+        self.assertEqual({"master":False}, trigger.automatic_pr(pr("master", kind="repair"), REPO))
         for ordinary in (pr(bot=False), pr(same_repo=False)):
-            self.assertEqual({"version": ""}, trigger.pr_gate({"pull_request": ordinary}, REPO))
-        self.assertEqual({"version": ""}, trigger.pr_gate({}, REPO))
+            self.assertEqual({"versions": ""}, trigger.pr_gate({"pull_request": ordinary}, REPO))
+        self.assertEqual({"versions": ""}, trigger.pr_gate({}, REPO))
         for labels in ([], ["version:7.1"], ["version:8.1.3", "version:7.1"]):
             with self.assertRaises(ValueError):
                 trigger.automatic_pr(pr(labels=labels), REPO)
+
+    def test_batch_pr_requires_exact_unique_stable_version_labels(self):
+        proposal=pr(kind="repair",labels=["version:8.1.3","version:7.1.5"])
+        proposal["head"]["ref"]="autoheal/batch/0123456789abcdef"
+        self.assertEqual({"7.1.5":False,"8.1.3":False},trigger.automatic_pr(proposal,REPO))
+        for labels in ([],["version:master","version:7.1.5"],["version:8.1.3","version:8.1.3"]):
+            proposal["labels"]=[{"name":v} for v in labels]
+            with self.assertRaises(ValueError):
+                trigger.automatic_pr(proposal,REPO)
 
     def test_tag_date_is_pinned_and_same_day_retry_preserves_asset_date(self):
         for tag in ("ffmpeg-8.1.3-261125", "ffmpeg-8.1.3-261125R2", "ffmpeg-8.1.3-261125R10"):
@@ -347,32 +356,22 @@ class TriggerTests(unittest.TestCase):
             upstream.assert_not_called()
 
     def test_production_request_is_bound_to_attempt_plan(self):
-        from ffbuild.autoheal.triage import production_request
+        from ffbuild.autoheal.collect import production_request
         request={"yaml":"master","date":"2026-11-25","production":True,
                  "repository_commit":SHA,"ref":"n9.1-123-gabcdef0","commit":"b"*40,"sha512":"c"*128}
         rows=[{"yaml":"master","release_date":request["date"],"ref":request["ref"],
                "source_ref":request["commit"],"sha512":request["sha512"]}]
-        run={"name":"Build FFmpeg Master","event":"schedule","head_branch":"main","head_sha":SHA}
+        run={"name":"Build Master","event":"schedule","head_branch":"main","head_sha":SHA}
         plan={"jobs":rows,"request":request}
         self.assertEqual(request,production_request(run,plan))
         self.assertIsNone(production_request(dict(run,event="push"),plan))
-        self.assertEqual(request,production_request(dict(run,event="push",name="Build All FFmpeg Versions"),plan))
-        self.assertIsNone(production_request(dict(run,event="push",name="Build All FFmpeg Versions"),
+        self.assertEqual(request,production_request(dict(run,event="push",name="Build All"),plan))
+        self.assertIsNone(production_request(dict(run,name="Build FFmpeg Master"),plan))
+        self.assertIsNone(production_request(run,
             dict(plan,request=dict(request,yaml="9.1"),jobs=[dict(rows[0],yaml="9.1")])))
         self.assertIsNone(production_request(dict(run,head_sha="d"*40),plan))
         self.assertIsNone(production_request(run,dict(plan,jobs=[dict(rows[0],source_ref="e"*40)])))
 
-
-    def test_full_pr_evidence_requires_every_target_and_successful_job(self):
-        rows, blocked = build_requests(version="8.1.3")
-        self.assertFalse(blocked)
-        for i,row in enumerate(rows):
-            row["id"] = "variant-"+str(i)
-        jobs = [{"name": "build / "+row["triplet"]+" / ffbuild-"+row["id"], "conclusion":"success"} for row in rows]
-        self.assertTrue(trigger.complete_pr_build("8.1.3", rows, jobs))
-        self.assertFalse(trigger.complete_pr_build("8.1.3", rows[:-1], jobs))
-        jobs[0]["conclusion"] = "skipped"
-        self.assertFalse(trigger.complete_pr_build("8.1.3", rows, jobs))
 
     def test_same_day_publication_tag_allocates_read_only_and_resumes_exact_batch(self):
         calls = []
@@ -475,62 +474,62 @@ class ScopeGitTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,"Master source"):
                     read_spec("master",directory=self.root/"ffmpeg")
                 with self.assertRaisesRegex(ValueError,"Master source"):
-                    check_worktree("master",self.base,self.root)
+                    check_worktree({"master":False},self.base,self.root)
         for key in ("FFMPEG_REF","FFMPEG_SHA512","FFMPEG_VERSION"):
             self.write("ffmpeg/master.yaml", {"extends":"base","source":self.MASTER_SOURCE,
                 "build":{"cmake_defines":{key:"abcdef0"}}})
             with self.assertRaisesRegex(ValueError,"source pin"):
-                check_worktree("master",self.base,self.root)
+                check_worktree({"master":False},self.base,self.root)
         self.write("ffmpeg/master.yaml", {"extends":"base","source":self.MASTER_SOURCE,
             "build":{"options":"https://github.com/ffmpeg/ffmpeg/commit/"+"b"*40}})
         with self.assertRaisesRegex(ValueError,"commit hash"):
-            check_worktree("master",self.base,self.root)
+            check_worktree({"master":False},self.base,self.root)
         self.write("ffmpeg/master.yaml", {"extends":"base","source":self.MASTER_SOURCE,
             "build":{"options":"legitimate repair"}})
-        self.assertEqual(["ffmpeg/master.yaml"],check_worktree("master",self.base,self.root))
+        self.assertEqual(["ffmpeg/master.yaml"],check_worktree({"master":False},self.base,self.root))
         head=self.commit()
-        self.assertEqual(["ffmpeg/master.yaml"],check_pr("master",self.base,head,self.root))
+        self.assertEqual(["ffmpeg/master.yaml"],check_pr({"master":False},self.base,head,self.root))
 
     def test_worktree_check_before_and_after_commit(self):
         self.write("ffmpeg/8.1.3.yaml", self.config("8.1.3", patches=["8.x/only-813.patch"]))
         self.write("patches/8.x/only-813.patch", "new patch\n")
         allowed = {"ffmpeg/8.1.3.yaml", "patches/8.x/only-813.patch"}
-        self.assertEqual(allowed,set(check_worktree("8.1.3", self.base,self.root)))
+        self.assertEqual(allowed,set(check_worktree({"8.1.3":False}, self.base,self.root)))
         self.git("add","-A")
-        self.assertEqual(allowed,set(check_worktree("8.1.3", self.base,self.root)))
+        self.assertEqual(allowed,set(check_worktree({"8.1.3":False}, self.base,self.root)))
         head=self.commit()
-        self.assertEqual(allowed,set(check_pr("8.1.3",self.base,head,self.root)))
+        self.assertEqual(allowed,set(check_pr({"8.1.3":False},self.base,head,self.root)))
 
     def test_existing_version_config_and_patch_cannot_change(self):
         self.write("ffmpeg/8.1.3.yaml",self.config("8.1.3",build={"options":"fixed"}))
         self.write("ffmpeg/8.1.2.yaml",self.config("8.1.2",build={"options":"bad"}))
         with self.assertRaisesRegex(ValueError,"Out of scope"):
-            check_worktree("8.1.3",self.base,self.root)
+            check_worktree({"8.1.3":False},self.base,self.root)
         self.git("restore","ffmpeg/8.1.2.yaml")
         self.write("patches/8.x/shared.patch","edited existing")
         with self.assertRaisesRegex(ValueError,"Out of scope"):
-            check_worktree("8.1.3",self.base,self.root)
+            check_worktree({"8.1.3":False},self.base,self.root)
 
     def test_implicit_family_inheritance_cannot_change_other_versions(self):
         # Even a target that is itself a family must not change children.
         self.write("ffmpeg/8.1.yaml",{"extends":"base","patches":[],"build":{"options":"bad"}})
         with self.assertRaises(ValueError):
-            check_worktree("8.1",self.base,self.root)
+            check_worktree({"8.1":False},self.base,self.root)
         self.git("restore","ffmpeg/8.1.yaml")
         self.write("ffmpeg/8.1.4.yaml",self.config("8.1.4"))
         head=self.commit()
-        self.assertEqual(["ffmpeg/8.1.4.yaml"],check_pr("8.1.4",self.base,head,self.root,allow_new=True))
+        self.assertEqual(["ffmpeg/8.1.4.yaml"],check_pr({"8.1.4":True},self.base,head,self.root))
 
     def test_new_family_is_only_allowed_as_an_empty_new_template(self):
         self.write("ffmpeg/9.2.yaml",{"extends":"base","patches":[]})
         self.write("ffmpeg/9.2.1.yaml",self.config("9.2.1"))
         head=self.commit()
         self.assertEqual({"ffmpeg/9.2.yaml","ffmpeg/9.2.1.yaml"},
-                         set(check_pr("9.2.1",self.base,head,self.root,allow_new=True)))
+                         set(check_pr({"9.2.1":True},self.base,head,self.root)))
         self.write("ffmpeg/9.2.yaml",{"extends":"base","patches":[],"build":{"options":"bad"}})
         bad=self.commit()
         with self.assertRaisesRegex(ValueError,"empty"):
-            check_pr("9.2.1",self.base,bad,self.root,allow_new=True)
+            check_pr({"9.2.1":True},self.base,bad,self.root)
 
     def test_staged_reversal_cannot_hide_unauthorized_change(self):
         self.write("ffmpeg/8.1.2.yaml",self.config("8.1.2",build={"options":"bad"}))
@@ -538,19 +537,19 @@ class ScopeGitTests(unittest.TestCase):
         self.git("restore","--source",self.base,"--worktree","ffmpeg/8.1.2.yaml")
         self.write("ffmpeg/8.1.3.yaml",self.config("8.1.3",build={"options":"good"}))
         with self.assertRaisesRegex(ValueError,"Staged change hidden"):
-            check_worktree("8.1.3",self.base,self.root)
+            check_worktree({"8.1.3":False},self.base,self.root)
 
     def test_scope_rejects_untracked_script_and_source_change(self):
         self.write("ffmpeg/8.1.3.yaml",self.config("8.1.3",build={"options":"fixed"}))
         self.write("scripts/evil.py","unrelated\n")
         with self.assertRaisesRegex(ValueError,"Out of scope"):
-            check_worktree("8.1.3",self.base,self.root)
+            check_worktree({"8.1.3":False},self.base,self.root)
         (self.root/"scripts/evil.py").unlink()
         config=self.config("8.1.3")
         config["source"]["sha512"]="b"*128
         self.write("ffmpeg/8.1.3.yaml",config)
         with self.assertRaisesRegex(ValueError,"source identity"):
-            check_worktree("8.1.3",self.base,self.root)
+            check_worktree({"8.1.3":False},self.base,self.root)
 
 
 if __name__ == "__main__":

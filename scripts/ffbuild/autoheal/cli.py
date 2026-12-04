@@ -9,100 +9,84 @@ from pathlib import Path
 
 import yaml
 
-from . import triage
-from .models import validate_triage
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ffbuild autoheal")
     commands = parser.add_subparsers(dest="action", required=True)
-    read = commands.add_parser("triage", help="Read a completed CI run and classify failures")
-    read.add_argument("--run-id", type=int, required=True)
-    read.add_argument("--attempt", type=int)
-    read.add_argument("--yaml")
-    read.add_argument("--plan-attempt", type=int)
-    read.add_argument("--output", type=Path, default=Path("autoheal-triage.json"))
-    read.add_argument("--github-output", action="store_true")
-    inspect = commands.add_parser("inspect", help="Inspect a saved triage report")
-    inspect.add_argument("--triage", type=Path, required=True)
-    prepare = commands.add_parser("prepare", help="Bind the failed source and generate dependency Seed")
-    prepare.add_argument("--triage", type=Path, required=True)
-    prepare.add_argument("--yaml", required=True)
-    prepare.add_argument("--github-output", action="store_true")
+    collect = commands.add_parser("collect", help="Collect all current trusted failed builds")
+    collect.add_argument("--output", type=Path, required=True)
+    collect.add_argument("--github-output",action="store_true")
+    prepare = commands.add_parser("prepare", help="Bind the collected source set and generate one dependency plan")
+    prepare.add_argument("--collection",type=Path,required=True)
+    prepare.add_argument("--collection-sha256",required=True)
+    prepare.add_argument("--github-output",action="store_true")
     commands.add_parser("preflight", help="Require exact dependency cache coverage before starting Pi")
     for action in ("build", "test", "smoke"):
         command = commands.add_parser(action, help="Validate a selected native FFmpeg target")
+        command.add_argument("version", help="Authorized FFmpeg version or master")
         command.add_argument("spec", help="ffmpeg[all-gpl[,static]]:<triplet>")
         if action == "build":
             command.add_argument("--clean", action="store_true")
     commands.add_parser("status", help="Show current candidate and target runtime capabilities")
-    repair = commands.add_parser("repair", help="Investigate and generate a scoped candidate patch")
-    repair.add_argument("--triage", type=Path, required=True)
-    repair.add_argument("--yaml", required=True)
-    repair.add_argument("--output", type=Path, default=Path("repair-output"))
-    for name in ("audit", "audit-gate"):
-        audit = commands.add_parser(name, help="Independently audit or require approval for a candidate")
-        audit.add_argument("--triage", type=Path, required=True)
-        audit.add_argument("--yaml", required=True)
-        audit.add_argument("--output", type=Path, default=Path("repair-output"))
-        audit.add_argument("--audit-output", type=Path, default=Path("audit-output"))
-        audit.add_argument("--github-output", action="store_true")
-        if name == "audit":
-            audit.add_argument("--logs", type=Path)
-    deliver = commands.add_parser("deliver", help="Deliver an independently audited candidate")
-    deliver.add_argument("--triage", type=Path, required=True)
-    deliver.add_argument("--yaml", required=True)
-    deliver.add_argument("--output", type=Path, default=Path("repair-output"))
-    deliver.add_argument("--audit-output", type=Path, default=Path("audit-output"))
+    repair = commands.add_parser("repair", help="Repair authorized versions and export committed candidates")
+    repair.add_argument("--output", type=Path, required=True)
+    repair.add_argument("--github-output",action="store_true")
+    for name in ("audit","audit-gate","deliver"):
+        command=commands.add_parser(name,help="Review or deliver the exact projected commit series")
+        command.add_argument("--collection",type=Path,required=True)
+        command.add_argument("--collection-sha256",required=True)
+        command.add_argument("--output",type=Path,required=True)
+        command.add_argument("--audit-output",type=Path,required=True)
+        command.add_argument("--github-output",action="store_true")
+        if name=="audit":
+            command.add_argument("--logs",type=Path)
+        else:
+            command.add_argument("--audit-sha256",required=True)
     check = commands.add_parser("check-pr", help="Validate a bot PR total file scope")
     check.add_argument("--yaml", required=True)
     check.add_argument("--base", required=True)
     check.add_argument("--head", required=True)
     commands.add_parser("check-worktree", help="Check the current Agent candidate against its bound version and base")
-    sync = commands.add_parser("merge", help="Merge a bot PR after independent full CI and audit")
-    sync.add_argument("--triage", type=Path, required=True)
+    merge=commands.add_parser("merge",help="Verify and merge current accepted proposals")
+    merge.add_argument("--check",action="store_true")
+    merge.add_argument("--expected")
+    merge.add_argument("--github-output",action="store_true")
+    refresh_audit=commands.add_parser("refresh-audit",help="Independently review stale proposal projections")
+    refresh_audit.add_argument("--audit-output",type=Path,required=True)
+    refresh_audit.add_argument("--github-output",action="store_true")
+    refresh=commands.add_parser("refresh",help="Verify and deliver exactly reviewed refresh projections")
+    refresh.add_argument("--audit-output",type=Path,required=True)
+    refresh.add_argument("--audit-sha256",required=True)
+    refresh.add_argument("--check",action="store_true")
+    refresh.add_argument("--github-output",action="store_true")
     return parser
 
 
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
-    if args.action == "triage":
-        report = triage.triage_run(args.run_id, args.attempt, version=args.yaml, plan_attempt=args.plan_attempt)
-        triage.write_json(args.output, report)
+    if args.action == "collect":
+        from .collect import collect
+        result = collect(args.output)
+        from ..acceptance import sha256
+        outputs = {"main":result["main"],"collection_sha256":sha256(args.output/"collect.json"),
+                   "versions":len(result["incidents"]),
+                   "eligible":sum(i["repairable"] is True for i in result["incidents"]),
+                   "main_deferred":str(result["main_deferred"]).lower()}
         if args.github_output:
-            path = os.environ.get("GITHUB_OUTPUT")
-            if not path:
-                raise ValueError("GITHUB_OUTPUT is required")
-            with open(path, "a", encoding="utf-8") as output:
-                output.write("repair_target=" + report["repair_target"] + "\n")
-                bot = (report["pr"] if report.get("pr") and
-                       report["pr"]["author"] == "ffmpeg-dev[bot]" and
-                       report.get("verified_version_ci") else None)
-                output.write("bot_pr=" + str(bot["number"] if bot else "") + "\n")
-                output.write("bot_target=" + ((report["source"].get("request") or {}).get("yaml", "") if bot else report["repair_target"]) + "\n")
-        from .repair import step_summary
-        lines = [f"## Triage — CI {args.run_id}, attempt {report['source']['run_attempt']}"]
-        for group in report["groups"]:
-            lines.append(f"- FFmpeg {group['yaml']}: {len(group['jobs'])} failed targets, {group['classification']}; "
-                         + ("repair eligible" if group["repairable"] else group.get("decision", "not eligible")))
-        for item in report["diagnostics"]:
-            lines.append(f"- Non-repairable job: {item['phase']} / {item['classification']}")
-        lines.append("Next: " + ("Repair " + report["repair_target"] if report["repair_target"] else
-                                 "Merge full verified PR" if report.get("verified_version_ci") else "No candidate repair"))
-        print("\n".join(lines), flush=True)
-        step_summary("\n".join(lines))
+            with open(os.environ["GITHUB_OUTPUT"],"a",encoding="utf-8") as stream:
+                for key,value in outputs.items():
+                    stream.write(f"{key}={value}\n")
+        print(json.dumps(outputs))
     elif args.action == "check-worktree":
         from .scope import check_worktree
         from ..versions import ROOT
         try:
-            context = json.loads(Path("agent_context.json").read_text(encoding="utf-8"))
-            # The supervising runner sets the authoritative target and base.
-            target = os.environ["FFBUILD_REPAIR_TARGET"]
-            base = os.environ["FFBUILD_REPAIR_BASE"]
-            if context.get("target_yaml") != target or context.get("base_sha") != base:
-                raise ValueError("Agent context differs from the supervised repair scope")
-            paths = check_worktree(target, base, ROOT)
-            print(json.dumps({"ok": True, "target": target, "paths": paths}))
+            from . import build as native
+            context = native.context()
+            authorized = {v:t["allow_new"] for v,t in context["targets"].items()}
+            paths = check_worktree(authorized, context["base_sha"], ROOT)
+            print(json.dumps({"ok": True, "targets": list(authorized), "paths": paths}))
         except (ValueError, KeyError, OSError, yaml.YAMLError, subprocess.CalledProcessError) as exc:
             print(json.dumps({"ok": False, "violations": [str(exc)]}, ensure_ascii=False))
             raise SystemExit(1)
@@ -114,9 +98,9 @@ def main(argv: list[str] | None = None) -> None:
             elif args.action == "status":
                 print(json.dumps(native.status(), indent=2))
             else:
-                result = native.record_feedback(args.action, args.spec, lambda: (
-                    native.build(args.spec, clean=args.clean) if args.action == "build"
-                    else native.test(args.spec, rebuild_tester=args.action == "test")))
+                result = native.record_feedback(args.action, args.version, args.spec, lambda: (
+                    native.build(args.version, args.spec, clean=args.clean) if args.action == "build"
+                    else native.test(args.version, args.spec, rebuild_tester=args.action == "test")))
                 print(json.dumps(result, indent=2))
         except native.EnvironmentFailure as exc:
             print(f"environment_failed: {exc}")
@@ -127,47 +111,55 @@ def main(argv: list[str] | None = None) -> None:
     elif args.action == "check-pr":
         from .scope import check_pr
         from ..versions import ROOT
-        print("Verified PR files:", check_pr(args.yaml, args.base, args.head, ROOT))
+        print("Verified PR files:", check_pr({args.yaml:False}, args.base, args.head, ROOT))
+    elif args.action in ("merge","refresh-audit","refresh"):
+        from . import delivery, refresh, series, audit
+        if args.action=="merge":
+            if not args.check and not args.expected:
+                raise ValueError("Remote update requires a read-only gate identity")
+            outputs=delivery.merge_current(check=args.check,expected=json.loads(args.expected) if args.expected else None)
+        elif args.action=="refresh-audit":
+            record=refresh.review_current(Path.cwd(),args.audit_output)
+            outputs={"ready":str(bool(record["binding"]["refresh"])).lower(),
+                     "main":record["binding"]["main"],
+                     "audit_sha256":series.file_digest(args.audit_output/"audit.json",audit.MAX_RECORD)}
+        elif args.check:
+            record=refresh.verify_current(Path.cwd(),args.audit_output,args.audit_sha256)
+            outputs={"ready":str(bool(record["binding"]["refresh"])).lower()}
+        else:
+            refresh.deliver_current(Path.cwd(),args.audit_output,args.audit_sha256)
+            outputs={"ready":"false"}
+        if args.github_output:
+            with open(os.environ["GITHUB_OUTPUT"],"a",encoding="utf-8") as stream:
+                for key,value in outputs.items():
+                    stream.write(f"{key}={value}\n")
+        print(json.dumps(outputs))
     else:
-        report = json.loads(args.triage.read_text(encoding="utf-8"))
-        if args.action == "inspect":
-            print(json.dumps(report, indent=2, ensure_ascii=False))
-        elif args.action == "prepare":
-            if not report.get("trusted_repair_source"):
-                raise ValueError("Untrusted source cannot prepare Repair")
-            from .repair import prepare
-            outputs = prepare(report, args.yaml)
-            if args.github_output:
-                from ..ci import cache_request
-                request = cache_request("downloads", tag=os.environ["VCPKG_TAG"],
-                                        deps_hash=outputs["download_deps"])
-                outputs.update(download_key=request["key"], download_prefix=request["prefix"])
-                with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
-                    for key, value in outputs.items():
-                        file.write(f"{key}={value}\n")
-            print(json.dumps(outputs))
-        elif args.action == "repair":
-            if not report.get("trusted_repair_source"):
-                raise ValueError("Untrusted source cannot execute Repair")
-            validate_triage(report, args.yaml)
+        from ..versions import ROOT
+        from . import github, audit, series
+        from .workspace import bind_collection, prepare_collected
+        if args.action=="prepare":
+            outputs=prepare_collected(args.collection,args.collection_sha256)
+        elif args.action=="repair":
             from .repair import repair
-            repair(report, args.yaml, args.output)
-        elif args.action in ("audit", "audit-gate"):
-            if not report.get("trusted_repair_source"):
-                raise ValueError("Untrusted source cannot enter audit")
-            from .audit import audit, verify_delivery
-            approved = (audit(report, args.yaml, args.output, args.audit_output, logs=args.logs) if args.action == "audit"
-                        else verify_delivery(report, args.yaml, args.output, args.audit_output))
-            if args.github_output:
-                with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
-                    file.write("approved=" + str(approved).lower() + "\n")
-            print("Audit:", "approved" if approved else "not approved")
-        elif args.action == "deliver":
-            if not report.get("trusted_repair_source"):
-                raise ValueError("Untrusted source cannot execute Delivery")
-            validate_triage(report, args.yaml)
-            from .delivery import deliver
-            deliver(report, args.yaml, args.output, args.audit_output)
-        elif args.action == "merge":
-            from .delivery import merge
-            merge(report)
+            outputs={"candidate":str(repair(args.output)).lower()}
+        else:
+            workspace=bind_collection(args.collection,args.collection_sha256,root=ROOT)
+            if args.action=="audit":
+                record=audit.run(ROOT,workspace,args.output,args.audit_output,
+                                        repo=github.repository(),logs=args.logs)
+                outputs={"approved":str(bool(record["approved"])).lower(),
+                         "audit_sha256":series.file_digest(args.audit_output/"audit.json",audit.MAX_RECORD)}
+            elif args.action=="audit-gate":
+                record=audit.verify(ROOT,workspace,args.output,args.audit_output,
+                                           repo=github.repository(),expected_digest=args.audit_sha256)
+                outputs={"approved":str(bool(record["approved"])).lower()}
+            else:
+                from .delivery import deliver
+                deliver(ROOT,workspace,args.output,args.audit_output,expected_digest=args.audit_sha256)
+                outputs={}
+        if args.github_output:
+            with open(os.environ["GITHUB_OUTPUT"],"a",encoding="utf-8") as stream:
+                for key,value in outputs.items():
+                    stream.write(f"{key}={value}\n")
+        print(json.dumps(outputs))

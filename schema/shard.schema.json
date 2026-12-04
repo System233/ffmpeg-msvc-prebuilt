@@ -165,6 +165,11 @@
           "const": "legacy-lgpl-licensing",
           "description": "Historical LGPL licensing notice; localized explanation and update-history link."
         },
+        "validation_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Build and acceptance contract identity."
+        },
         "recipe_hash": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$",
@@ -184,6 +189,9 @@
         ],
         "recipe_hash": [
           "format"
+        ],
+        "validation_hash": [
+          "recipe_hash"
         ]
       },
       "allOf": [

@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 from test_autoheal_native import consumer_evidence
-from ffbuild.autoheal import runner, build as native
+from ffbuild.autoheal import runner, build as native, series
 
 SPEC = "ffmpeg[all-gpl]:x64-windows"
 CHECK = {"spec": SPEC, "jobs": [1], "reason": "reproduces failure"}
@@ -69,42 +69,43 @@ class Supervisor(unittest.TestCase):
         runner.git("config", "commit.gpgsign", "false")
         self.target = Path("ffmpeg/8.1.1.yaml")
         self.target.parent.mkdir()
-        self.target.write_text("original\n")
+        self.target.write_text("extends: base\nsource:\n  method: git\n  repo: ffmpeg/ffmpeg\n  ref: n8.1.1\n  sha512: '"+ "a"*128 +"'\n",encoding="utf-8")
+        Path("ffmpeg/base.yaml").write_text("{}\n")
+        Path("ffmpeg/8.1.yaml").write_text("extends: base\n")
+        Path("patches").mkdir()
+        Path("patches/fixture").write_text("fixture")
         prompt = Path("scripts/ffbuild/autoheal/prompts/repair.md")
         prompt.parent.mkdir(parents=True)
         prompt.write_text("repair")
         runner.git("add", ".")
         runner.git("commit", "-qm", "baseline")
         self.base = runner.git("rev-parse", "HEAD")
-        self.data = {"base_sha": self.base, "target_yaml": "8.1.1",
-                     "diagnostics": [{"job_id": 1, "build_plan":
-                         {"triplet": "x64-windows", "license": "gpl", "linkage": "shared"}}]}
-        self.directory = Path.cwd() / "runtime"
+        self.data = {"base_sha": self.base, "targets":{"8.1.1":{"base_sha":self.base,"target_yaml":"8.1.1","allow_new":False,
+                     "diagnostics":[{"job_id":1,"build_plan":{"triplet":"x64-windows","license":"gpl","linkage":"shared"}}]}}}
+        self.runtime = tempfile.TemporaryDirectory()
+        self.addCleanup(self.runtime.cleanup)
+        self.directory = Path(self.runtime.name)
         for obj, name, value in [(native, "context", self.data), (native, "runtime_dir", self.directory),
                                  (runner, "configure_pi", (["pi"], {}))]:
             patch = mock.patch.object(obj, name, return_value=value)
             patch.start()
             self.addCleanup(patch.stop)
-        patch = mock.patch.object(runner, "check_worktree", side_effect=self.scope)
-        patch.start()
-        self.addCleanup(patch.stop)
-
-    def scope(self, *args, **kwargs):
-        changed = runner.git("diff", "--name-only", self.base)
-        if not changed:
-            if kwargs.get("allow_empty"):
-                return []
-            raise ValueError("no candidate")
-        if changed != self.target.as_posix():
-            raise ValueError("out of scope")
-        return [changed]
-
+        for name,kwargs in (
+                ("prepare_port",{"return_value":Path("fixture-port")}),
+                ("job_for",{"return_value":{"yaml":"8.1.1","package":"ffmpeg[all-gpl]","triplet":"x64-windows"}}),
+                ("feedback_identity",{"side_effect":lambda job,port: self.target.read_text()})):
+            item = mock.patch.object(native,name,**kwargs)
+            item.start()
+            self.addCleanup(item.stop)
     def candidate(self, *args, **kwargs):
-        self.target.write_text("fixed\n")
+        self.target.write_text(runner.git("show",self.base+":ffmpeg/8.1.1.yaml")+"\n# fixed\n")
         Path("fix_report.md").write_text("Observed compile error; restore macro; local build passed.\n")
         runner.git("add", str(self.target))
-        self.directory.mkdir(parents=True, exist_ok=True)
-        (self.directory / "last-result.json").write_text(json.dumps(dict(RESULT, tree=runner.git("write-tree"))))
+        if runner.git("diff","--cached","--name-only"):
+            runner.git("commit","-qm","fix(8.1.1): correct test declaration")
+        self.result_path = native.target_dir("8.1.1", SPEC)/"last-result.json"
+        self.result_path.parent.mkdir(parents=True, exist_ok=True)
+        self.result_path.write_text(json.dumps(dict(RESULT, yaml="8.1.1", tree=runner.git("write-tree"), recipe_identity=self.target.read_text())))
         return 0
 
     def test_agent_local_feedback_does_not_trigger_a_second_build(self):
@@ -113,19 +114,19 @@ class Supervisor(unittest.TestCase):
              mock.patch.object(native, "build") as worker:
             self.assertEqual(0, runner.supervise())
         worker.assert_not_called()
-        self.assertEqual(self.base, runner.git("rev-parse", "HEAD"))
+        self.assertNotEqual(self.base, runner.git("rev-parse", "HEAD"))
         self.assertFalse(Path("validation-plan.json").exists())
 
     def test_missing_local_feedback_resumes_and_is_bounded(self):
         def incomplete(*args, **kwargs):
             self.candidate()
-            (self.directory / "last-result.json").unlink()
+            self.result_path.unlink()
             return 0
         with mock.patch.object(runner, "run_pi", side_effect=incomplete) as pi, mock.patch.object(native, "build") as worker:
             self.assertEqual(6, runner.supervise())
         self.assertEqual(3, pi.call_count)
         worker.assert_not_called()
-        self.assertEqual(self.base, runner.git("rev-parse", "HEAD"))
+        self.assertNotEqual(self.base, runner.git("rev-parse", "HEAD"))
 
     def test_changed_candidate_cannot_claim_old_local_feedback(self):
         def changed(*args, **kwargs):
@@ -143,6 +144,19 @@ class Supervisor(unittest.TestCase):
         worker.assert_not_called()
         self.assertEqual(self.base, runner.git("rev-parse", "HEAD"))
 
+    def test_progressing_agent_is_not_limited_to_three_turns(self):
+        turns = []
+        def progress(*args,**kwargs):
+            turns.append(len(turns)+1)
+            if len(turns) < 5:
+                self.target.write_text(runner.git("show",self.base+":ffmpeg/8.1.1.yaml")+"\n# attempt "+str(len(turns))+"\n")
+                runner.git("add",str(self.target))
+                return 0
+            return self.candidate()
+        with mock.patch.object(runner,"run_pi",side_effect=progress):
+            self.assertEqual(0,runner.supervise())
+        self.assertEqual(5,len(turns))
+
     def test_agent_failure_is_bounded(self):
         with mock.patch.object(runner, "run_pi", return_value=1) as pi:
             self.assertEqual(6, runner.supervise())
@@ -150,8 +164,8 @@ class Supervisor(unittest.TestCase):
 
     def test_public_progress_excludes_raw_payloads_and_streams_build(self):
         event = {"type":"tool_execution_start","toolName":"powershell","toolCallId":"1",
-                 "args":{"command":'python -m ffbuild autoheal build "ffmpeg[all-gpl]:x64-windows"'}}
-        self.assertEqual("[Agent] build ffmpeg[all-gpl]:x64-windows", runner.public_progress(event))
+                 "args":{"command":'python -m ffbuild autoheal build 8.1.1 "ffmpeg[all-gpl]:x64-windows"'}}
+        self.assertEqual("[Agent] build 8.1.1 ffmpeg[all-gpl]:x64-windows", runner.public_progress(event))
         active = {}
         runner.build_progress(event, active)
         update = {"type":"tool_execution_update","toolCallId":"1",

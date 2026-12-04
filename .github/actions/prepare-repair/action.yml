@@ -1,8 +1,11 @@
 name: Prepare native repair environment
 description: Bind the original source, restore dependency caches and prepare the pinned source
 inputs:
-  target:
-    description: Authenticated failed FFmpeg version
+  collection:
+    description: Authenticated failure collection directory
+    required: true
+  collection-sha256:
+    description: Collection index digest
     required: true
   cache-dir:
     description: Current binary cache directory
@@ -27,9 +30,10 @@ runs:
       id: source
       env:
         GH_TOKEN: ${{ github.token }}
-        TARGET_YAML: ${{ inputs.target }}
+        COLLECTION: ${{ inputs.collection }}
+        COLLECTION_SHA256: ${{ inputs.collection-sha256 }}
       shell: pwsh
-      run: python -m ffbuild autoheal prepare --triage autoheal-triage.json --yaml $env:TARGET_YAML --github-output
+      run: python -m ffbuild autoheal prepare --collection "$env:COLLECTION" --collection-sha256 $env:COLLECTION_SHA256 --github-output
     - name: Restore shared dependency downloads
       uses: actions/cache/restore@v5
       with:
@@ -70,7 +74,6 @@ runs:
           ${{ fromJSON(steps.source.outputs.seeds)[3].prefix }}
     - name: Prepare MSVC and pinned source
       env:
-        FFBUILD_REPAIR_TARGET: ${{ inputs.target }}
         FFBUILD_REPAIR_BASE: ${{ steps.source.outputs.base }}
         FFBUILD_REPAIR_CONTEXT_SHA256: ${{ steps.source.outputs.context_sha256 }}
         FFBUILD_REPAIR_CONTRACT_SHA256: ${{ steps.source.outputs.contract_sha256 }}

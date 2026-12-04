@@ -106,9 +106,13 @@ class MatrixAndPolicyTests(unittest.TestCase):
             (ROOT / ".github/workflows/validate.yml").read_text(encoding="utf-8"),
             Loader=yaml.BaseLoader)
         run = workflow["jobs"]["all-checks-passed"]["steps"][0]["run"]
+        self.assertEqual("ubuntu-latest", workflow["jobs"]["scope"]["runs-on"])
+        self.assertEqual("needs.scope.outputs.versions == ''", workflow["jobs"]["validate"]["if"])
+        self.assertIn('test "$SCOPE_RESULT" = success', run)
+        self.assertIn('test "$VALIDATE_RESULT" = skipped', run)
         self.assertIn('test "$VALIDATE_RESULT" = success', run)
         self.assertIn('test "$BUILD_RESULT" = success', run)
-        self.assertIn('if [[ -n "$VERSION" ]]', run)
+        self.assertIn('if [[ -n "$VERSIONS" ]]', run)
         self.assertIn('test "$BUILD_RESULT" = skipped', run)
 
 

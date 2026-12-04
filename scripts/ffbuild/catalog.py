@@ -11,7 +11,7 @@ from copy import deepcopy
 from urllib.parse import quote, urlsplit
 
 
-from .identity import archive_name, date_suffix, record_release_tag, variant_name, release_order, ASSET_KINDS, expected_asset_kinds, is_lts, PACKAGE_FORMAT_VERSION
+from .identity import archive_name, date_suffix, record_release_tag, variant_name, release_order, ASSET_KINDS, expected_asset_kinds, is_lts, PACKAGE_FORMAT_VERSION, source_pin_key
 
 SCHEMA = 1
 LEGACY_LGPL_NOTE = "legacy-lgpl-licensing"
@@ -187,6 +187,16 @@ def _variant(record: dict, release_date: str) -> dict:
     result = {"format": fmt}
     if "recipe_hash" in record:
         result["recipe_hash"] = record["recipe_hash"]
+    if "source_pin" in record:
+        source_pin_key(record["source_pin"])
+        if record.get("source_commit") and record["source_pin"]["ref"] != record["source_commit"]:
+            raise ValueError("Catalog Master pin differs from source commit")
+        result["source_pin"] = record["source_pin"]
+    if "validation_hash" in record:
+        if ("recipe_hash" not in record or not isinstance(record["validation_hash"], str)
+                or not HASH.fullmatch(record["validation_hash"])):
+            raise ValueError("Invalid acceptance identity")
+        result["validation_hash"] = record["validation_hash"]
     if "abi_hash" in record:
         if not HASH.fullmatch(record["abi_hash"]):
             raise ValueError("Invalid historical/observed ABI")
@@ -234,8 +244,8 @@ def release_from_records(records: list[dict], *, require_complete: bool = True) 
             raise ValueError("Master requires full commit")
         release.update(version=version, commit=commit)
     for row in records:
-        if (row["version"], row["channel"], row.get("source_commit"), record_release_tag(row)) != (
-                version, channel, first.get("source_commit"), tag):
+        if (row["version"], row["channel"], row.get("source_commit"), source_pin_key(row.get("source_pin")), record_release_tag(row)) != (
+                version, channel, first.get("source_commit"), source_pin_key(first.get("source_pin")), tag):
             raise ValueError("Mixed release identities")
         slot = _slot(row)
         if slot in release["variants"]:
@@ -275,13 +285,20 @@ def load_shard(root: Path, kind: str, key: str | int) -> dict:
         if "commit" in r and not re.fullmatch(r"[0-9a-f]{40}", r["commit"]):
             raise ValueError("Invalid master commit")
         for slot, v in r["variants"].items():
-            if not SLOT.fullmatch(slot) or set(v) - {"abi", "recipe_hash", "format", "date", "note", "recipe_abi", *ASSET_KINDS}:
+            if not SLOT.fullmatch(slot) or set(v) - {"abi", "recipe_hash", "validation_hash", "source_pin", "format", "date", "note", "recipe_abi", *ASSET_KINDS}:
                 raise ValueError("Invalid catalog variant")
             modern = "recipe_hash" in v or "abi" in v
             if modern != ("format" in v) or (modern and (
                     any(not isinstance(v[k], str) or not HASH.fullmatch(v[k]) for k in ("abi", "recipe_hash") if k in v)
                     or type(v["format"]) is not int or v["format"] != PACKAGE_FORMAT_VERSION)):
                 raise ValueError("Invalid catalog ABI or format")
+            if "source_pin" in v:
+                source_pin_key(v["source_pin"])
+                if r.get("commit") and v["source_pin"]["ref"] != r["commit"]:
+                    raise ValueError("Catalog Master pin differs from source commit")
+            if "validation_hash" in v and ("recipe_hash" not in v or
+                    not isinstance(v["validation_hash"], str) or not HASH.fullmatch(v["validation_hash"])):
+                raise ValueError("Invalid catalog acceptance identity")
             if modern:
                 expected_tag = "ffmpeg-" + ("master" if kind == "master" else key) + "-" + date_suffix(r["date"])
                 if not re.fullmatch(re.escape(expected_tag) + r"(?:R(?:[2-9]|[1-9][0-9]))?", r["tag"]):
@@ -340,6 +357,10 @@ def expanded(kind: str, key: str | int, release: dict) -> list[dict]:
                 row["variant_id"] = variant_name(version, 0, triplet, linkage, license_, recipe_hash=v["recipe_hash"])
             else:
                 row["variant_id"] = variant_name(version, 0, triplet, linkage, license_, abi_hash=v["abi"])
+        if "source_pin" in v:
+            row["source_pin"] = v["source_pin"]
+        if "validation_hash" in v:
+            row["validation_hash"] = v["validation_hash"]
         if "recipe_abi" in v:
             row["recipe_abi"] = v["recipe_abi"]
         result.append(row)

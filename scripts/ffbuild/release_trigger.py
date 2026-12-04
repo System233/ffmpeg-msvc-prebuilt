@@ -20,6 +20,7 @@ BOT = "ffmpeg-dev[bot]"
 _TAG = re.compile(r"ffmpeg-(master|\d+\.\d+(?:\.\d+)?)-(\d{6})(?:R(?:[2-9]|[1-9][0-9]))?")
 _AUTO = re.compile(r"auto/ffmpeg-(\d+\.\d+(?:\.\d+)?)")
 _REPAIR = re.compile(r"autoheal/(master|\d+\.\d+(?:\.\d+)?)/[0-9a-f]{16}(?:-r[1-9]\d*)?")
+_BATCH = re.compile(r"autoheal/batch/[0-9a-f]{16}(?:-r[1-9]\d*)?")
 
 
 def git(*args: str, cwd: Path | None = None) -> str:
@@ -35,8 +36,8 @@ def parse_tag(tag: str) -> tuple[str, str]:
     return version_name(match[1]), day.isoformat()
 
 
-def automatic_pr(pr: dict, repo: str) -> tuple[str, str] | None:
-    """Return (target, kind); malformed bot PRs fail closed, humans stay quick."""
+def automatic_pr(pr: dict, repo: str) -> dict[str,bool] | None:
+    """Authenticate the full version scope; values authorize new declarations."""
     head = pr.get("head") or {}
     branch = head.get("ref", "")
     reserved = branch.startswith(("auto/ffmpeg-", "autoheal/", "fix/ffmpeg-"))
@@ -44,17 +45,23 @@ def automatic_pr(pr: dict, repo: str) -> tuple[str, str] | None:
     bot = (pr.get("user") or {}).get("login") == BOT
     if not bot or not same_repo:
         return None
-    labels = [v.get("name", "") for v in pr.get("labels", []) if isinstance(v, dict)]
+    labels = [v.get("name","") for v in pr.get("labels",[]) if isinstance(v,dict)]
     version_labels = [v for v in labels if v.startswith("version:")]
     if not reserved and not version_labels:
         return None
-    match = _AUTO.fullmatch(branch) or _REPAIR.fullmatch(branch)
-    if not match or (pr.get("base") or {}).get("ref") != "main":
+    if (pr.get("base") or {}).get("ref") != "main":
         raise ValueError("Invalid automatic version PR branch/base")
-    version = version_name(match[1])
-    if version_labels != ["version:" + version]:
+    versions = [version_name(v.removeprefix("version:")) for v in version_labels]
+    if len(set(versions)) != len(versions) or not versions:
+        raise ValueError("Automatic PR requires unique version labels")
+    if _BATCH.fullmatch(branch):
+        if "master" in versions:
+            raise ValueError("Master must retain an independent pinned proposal")
+        return {v:False for v in sorted(versions)}
+    match = _AUTO.fullmatch(branch) or _REPAIR.fullmatch(branch)
+    if not match or versions != [match[1]]:
         raise ValueError("Automatic PR requires exactly one matching version label")
-    return version, "new" if _AUTO.fullmatch(branch) else "repair"
+    return {match[1]:bool(_AUTO.fullmatch(branch))}
 
 
 def snapshot(value: dict) -> dict:
@@ -86,85 +93,72 @@ def output(values: dict, github_output: bool) -> None:
 def pr_gate(payload: dict, repo: str) -> dict:
     pr = payload.get("pull_request")
     if not pr:
-        return {"version": ""}
+        return {"versions": ""}
     target = automatic_pr(pr, repo)
     if not target:
-        return {"version": ""}
+        return {"versions": ""}
     from .autoheal.scope import check_pr
-    version, kind = target
     base, head = commit_sha(pr["base"]["sha"]), commit_sha(pr["head"]["sha"])
     # Guard code is loaded from base; check_pr reads candidate blobs from Git,
     # not from the currently checked-out working tree.
-    check_pr(version, base, head, Path.cwd(), allow_new=kind == "new")
-    return {"version": version}
+    check_pr(target, base, head, Path.cwd())
+    return {"versions": json.dumps(sorted(target),separators=(",",":"))}
 
 
 def prior_source_pins(environ: dict[str, str]) -> dict[str, dict]:
+    """Recover source pins from verified prior root Plans of this exact run."""
     attempt = int(environ.get("GITHUB_RUN_ATTEMPT") or "1")
     if attempt <= 1:
         return {}
     from .autoheal import github
-    import tempfile
+    from .run_artifacts import attempts, plan_generations
+    from .acceptance import artifact_identity
+    from .planner import require_coverage
+    from tempfile import TemporaryDirectory
     run_id = int(environ["GITHUB_RUN_ID"])
     artifacts = github.collection(f"repos/{github.repository()}/actions/runs/{run_id}/artifacts", "artifacts")
-    candidates = [(int(m[1]), a) for a in artifacts
-                  if (m := re.fullmatch(r"ffbuild-plans-a([1-9]\d*)", a.get("name", ""))) and int(m[1]) < attempt]
-    if not candidates:
-        return {}
-    _, artifact = max(candidates, key=lambda item: item[0])
-    if artifact.get("expired"):
-        raise ValueError("Previous plan expired; start a new explicit build")
+    history = list(attempts(run_id, attempt-1))
+    generations = plan_generations(history, artifacts)
     result = {}
-    with tempfile.TemporaryDirectory(prefix="ffbuild-source-") as tmp:
-        directory = Path(tmp)
-        github.download_artifact(run_id, artifact["name"], directory)
-        for file in (directory / "versions").glob("*/ffbuild-source.json"):
-            prior = json.loads(file.read_text(encoding="utf-8"))
-            name = version_name(file.parent.name)
-            if prior.get("repository_commit") != environ.get("GITHUB_SHA") or prior.get("version") != name or prior.get("production") != "true":
-                raise ValueError("Prior source pin differs from dispatch request")
-            date_suffix(prior["date"])
-            if name == "master":
-                snapshot({k: prior[k] for k in ("ref", "commit", "sha512")})
-            result[name] = prior
+    # A previous successful Plan may omit already published versions. Do not
+    # forget earlier pins merely because a later Plan had no work for them.
+    for number, artifact in reversed(list(generations.items())):
+        if artifact is None:
+            producer = [j for n,_,jobs in history if n==number for j in jobs
+                        if j.get("name","").split(" / ")[-1]=="plan" and j.get("conclusion")!="skipped"][0]
+            if producer.get("conclusion")=="success" and any(
+                    a.get("name")==f"ffbuild-plans-a{number}" for a in artifacts):
+                raise ValueError("Previous Plan unavailable; start a new explicit build")
+            continue
+        artifact_identity(artifact)
+        with TemporaryDirectory(prefix="ffbuild-source-") as tmp:
+            directory = Path(tmp)
+            github.download_artifact(run_id, artifact["name"], directory)
+            for file in (directory / "versions").glob("*/ffbuild-plan.json"):
+                name = version_name(file.parent.name)
+                if file.is_symlink() or file.parent.is_symlink() or file.stat().st_size>8_000_000:
+                    raise ValueError("Invalid previous Plan")
+                plan=json.loads(file.read_text(encoding="utf-8"))
+                request=plan["request"]
+                require_coverage(plan)
+                if (plan.get("schema")!=3 or "required" not in plan or
+                        request.get("repository_commit")!=environ.get("GITHUB_SHA")
+                        or request.get("yaml")!=name or request.get("production") is not True
+                        or request.get("plan_attempt")!=number):
+                    raise ValueError("Prior source pin differs from dispatch request")
+                prior={"version":name,"date":request["date"],"production":"true",
+                       **{k:request[k] for k in ("ref","commit","sha512")}}
+                date_suffix(prior["date"])
+                if name=="master":
+                    snapshot({k:prior[k] for k in ("ref","commit","sha512")})
+                if name in result and result[name]!=prior:
+                    raise ValueError("Conflicting prior source pins within one run")
+                result[name]=prior
     return result
 
 
 def prior_source_pin(environ: dict[str, str], version: str) -> dict | None:
-    attempt = int(environ.get("GITHUB_RUN_ATTEMPT") or "1")
-    if attempt <= 1:
-        return None
-    modern = prior_source_pins(environ)
-    if modern:
-        return modern.get(version)
-    from .autoheal import github
-    import tempfile
-    run_id = int(environ["GITHUB_RUN_ID"])
-    artifacts = github.collection(f"repos/{github.repository()}/actions/runs/{run_id}/artifacts", "artifacts")
-    matching = []
-    for artifact in artifacts:
-        match = re.fullmatch(r"ffbuild-source-" + re.escape(version) + r"-a([1-9]\d*)", artifact.get("name", ""))
-        if match and int(match[1]) < attempt:
-            matching.append((int(match[1]), artifact))
-    if not matching:
-        # No source pin was successfully uploaded in a previous attempt.
-        return None
-    _, item = max(matching, key=lambda x: x[0])
-    if item.get("expired"):
-        raise ValueError("Previous source pin expired; start a new explicit build")
-    with tempfile.TemporaryDirectory(prefix="ffbuild-source-") as tmp:
-        directory = Path(tmp)
-        github.download_artifact(run_id, item["name"], directory)
-        file = directory / "ffbuild-source.json"
-        if not file.is_file() or file.stat().st_size > 4096:
-            raise ValueError("Missing prior source pin")
-        prior = json.loads(file.read_text(encoding="utf-8"))
-    if prior.get("repository_commit") != environ.get("GITHUB_SHA") or prior.get("version") != version or prior.get("production") != "true":
-        raise ValueError("Prior source pin differs from dispatch request")
-    date_suffix(prior["date"])
-    if version == "master":
-        snapshot({k: prior[k] for k in ("ref", "commit", "sha512")})
-    return {k: prior[k] for k in ("version", "date", "production", "ref", "commit", "sha512")}
+    return prior_source_pins(environ).get(version)
 
 
 def maintained_stable_versions(ref: str | None = None) -> list[str]:
@@ -298,13 +292,12 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
     if environ.get("GITHUB_EVENT_NAME") == "pull_request":
         pr = payload["pull_request"]
         selected = automatic_pr(pr, environ["GITHUB_REPOSITORY"])
-        if not selected or selected[0] != requested:
+        if not selected or requested not in selected:
             raise ValueError("Unauthorized automatic PR build target")
         # Recheck scope against the actual merge candidate, not just the head.
         from .autoheal.scope import check_pr
         base = commit_sha(pr["base"]["sha"])
-        check_pr(requested, base, git("rev-parse", "HEAD"), Path.cwd(),
-                 allow_new=selected[1] == "new")
+        check_pr(selected, base, git("rev-parse", "HEAD"), Path.cwd())
     elif not production and not manual_validation and not branch_validation:
         raise ValueError("Unauthorized native build event")
     version = version_name(requested)
@@ -408,50 +401,13 @@ def write_publication_tag(tag: str, commit: str, batch: str, *, release_record: 
     git("push", "origin", f"{ref}:{ref}")
 
 
-def complete_pr_build(version: str, planned: list[dict], jobs: list[dict]) -> bool:
-    from .targets import load_targets, require_complete_targets
-    try:
-        require_complete_targets(planned, version=version, targets=load_targets())
-    except ValueError:
-        return False
-    for row in planned:
-        suffix = "/ ffbuild-" + row["id"]
-        matches = [j for j in jobs if j.get("name", "").endswith(suffix)]
-        if len(matches) != 1 or matches[0].get("conclusion") != "success":
-            return False
-    return True
-
-
 def master_pr_pin(pr: dict) -> dict:
     """Reuse the exact upstream source from the initial failed Master run."""
-    from .autoheal import github
-    base, head = commit_sha(pr["base"]["sha"]), commit_sha(pr["head"]["sha"])
-    merge_base = git("merge-base", base, head)
-    first = git("rev-list", "--reverse", f"{merge_base}..{head}").splitlines()[0]
-    text = git("show", "-s", "--format=%B", first)
-    ids = re.findall(r"(?m)^Autoheal-Source-Run: ([1-9]\d*)$", text)
-    attempts = re.findall(r"(?m)^Autoheal-Source-Attempt: ([1-9]\d*)$", text)
-    if len(ids) != 1 or len(attempts) != 1:
-        raise ValueError("Master repair must reference its original failed build attempt")
-    from .autoheal.triage import _plan_from_artifact, production_request, _matching_job
-    run_id, attempt = int(ids[0]), int(attempts[0])
-    run, _, jobs, artifacts = github.run_data(run_id, attempt, allow_active=True)
-    # Old completed runs had one unprefixed plan; new runs share their
-    # namespace with other versions and must use the exact Master prefix.
-    from .run_artifacts import plan_artifact
-    version = "master" if run.get("name") in ("Build All", "Build Master", "Build Release") else None
-    selected = plan_artifact(run_id, attempt, artifacts, version=version)
-    plan = None
-    if selected:
-        generation, artifact, _ = selected
-        plan = _plan_from_artifact(run_id, generation, artifacts, artifact["created_at"], version=version)
-        if ((plan or {}).get("request") or {}).get("plan_attempt") != generation:
-            plan = None
-    request = production_request(run, plan)
-    if not request or request["yaml"] != "master" or not any(
-            j.get("conclusion") == "failure" and _matching_job(j, plan["jobs"]) for j in jobs):
-        raise ValueError("Master repair source is not the original failed Master build")
-    return snapshot({k: request[k] for k in ("ref", "commit", "sha512")})
+    from .autoheal.delivery import master_pin
+    approved = master_pin(pr,Path.cwd())
+    if approved is not None:
+        return approved
+    raise ValueError("Master repair requires an independently approved source pin")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -467,9 +423,6 @@ def main(argv: list[str] | None = None) -> None:
         output(pr_gate(event(), os.environ["GITHUB_REPOSITORY"]), args.github_output)
     else:
         result = build_gate(event(), os.environ)
-        if (result["production"] == "true" and args.github_output
-                and (result["version"] != "master" or result["commit"])):
-            Path("ffbuild-source.json").write_text(json.dumps(dict(result, repository_commit=os.environ["GITHUB_SHA"])), encoding="utf-8")
         output(result, args.github_output)
 
 

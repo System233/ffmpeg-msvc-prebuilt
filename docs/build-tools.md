@@ -74,10 +74,16 @@ packages the existing distribution format and performs SDK acceptance.
 A production publication must collect the exact successful planned workers
 and verify distribution digests, license evidence and the complete matrix.
 
-New records carry recipe_hash. Native ABI metadata, when observed in the
-installed package, remains informational for historical catalog readers.
-Legacy ABI-only records stay readable, but do not satisfy the new recipe
-identity. They require one successful recipe-based build before deduplication.
+New records carry recipe_hash and a separate validation_hash for the build
+and acceptance contract. Native ABI metadata remains informational.
+Historical records without both matching identities stay readable but cannot
+satisfy current deduplication. Recent completed production runs on main may
+supply individually successful workers, even when the overall run failed.
+The plan retains complete required coverage, schedules only missing targets,
+and records the exact worker acceptance evidence. Publication rechecks
+provenance and artifact digests, retaining the original artifact build date.
+Expired or mismatched evidence is a cache miss during planning; expiration
+after planning requires replanning, rather than publishing incomplete assets.
 Public ZIP filenames and catalog format 1 are unchanged.
 
     python -m ffbuild package --job-env FFBUILD_JOB --port-dir <package> --installed-root <installed> --source-tree <source>

@@ -10,10 +10,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ffbuild.autoheal import audit
+from ffbuild.autoheal import audit, scope
 from ffbuild.spec import load_recipe, validate_repair_declaration
 from ffbuild.versions import ROOT
-from test_autoheal_audit import report_for, write_candidate
 
 
 class StaticCandidateGate(unittest.TestCase):
@@ -38,7 +37,6 @@ class StaticCandidateGate(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-qm", "baseline")
         self.base = self.git("rev-parse", "HEAD")
-        self.report = report_for(self.base)
 
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.repo, text=True,
@@ -53,16 +51,10 @@ class StaticCandidateGate(unittest.TestCase):
             path.write_text(text, encoding="utf-8")
             paths.append(name)
         self.git("add", "-A")
-        self.git("commit", "-qm", "candidate")
-        patch = subprocess.check_output(["git", "format-patch", "-1", "--stdout", "--binary"], cwd=self.repo)
-        directory = self.folder / label
-        manifest = write_candidate(directory, self.report, patch, self.git("rev-parse", "HEAD"),
-                                   self.git("rev-parse", "HEAD^{tree}"))
-        manifest["paths"] = paths
-        manifest.pop("verification_origin", None)
-        (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-        self.git("reset", "--hard", self.base)
-        return directory
+        self.git("commit","-qm","fix(8.1.1): correct fixture declaration")
+        head=self.git("rev-parse","HEAD")
+        self.git("reset","--hard",self.base)
+        return head
 
     def test_control_plane_changes_rejected_before_model_or_native_build(self):
         recipe = (self.repo / "ffmpeg/8.1.1.yaml").read_text(encoding="utf-8") + "\n# fixture\n"
@@ -71,26 +63,12 @@ class StaticCandidateGate(unittest.TestCase):
                                   ".github/workflows/auto-heal.yml")):
             with self.subTest(name=name):
                 proposal = self.proposal({"ffmpeg/8.1.1.yaml": recipe, name: "inert unauthorized change\n"}, f"bad-{i}")
-                with mock.patch.object(audit, "responses") as model, self.assertRaisesRegex(ValueError, "Out of scope"):
-                    audit.audit(self.report, "8.1.1", proposal, self.folder/"audit-bad", root=self.repo)
+                with mock.patch.object(audit,"responses") as model, self.assertRaisesRegex(ValueError,"Out of scope"):
+                    scope.check_series(self.base,proposal,{"8.1.1":False},self.repo)
                 model.assert_not_called()
-        good = self.proposal({"ffmpeg/8.1.1.yaml": recipe}, "good")
-        from test_autoheal_audit import APPROVE
-        with mock.patch.object(audit, "api_config", return_value=mock.Mock(model="fixture")), mock.patch.object(audit, "review", return_value=(APPROVE, "resp_fixture")):
-            self.assertTrue(audit.audit(self.report, "8.1.1", good, self.folder/"audit-good", root=self.repo))
-        self.assertEqual(self.base, self.git("rev-parse", "HEAD"))
-
-    def test_audit_cannot_be_reused_for_another_candidate(self):
-        from test_autoheal_audit import APPROVE, write_verdict
-        recipe = (self.repo / "ffmpeg/8.1.1.yaml").read_text(encoding="utf-8")
-        first = self.proposal({"ffmpeg/8.1.1.yaml": recipe + "\n# first\n"}, "first")
-        second = self.proposal({"ffmpeg/8.1.1.yaml": recipe + "\n# second\n"}, "second")
-        binding, _, _ = audit.candidate_identity(self.report, "8.1.1", first)
-        out = self.folder/"approval"
-        write_verdict(out, binding, APPROVE)
-        self.assertTrue(audit.verify_delivery(self.report, "8.1.1", first, out))
-        with self.assertRaisesRegex(ValueError, "does not match"):
-            audit.verify_delivery(self.report, "8.1.1", second, out)
+        good=self.proposal({"ffmpeg/8.1.1.yaml":recipe},"good")
+        self.assertEqual(["8.1.1"],[e["target"] for e in scope.check_series(self.base,good,{"8.1.1":False},self.repo)])
+        self.assertEqual(self.base,self.git("rev-parse","HEAD"))
 
 
 class RecipeAndPatchGuard(unittest.TestCase):

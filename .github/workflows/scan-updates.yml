@@ -23,6 +23,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-python
+      - uses: actions/checkout@v6
+        with:
+          ref: data
+          path: data
+          persist-credentials: false
       - uses: actions/create-github-app-token@v3
         id: bot
         with:
