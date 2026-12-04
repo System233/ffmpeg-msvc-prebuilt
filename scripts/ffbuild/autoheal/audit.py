@@ -102,7 +102,7 @@ def responses(config: APIConfig, body: dict) -> dict:
 
 
 def git(root: Path, *args: str) -> str:
-    env = {k: v for k, v in os.environ.items() if k.upper() not in
+    env = {k: os.environ[k] for k in os.environ.keys() if k.upper() not in
            {"OPENAI_API_KEY", "GH_TOKEN", "GITHUB_TOKEN"}}
     return subprocess.check_output(["git", "-c", "core.hooksPath=/dev/null", *args],
                                    cwd=root, env=env, text=True, encoding="utf-8").strip()
@@ -387,8 +387,8 @@ def _binding(workspace: dict, manifest: dict, directory: Path) -> dict:
 def write_record(output: Path, record: dict) -> None:
     output.mkdir(parents=True,exist_ok=True)
     raw=json.dumps(record,ensure_ascii=False,indent=2)+"\n"
-    key=os.environ.get("OPENAI_API_KEY")
-    if (key and key in raw) or len(raw.encode("utf-8"))>MAX_RECORD:
+    from .trace import TOKEN, PEM, URL_AUTH, BEARER
+    if any(pattern.search(raw) for pattern in (TOKEN, PEM, URL_AUTH, BEARER)) or len(raw.encode("utf-8"))>MAX_RECORD:
         raise ValueError("Unsafe or oversized independent audit record")
     report=["# Independent commit-series audit","",
             "Only exact approved projected heads may be delivered. Full PR CI is pending."]

@@ -91,12 +91,14 @@ def export_repair(root: Path, workspace: dict, output: Path) -> dict:
     from .repair import candidate_report, redact
     manifest,feedback = repair_feedback(root,workspace)
     description = candidate_report(root/"fix_report.md")
-    key = os.environ.get("OPENAI_API_KEY")
-    if key:
-        contents = git(root,"diff","--binary","--full-index",manifest["base"],manifest["head"])
-        messages = git(root,"log","--format=%B",f"{manifest['base']}..{manifest['head']}")
-        if key in contents or key in messages:
-            raise ValueError("Candidate contains a repair API credential")
+    # No credential is provisioned to the Repair Runner. Reject recognizable
+    # credential material without fetching or comparing any real secret.
+    contents = git(root,"diff","--binary","--full-index",manifest["base"],manifest["head"])
+    messages = git(root,"log","--format=%B",f"{manifest['base']}..{manifest['head']}")
+    from .trace import TOKEN, PEM, URL_AUTH, BEARER
+    if any(pattern.search(contents) or pattern.search(messages)
+           for pattern in (TOKEN, PEM, URL_AUTH, BEARER)):
+        raise ValueError("Candidate contains recognizable credential material")
     collection = workspace["collection_sha256"]
     if not isinstance(collection,str) or len(collection)!=64 or any(c not in "0123456789abcdef" for c in collection):
         raise ValueError("Missing trusted collection binding")

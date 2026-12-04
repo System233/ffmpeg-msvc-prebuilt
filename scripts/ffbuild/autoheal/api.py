@@ -13,16 +13,25 @@ class APIConfig:
     model: str
 
 
-def api_config(*, audit: bool = False) -> APIConfig:
-    url = (os.environ.get("OPENAI_BASE_URL", "").strip() or "https://api.openai.com/v1").rstrip("/")
-    key = os.environ.get("OPENAI_API_KEY", "").strip()
-    model = (os.environ.get("OPENAI_AUDIT_MODEL", "").strip() if audit else "") or os.environ.get("OPENAI_MODEL", "").strip()
-    if not key or not model:
-        raise ValueError("Set OPENAI_API_KEY and OPENAI_MODEL")
+def endpoint_config(env: dict, *, audit: bool = False) -> tuple[str, str]:
+    """Resolve non-secret provider configuration only."""
+    url = (env.get("OPENAI_BASE_URL", "").strip() or "https://api.openai.com/v1").rstrip("/")
+    model = (env.get("OPENAI_AUDIT_MODEL", "").strip() if audit else "") or env.get("OPENAI_MODEL", "").strip()
+    if not model:
+        raise ValueError("Set OPENAI_MODEL")
     parsed = urlsplit(url)
     if (not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment
             or parsed.path.endswith(("/responses", "/chat/completions"))
             or (parsed.scheme != "https" and not (parsed.scheme == "http"
                 and parsed.hostname in ("localhost", "127.0.0.1", "::1")))):
         raise ValueError("OPENAI_BASE_URL must be an HTTPS API root (HTTP loopback is permitted for tests)")
-    return APIConfig(url, key, model)
+    return url, model
+
+
+def api_config(*, audit: bool = False) -> APIConfig:
+    """Trusted independent audit HTTP client; not used by the Pi repair path."""
+    url, model = endpoint_config(os.environ,audit=audit)
+    key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if not key:
+        raise ValueError("Set OPENAI_API_KEY")
+    return APIConfig(url,key,model)

@@ -93,9 +93,12 @@ class DeclineContract(unittest.TestCase):
         from ffbuild.autoheal import build
         with tempfile.TemporaryDirectory() as temp:
             data={"base_sha":SHA,"targets":{"master":{"allow_new":False}}}
-            with mock.patch.object(build,"context",return_value=data), \
+            with mock.patch.dict("os.environ",{"OPENAI_BASE_URL":"https://example.invalid/v1","OPENAI_MODEL":"fixture","OPENAI_API_KEY":"fixture-only"}), \
+                 mock.patch.object(build,"context",return_value=data), \
                  mock.patch.object(repair,"_git",return_value=SHA), \
-                 mock.patch.object(repair.subprocess,"run",return_value=mock.Mock(returncode=3)), \
+                 mock.patch("ffbuild.autoheal.runner.PiSession"), \
+                 mock.patch.object(build,"runtime_dir",return_value=Path(temp)), \
+                 mock.patch("ffbuild.autoheal.runner.supervise",return_value=3), \
                  mock.patch.object(repair,"require_ready"), \
                  mock.patch.object(repair,"check_worktree",return_value=[]) as scope:
                 out=Path(temp)/"out"

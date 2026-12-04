@@ -88,8 +88,62 @@ this promotion. Historical single-version repair protocols are not accepted.
 Attempt-specific artifacts:
 - autoheal-collect: full collected Plan/log evidence and collection index.
 - autoheal-candidate: candidate.bundle, series.json, repair.json and repair-report.md.
-- autoheal-repair-logs: progress and native helper/compiler evidence, not private model transcripts.
+- autoheal-repair-logs: live progress, structured Agent trace, and native helper/compiler evidence; not raw model transcripts.
 - autoheal-audit: audit.json and audit-report.md, retained for 30 days.
+
+### Debugging a repair
+
+In GitHub Actions, open FFmpeg Auto-Heal → repair → Investigate, build and
+commit with Pi. The step shows the actual shell commands, file operation
+paths, incremental command output, status, elapsed time, and public Agent
+updates. Responses public reasoning summaries are labeled `[Summary]` when
+the configured model provides them. Raw or encrypted reasoning, private
+session state, and file-write payloads are not published.
+
+Download `autoheal-repair-logs-a<attempt>` after the run (including failed
+repairs) for:
+
+- `progress.log`: the human-readable timeline across all Pi turns.
+- `agent-trace.jsonl`: UTC timestamp, turn, event, tool call identity, actual
+  command/path, output, status and exit code when Pi supplies it. Output
+  events either append to or replace the previous tool output; a
+  `tool_result` event contains Pi's larger final structured result, if
+  different from its streaming result.
+- `repair-report.md` and `build-logs/`: repair conclusions and native
+  compiler evidence.
+
+The trace recognizes common credential formats without reading secret values, neutralizes
+terminal control sequences and workflow commands, and marks tool output
+truncated by Pi. It is diagnostic evidence, not an acceptance certificate.
+Do not print secrets during repair.
+
+### Credential boundary
+
+The repair uses the existing `OPENAI_BASE_URL`, `OPENAI_MODEL` and Actions
+secret `OPENAI_API_KEY`. No gateway, additional provider or service is needed.
+The Python supervisor starts one native Pi RPC process using OS environment
+inheritance and removes credential variables from its own environment by
+name before running Git or native helpers. It never reads, copies, compares
+or logs the key value. The trusted Pi extension registers the Responses
+provider in memory and immediately removes the key from its process
+environment before model/tool execution. Subsequent turns use the same Pi
+process through JSONL RPC, without re-injecting credentials.
+No literal credential is written to the provider configuration or session
+artifacts. Shell tools and their child processes inherit an environment
+without the API key. The separate trusted audit HTTP client is unchanged.
+
+This is an environment and application-level boundary, not an OS sandbox:
+arbitrary code running as the same OS user is not isolated from other
+processes' memory. Never inspect credentials or authentication state during
+repair. The log reader recognizes credential syntax without consulting
+any secret value or store.
+
+For supported GPT-5 and o-series models the Responses extension requests the
+public reasoning summary automatically. Set the repository Actions variable
+`OPENAI_REASONING_SUMMARY` to `auto` to opt in for a compatible custom model,
+or `off` if the provider rejects the summary parameter. The existing reasoning
+effort is unchanged. Public Agent technical updates are recorded even if the
+provider does not return a summary.
 
 The original failed worker logs remain part of the collection even when a
 later build succeeds. Candidate and audit digests are supplied by separate

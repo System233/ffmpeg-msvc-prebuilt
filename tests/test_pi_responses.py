@@ -37,7 +37,10 @@ class PiResponsesIntegration(unittest.TestCase):
                               "action": {"type": "search", "query": "FFmpeg docs", "sources": [{"type": "url", "url": source_url}]}}
                     call = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": tool_name,
                             "arguments": json.dumps({"command": tool_command, "timeout": 30}), "status": "completed"}
-                    items = [search, call]
+                    reasoning={"type":"reasoning","id":"rs_1","summary":[
+                        {"type":"summary_text","text":"Public reasoning summary fixture."}],
+                        "encrypted_content":"opaque-reasoning-marker"}
+                    items = [reasoning, search, call]
                 else:
                     items = [{"type": "message", "id": f"msg_{n}", "role": "assistant", "status": "completed",
                               "content": [{"type": "output_text", "text": "verified response",
@@ -52,7 +55,13 @@ class PiResponsesIntegration(unittest.TestCase):
 
                 send("response.created", response=dict(resp, status="in_progress"))
                 for i, item in enumerate(items):
-                    if item["type"] == "function_call":
+                    if item["type"] == "reasoning":
+                        send("response.output_item.added", output_index=i, item=dict(item,summary=[]))
+                        send("response.reasoning_summary_text.delta", output_index=i,
+                             item_id=item["id"], summary_index=0,delta=item["summary"][0]["text"])
+                        send("response.reasoning_summary_part.done",output_index=i,
+                             item_id=item["id"],summary_index=0,part=item["summary"][0])
+                    elif item["type"] == "function_call":
                         send("response.output_item.added", output_index=i, item=dict(item, arguments="", status="in_progress"))
                         send("response.function_call_arguments.delta", output_index=i, item_id=item["id"], delta=item["arguments"])
                         send("response.function_call_arguments.done", output_index=i, item_id=item["id"], arguments=item["arguments"])
@@ -80,8 +89,10 @@ class PiResponsesIntegration(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {
                 "OPENAI_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
-                "OPENAI_API_KEY": "local-test-only", "OPENAI_MODEL": "test-model",
+                "OPENAI_API_KEY":"fixture-only-pi-auth",
+                "OPENAI_MODEL": "test-model",
                 "FFBUILD_PI_PACKAGE": os.environ["FFBUILD_TEST_PI_PACKAGE"],
+                "OPENAI_REASONING_SUMMARY": "auto",
             }):
                 old = Path.cwd()
                 directory = Path(tmp) / "pi"
@@ -93,25 +104,39 @@ class PiResponsesIntegration(unittest.TestCase):
                     stub.mkdir()
                     (stub / "__init__.py").touch()
                     (stub / "__main__.py").write_text(
-                        "import time\nprint('fixture-stream-marker',flush=True)\n"
+                        "import os,time\nassert 'OPENAI_API_KEY' not in os.environ\nprint('fixture-stream-marker',flush=True)\n"
                         "time.sleep(0.5)\nprint('responses-native-tool-ok',flush=True)\n",
                         encoding="utf-8")
-                    command, env = runner.configure_pi(directory)
-                    for i in range(2):
-                        rc = runner.run_pi(command, env, "test prompt " + str(i), resume=bool(i))
-                        diagnostic = "\n".join((directory / name).read_text(encoding="utf-8")[-3500:]
-                                               for name in ("last-stderr.log", "last-events.jsonl"))
-                        self.assertEqual(0, rc, diagnostic)
+                    with runner.PiSession(directory) as session:
+                        self.assertNotIn("OPENAI_API_KEY",os.environ.keys())
+                        for i in range(2):
+                            rc=session.prompt("test prompt "+str(i))
+                            diagnostic=(directory/"progress.log").read_text(encoding="utf-8")[-5000:]
+                            self.assertEqual(0,rc,diagnostic)
                     progress = (directory / "progress.log").read_text(encoding="utf-8")
-                    self.assertIn("[Agent] build 8.1.1 ffmpeg[all-gpl]:x64-windows", progress)
-                    self.assertEqual(1, progress.count("[Build] fixture-stream-marker"))
-                    self.assertIn("[Build] responses-native-tool-ok", progress)
+                    self.assertIn("[Command] "+tool_name+": "+tool_command, progress)
+                    self.assertEqual(1, progress.count("[Output] fixture-stream-marker"))
+                    self.assertIn("[Output] responses-native-tool-ok", progress)
+                    self.assertIn("[Summary] Public reasoning summary fixture.",progress)
+                    self.assertIn("[Agent] verified response",progress)
+                    trace=(directory/"agent-trace.jsonl").read_text(encoding="utf-8")
+                    self.assertNotIn("opaque-reasoning-marker",trace+progress)
+                    self.assertNotIn("Authorization: Bearer",trace+progress)
+                    self.assertNotIn("fixture-only-pi-auth",trace+progress)
+                    for file in directory.rglob("*"):
+                        if file.is_file():
+                            self.assertNotIn(b"fixture-only-pi-auth",file.read_bytes(),
+                                             f"Credential persisted to {file.name}")
+                    records=[json.loads(line) for line in trace.splitlines()]
+                    self.assertEqual({1,2},{e["turn"] for e in records})
+                    self.assertTrue(any(e["event"]=="tool_end" and e.get("exit_code")==0 for e in records))
                     self.assertEqual(3, len(requests))
                     for path, body, authorization in requests:
                         self.assertEqual("/v1/responses", path)
-                        self.assertEqual("Bearer local-test-only", authorization)
+                        self.assertEqual("Bearer fixture-only-pi-auth", authorization)
                         self.assertIn({"type": "web_search"}, body["tools"])
                         self.assertFalse(body["store"])
+                        self.assertEqual("auto",body["reasoning"]["summary"])
                     self.assertTrue(any("responses-native-tool-ok" in str(m) for m in requests[1][1]["input"]))
                     self.assertTrue(any("test prompt 0" in str(m) for m in requests[2][1]["input"]))
                     self.assertFalse((directory / "search-evidence.jsonl").exists())

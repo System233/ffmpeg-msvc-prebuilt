@@ -6,10 +6,10 @@ import json
 import os
 import re
 import subprocess
-import sys
 from pathlib import Path
 
 from .scope import check_worktree
+from .trace import redact
 
 
 def _git(*args: str, cwd: Path | None = None) -> str:
@@ -71,11 +71,6 @@ def require_ready(workspace: dict) -> None:
         raise ValueError("Dependency environment was not prepared for this incident")
 
 
-def redact(text: str) -> str:
-    key = os.environ.get("OPENAI_API_KEY")
-    return text.replace(key, "[redacted]") if key else text
-
-
 def candidate_report(path: Path) -> str:
     """A human-readable report, not a validation or authorization protocol."""
     if not path.is_file() or path.is_symlink() or path.stat().st_size > 65536:
@@ -97,33 +92,33 @@ def repair(output: Path) -> bool:
     from . import build as native
     from .projection import authorization
     from .series import export_repair
+    from .runner import PiSession, supervise
+    # These are non-secret context reads; do not launch Git or any native
+    # helper until Pi owns the inherited credential and the parent is clean.
     workspace = native.context()
-    require_ready(workspace)
     base = workspace["base_sha"]
     if output.exists() and any(output.iterdir()):
         raise ValueError("Repair output must be empty")
-    env = {**os.environ, "FFBUILD_REPAIR_BASE":base}
-    for key in ("GH_TOKEN","GITHUB_TOKEN","GH_ENTERPRISE_TOKEN","GITHUB_ENTERPRISE_TOKEN"):
-        env.pop(key,None)
     # The Agent authors local commits; the independent writer owns all remote operations.
-    for key,value in (("GIT_AUTHOR_NAME","ffmpeg-dev[bot]"),
-                      ("GIT_AUTHOR_EMAIL","295689149+ffmpeg-dev[bot]@users.noreply.github.com"),
-                      ("GIT_COMMITTER_NAME","ffmpeg-dev[bot]"),
-                      ("GIT_COMMITTER_EMAIL","295689149+ffmpeg-dev[bot]@users.noreply.github.com")):
-        env[key] = value
-    result = subprocess.run([sys.executable,"-m","ffbuild.autoheal.runner"],env=env,check=False)
+    os.environ.update(FFBUILD_REPAIR_BASE=base,GIT_AUTHOR_NAME="ffmpeg-dev[bot]",
+        GIT_AUTHOR_EMAIL="295689149+ffmpeg-dev[bot]@users.noreply.github.com",
+        GIT_COMMITTER_NAME="ffmpeg-dev[bot]",
+        GIT_COMMITTER_EMAIL="295689149+ffmpeg-dev[bot]@users.noreply.github.com")
+    with PiSession(native.runtime_dir()/"pi") as session:
+        require_ready(workspace)
+        code = supervise(session)
     report=Path("fix_report.md")
     if report.is_file() and not report.is_symlink() and report.stat().st_size<=65536:
         logs=native.runtime_dir()/"pi"
         logs.mkdir(parents=True,exist_ok=True)
         (logs/"repair-report.md").write_text(redact(report.read_text(encoding="utf-8")),encoding="utf-8")
-    if result.returncode == 3:
+    if code == 3:
         if _git("rev-parse","HEAD") != base or check_worktree(authorization(workspace),base,Path.cwd(),allow_empty=True):
             raise ValueError("Declined repair must leave the source unchanged")
         step_summary("## Repair\nNo safe fix proposed. See repair logs.")
         return False
-    if result.returncode:
-        raise RuntimeError(f"Agent ended without a candidate (exit {result.returncode})")
+    if code:
+        raise RuntimeError(f"Agent ended without a candidate (exit {code})")
     if native.context() != workspace:
         raise ValueError("Prepared context changed during repair")
     record = export_repair(Path.cwd(),workspace,output)

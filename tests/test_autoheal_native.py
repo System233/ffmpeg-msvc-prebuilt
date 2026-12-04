@@ -302,13 +302,13 @@ class NativeValidation(unittest.TestCase):
         self.assertEqual("${{ needs.audit.outputs.attempt }}", jobs["deliver"]["env"]["FFBUILD_AUDIT_ATTEMPT"])
 
     def test_native_feedback_preserves_results_and_redacts_logs(self):
-        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-secret"}):
+        with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             target = root/"targets/8.1.3/x64-windows/all-gpl"
             native = target / "buildtrees" / "ffmpeg" / "compile.err"
             native.parent.mkdir(parents=True)
             def attempt(value, fail):
-                native.write_text(value + " fixture-secret", encoding="utf-8")
+                native.write_text(value + " sk-fixturecredential1234567890", encoding="utf-8")
                 (target / "build.log").write_text(value, encoding="utf-8")
                 if fail:
                     raise build.BuildFailure("fixture failure")

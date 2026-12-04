@@ -30,30 +30,60 @@ class PiConfiguration(unittest.TestCase):
             (root / "cli.js").touch()
             (root / "package.json").write_text(json.dumps({"bin": {"pi": "cli.js"}}))
             with mock.patch.dict(os.environ, {"OPENAI_BASE_URL": "https://example.invalid/v1",
-                    "OPENAI_API_KEY": "secret", "OPENAI_MODEL": "test", "GH_TOKEN": "github",
-                    "FFBUILD_PI_PACKAGE": str(root)}), mock.patch.object(runner.shutil, "which", return_value="node"):
-                command, env = runner.configure_pi(root / "pi")
-            self.assertEqual(["node", str(root / "cli.js")], command)
-            self.assertNotIn("GH_TOKEN", env)
-            provider = json.loads((root / "pi/models.json").read_text())["providers"]["autoheal"]
-            self.assertEqual("$OPENAI_API_KEY", provider["apiKey"])
-            self.assertEqual("openai-responses", provider["api"])
-            self.assertEqual("test", provider["models"][0]["id"])
+                    "OPENAI_MODEL": "test", "OPENAI_API_KEY":"fixture-only",
+                    "FFBUILD_PI_PACKAGE": str(root)},clear=True), mock.patch.object(runner.shutil, "which", return_value="node"):
+                command = runner.configure_pi(root / "pi")
+                self.assertEqual("https://example.invalid/v1",os.environ["OPENAI_BASE_URL"])
+                self.assertEqual("test",os.environ["OPENAI_MODEL"])
+            self.assertEqual(["node", str(root / "cli.js"),"--mode","rpc"], command[:4])
+            self.assertFalse((root/"pi/models.json").exists())
+            self.assertNotIn("fixture-only",json.dumps(command))
 
     def test_missing_config(self):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ,{},clear=True):
+            with self.assertRaisesRegex(ValueError, "OPENAI_MODEL"):
+                runner.configure_pi(Path(tmp))
+            os.environ["OPENAI_MODEL"]="test"
             with self.assertRaisesRegex(ValueError, "OPENAI_API_KEY"):
                 runner.configure_pi(Path(tmp))
+
+    def test_launch_inherits_key_without_reading_its_value(self):
+        class UnreadableKey(dict):
+            def __getitem__(self,name):
+                if name=="OPENAI_API_KEY":
+                    raise AssertionError("Python read the API key")
+                return super().__getitem__(name)
+        with tempfile.TemporaryDirectory() as tmp:
+            env=UnreadableKey(OPENAI_API_KEY="fixture-only",GH_TOKEN="fixture-token",
+                              GITHUB_OUTPUT="fixture-output",OPENAI_MODEL="test")
+            proc=mock.Mock(returncode=0)
+            def spawn(*args,**kwargs):
+                self.assertNotIn("env",kwargs) # OS inheritance, not a copied mapping
+                self.assertIn("OPENAI_API_KEY",env.keys())
+                self.assertNotIn("GH_TOKEN",env.keys())
+                self.assertNotIn("GITHUB_OUTPUT",env.keys())
+                return proc
+            with mock.patch.object(runner.os,"environ",env), \
+                 mock.patch.object(runner,"configure_pi",return_value=["pi"]), \
+                 mock.patch.object(runner.subprocess,"Popen",side_effect=spawn):
+                with runner.PiSession(Path(tmp)):
+                    self.assertNotIn("OPENAI_API_KEY",env.keys())
+                    self.assertNotIn("GH_TOKEN",env.keys())
+                    self.assertEqual("fixture-output",env["GITHUB_OUTPUT"])
+                proc.wait.assert_called_once()
 
     def test_pi_startup_failure_reports_redacted_stderr(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            env = dict(os.environ, PI_CODING_AGENT_DIR=str(root), OPENAI_API_KEY="fixture-secret", OPENAI_MODEL="test")
-            command = [sys.executable, "-c", "import sys; print('startup failure fixture-secret', file=sys.stderr); sys.exit(7)"]
-            self.assertEqual(7, runner.run_pi(command, env, "fixture prompt", resume=False))
+            command = [sys.executable, "-c", "import sys; print('startup failure sk-fixturesecret1234567890', file=sys.stderr); sys.exit(7)"]
+            with mock.patch.object(runner,"configure_pi",return_value=command), \
+                 mock.patch.dict(os.environ,{"OPENAI_API_KEY":"fixture-only"}):
+                with self.assertRaisesRegex(RuntimeError,"exited with code 7"):
+                    with runner.PiSession(root) as session:
+                        self.assertNotEqual(0,session.prompt("fixture prompt"))
             progress = (root / "progress.log").read_text(encoding="utf-8")
             self.assertIn("[Pi stderr] startup failure [redacted]", progress)
-            self.assertNotIn("fixture-secret", progress)
+            self.assertNotIn("sk-fixturesecret1234567890", progress)
 
 
 class Supervisor(unittest.TestCase):
@@ -85,8 +115,8 @@ class Supervisor(unittest.TestCase):
         self.runtime = tempfile.TemporaryDirectory()
         self.addCleanup(self.runtime.cleanup)
         self.directory = Path(self.runtime.name)
-        for obj, name, value in [(native, "context", self.data), (native, "runtime_dir", self.directory),
-                                 (runner, "configure_pi", (["pi"], {}))]:
+        self.session=mock.Mock()
+        for obj, name, value in [(native, "context", self.data), (native, "runtime_dir", self.directory)]:
             patch = mock.patch.object(obj, name, return_value=value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -109,10 +139,10 @@ class Supervisor(unittest.TestCase):
         return 0
 
     def test_agent_local_feedback_does_not_trigger_a_second_build(self):
-        with mock.patch.object(runner, "run_pi", side_effect=self.candidate), \
+        with mock.patch.object(self.session, "prompt", side_effect=self.candidate), \
              mock.patch.object(native, "candidate_tree", side_effect=lambda data:runner.git("write-tree")), \
              mock.patch.object(native, "build") as worker:
-            self.assertEqual(0, runner.supervise())
+            self.assertEqual(0, runner.supervise(self.session))
         worker.assert_not_called()
         self.assertNotEqual(self.base, runner.git("rev-parse", "HEAD"))
         self.assertFalse(Path("validation-plan.json").exists())
@@ -122,8 +152,8 @@ class Supervisor(unittest.TestCase):
             self.candidate()
             self.result_path.unlink()
             return 0
-        with mock.patch.object(runner, "run_pi", side_effect=incomplete) as pi, mock.patch.object(native, "build") as worker:
-            self.assertEqual(6, runner.supervise())
+        with mock.patch.object(self.session, "prompt", side_effect=incomplete) as pi, mock.patch.object(native, "build") as worker:
+            self.assertEqual(6, runner.supervise(self.session))
         self.assertEqual(3, pi.call_count)
         worker.assert_not_called()
         self.assertNotEqual(self.base, runner.git("rev-parse", "HEAD"))
@@ -134,13 +164,13 @@ class Supervisor(unittest.TestCase):
             self.target.write_text("different\n")
             runner.git("add", str(self.target))
             return 0
-        with mock.patch.object(runner, "run_pi", side_effect=changed), mock.patch.object(native,"candidate_tree",side_effect=lambda data:runner.git("write-tree")):
-            self.assertEqual(6, runner.supervise())
+        with mock.patch.object(self.session, "prompt", side_effect=changed), mock.patch.object(native,"candidate_tree",side_effect=lambda data:runner.git("write-tree")):
+            self.assertEqual(6, runner.supervise(self.session))
 
     def test_decline_no_build_or_commit(self):
         Path("fix_report.md").write_text("Decision: no_safe_fix\nRoot cause: unknown\n")
-        with mock.patch.object(runner, "run_pi", return_value=0), mock.patch.object(native, "build") as worker:
-            self.assertEqual(3, runner.supervise())
+        with mock.patch.object(self.session, "prompt", return_value=0), mock.patch.object(native, "build") as worker:
+            self.assertEqual(3, runner.supervise(self.session))
         worker.assert_not_called()
         self.assertEqual(self.base, runner.git("rev-parse", "HEAD"))
 
@@ -153,26 +183,98 @@ class Supervisor(unittest.TestCase):
                 runner.git("add",str(self.target))
                 return 0
             return self.candidate()
-        with mock.patch.object(runner,"run_pi",side_effect=progress):
-            self.assertEqual(0,runner.supervise())
+        with mock.patch.object(self.session,"prompt",side_effect=progress):
+            self.assertEqual(0,runner.supervise(self.session))
         self.assertEqual(5,len(turns))
 
     def test_agent_failure_is_bounded(self):
-        with mock.patch.object(runner, "run_pi", return_value=1) as pi:
-            self.assertEqual(6, runner.supervise())
+        with mock.patch.object(self.session, "prompt", return_value=1) as pi:
+            self.assertEqual(6, runner.supervise(self.session))
         self.assertEqual(3, pi.call_count)
 
-    def test_public_progress_excludes_raw_payloads_and_streams_build(self):
-        event = {"type":"tool_execution_start","toolName":"powershell","toolCallId":"1",
-                 "args":{"command":'python -m ffbuild autoheal build 8.1.1 "ffmpeg[all-gpl]:x64-windows"'}}
-        self.assertEqual("[Agent] build 8.1.1 ffmpeg[all-gpl]:x64-windows", runner.public_progress(event))
-        active = {}
-        runner.build_progress(event, active)
-        update = {"type":"tool_execution_update","toolCallId":"1",
-                  "partialResult":{"content":[{"type":"text","text":"Building ffmpeg\nerror C2065"}]}}
-        self.assertIn("[Build] error C2065", runner.build_progress(update, active))
-        self.assertEqual("", runner.build_progress(update, active))
-        update["partialResult"]["content"][0]["text"] += "\nnew diagnostic"
-        self.assertEqual("[Build] new diagnostic", runner.build_progress(update, active))
-        event["args"]["command"] = "Get-ChildItem Env:; echo secret"
-        self.assertEqual("[Agent] powershell", runner.public_progress(event))
+class OperatorTrace(unittest.TestCase):
+    def test_shell_commands_results_public_summary_and_resume(self):
+        from ffbuild.autoheal.trace import Trace
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            output=io.StringIO()
+            with contextlib.redirect_stdout(output), Trace(root,resume=False) as trace:
+                trace.consume({"type":"agent_start"})
+                trace.consume({"type":"message_update","assistantMessageEvent":{
+                    "type":"thinking_delta","delta":"private-stream-marker"}})
+                trace.consume({"type":"message_end","message":{"role":"assistant","stopReason":"toolUse",
+                    "content":[{"type":"thinking","thinking":"private-thought-marker",
+                        "thinkingSignature":json.dumps({"type":"reasoning","summary":[
+                            {"type":"summary_text","text":"Compare the failing patch with upstream."}],
+                            "content":[{"text":"private-provider-marker"}],
+                            "encrypted_content":"encrypted-marker"})},
+                        {"type":"text","text":"Inspect compiler output before editing."}]}})
+                trace.consume({"type":"tool_execution_start","toolCallId":"1","toolName":"powershell",
+                    "args":{"command":"git diff -- ffmpeg/8.1.1.yaml; Write-Output sk-fixturesecret1234567890","timeout":60}})
+                trace.consume({"type":"tool_execution_update","toolCallId":"1",
+                    "partialResult":{"content":[{"type":"text","text":"first diagnostic\nsk-fixturesec"}]}})
+                trace.consume({"type":"tool_execution_update","toolCallId":"1",
+                    "partialResult":{"content":[{"type":"text","text":"first diagnostic\nsk-fixturesecret1234567890\n::warning::untrusted\n"}]}})
+                trace.consume({"type":"tool_execution_end","toolCallId":"1","isError":True,
+                    "result":{"content":[{"type":"text","text":"first diagnostic\nsk-fixturesecret1234567890\n::warning::untrusted\nerror C2065"}],
+                    "structuredContent":{"output":"full output ghp_fixturegithubtoken1234567890","exit_code":2,"truncated":False}}})
+                trace.consume({"type":"tool_execution_start","toolCallId":"2","toolName":"write",
+                    "args":{"path":"patches/8.x/fix.patch","content":"file-body-not-for-console"}})
+                trace.consume({"type":"tool_execution_end","toolCallId":"2","result":{"content":[]}})
+            with contextlib.redirect_stdout(output), Trace(root,resume=True) as trace:
+                trace.consume({"type":"message_end","message":{"role":"assistant","stopReason":"stop",
+                    "content":[{"type":"text","text":"Repair completed."},
+                        {"type":"thinking","thinking":"unverified-thinking-marker",
+                         "thinkingSignature":json.dumps({"type":"reasoning","content":[{"text":"unverified-thinking-marker"}]})}]}})
+            progress=(root/"progress.log").read_text(encoding="utf-8")
+            raw=(root/"agent-trace.jsonl").read_text(encoding="utf-8")
+            self.assertEqual(progress,output.getvalue())
+            self.assertIn("[Command] powershell: git diff -- ffmpeg/8.1.1.yaml",progress)
+            self.assertIn("[Summary] Compare the failing patch with upstream.",progress)
+            self.assertIn("[Agent] Inspect compiler output before editing.",progress)
+            self.assertIn("[Tool] write: patches/8.x/fix.patch",progress)
+            self.assertIn("exit 2",progress)
+            self.assertIn(": :warning: :untrusted",progress)
+            self.assertEqual(1,progress.count("[Output] first diagnostic"))
+            self.assertIn("Repair completed.",progress)
+            for forbidden in ("sk-fixturesecret1234567890","sk-fixturesec","ghp_fixturegithubtoken1234567890","private-stream-marker",
+                    "private-thought-marker","private-provider-marker","encrypted-marker",
+                    "unverified-thinking-marker","file-body-not-for-console"):
+                self.assertNotIn(forbidden,progress+raw)
+            events=[json.loads(line) for line in raw.splitlines()]
+            self.assertEqual({1,2},{item["turn"] for item in events})
+            start=next(e for e in events if e["event"]=="tool_start")
+            self.assertEqual(60,start["timeout_seconds"])
+            self.assertEqual("1",start["call_id"])
+            result=next(e for e in events if e["event"]=="tool_result")
+            self.assertEqual("full output [redacted]",result["text"])
+            end=next(e for e in events if e["event"]=="tool_end")
+            self.assertTrue(end["is_error"])
+            self.assertEqual(2,end["exit_code"])
+            self.assertFalse(end["truncated"])
+            self.assertIn("elapsed_seconds",end)
+
+    def test_sensitive_output_is_redacted_before_console(self):
+        from ffbuild.autoheal.trace import redact as scrub
+        value=scrub('{"apiKey":"another-secret"}\nAuthorization: Bearer abc123\n'
+                    'https://user:password@example.com\nsk-fixturecredential1234567890\n'
+                    '-----BEGIN PRIVATE KEY-----\nprivate-body\n-----END PRIVATE KEY-----')
+        for token in ("another-secret","abc123","user:password","sk-fixturecredential1234567890","private-body"):
+            self.assertNotIn(token,value)
+
+    def test_workflow_archives_trace_but_not_raw_pi_session(self):
+        import yaml
+        from ffbuild.versions import ROOT
+        jobs=yaml.safe_load((ROOT/".github/workflows/auto-heal.yml").read_text(encoding="utf-8"))["jobs"]
+        upload=next(step for step in jobs["repair"]["steps"]
+                    if "autoheal-repair-logs-" in step.get("with",{}).get("name",""))
+        self.assertEqual("always()",upload["if"])
+        self.assertIn("/pi/agent-trace.jsonl",upload["with"]["path"])
+        self.assertIn("/pi/progress.log",upload["with"]["path"])
+        self.assertNotIn("/pi/sessions",upload["with"]["path"])
+        self.assertIn("secrets.OPENAI_API_KEY",json.dumps(jobs["repair"]))
+        self.assertIn("vars.OPENAI_BASE_URL",json.dumps(jobs["repair"]))
+        self.assertNotIn("OPENAI_REPAIR_BASE_URL",json.dumps(jobs["repair"]))
+        self.assertNotIn("last-events",upload["with"]["path"])

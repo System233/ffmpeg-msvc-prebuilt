@@ -10,25 +10,28 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from . import build as native
 from .scope import check_worktree
+from .trace import Trace
 
 
 def git(*args: str) -> str:
     return subprocess.check_output(["git", *args], text=True, encoding="utf-8").strip()
 
 
-def configure_pi(directory: Path) -> tuple[list[str], dict]:
-    from .api import api_config
-    config = api_config()
+def configure_pi(directory: Path) -> list[str]:
+    """Resolve the executable and non-secret model configuration."""
+    from .api import endpoint_config
+    url, model = endpoint_config(os.environ)
+    if not any(name.upper()=="OPENAI_API_KEY" for name in os.environ.keys()):
+        raise ValueError("Set OPENAI_API_KEY for Pi")
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / "models.json").write_text(json.dumps({"providers": {"autoheal": {
-        "baseUrl": config.base_url, "api": "openai-responses", "apiKey": "$OPENAI_API_KEY",
-        "models": [{"id": config.model, "name": config.model}]
-    }}}, indent=2), encoding="utf-8")
-    # Use node directly with the npm bin entrypoint, avoiding cmd.exe quoting on Windows.
+    # No provider credentials/configuration file is needed: the trusted
+    # Responses extension registers the provider in Pi's process memory.
+    (directory / "models.json").unlink(missing_ok=True)
     package = os.environ.get("FFBUILD_PI_PACKAGE")
     if package:
         root = Path(package)
@@ -43,132 +46,143 @@ def configure_pi(directory: Path) -> tuple[list[str], dict]:
         if not executable:
             raise ValueError("Pi executable is missing")
         command = [executable]
-    env = dict(os.environ)
-    for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
-                "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_STATE",
-                "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"):
-        env.pop(key, None)
-    env["OPENAI_API_KEY"] = config.key
-    env["OPENAI_MODEL"] = config.model
-    env["PI_CODING_AGENT_DIR"] = str(directory)
-    env["PI_CODING_AGENT_SESSION_DIR"] = str(directory / "sessions")
-    return command, env
-
-
-def public_progress(event: dict) -> str:
-    """Show actions and outcomes, not private reasoning or arbitrary tool payloads."""
-    kind = event.get("type")
-    tool = event.get("toolName", "")
-    if kind == "tool_execution_start" and tool in ("read", "write", "edit", "powershell", "bash"):
-        args = event.get("args") or {}
-        path = args.get("path", "")
-        command = args.get("command", "")
-        if isinstance(path, str) and re.fullmatch(r"(?:ffmpeg|patches|error_logs)/[A-Za-z0-9_./+-]+", path):
-            return f"[Agent] {tool} {path}"
-        if isinstance(command, str):
-            match = re.fullmatch(r"python -m ffbuild autoheal (build|test|smoke|status)(?: ((?:master|[0-9]+(?:\.[0-9]+){1,2})) [\x22\x27]?((?:ffmpeg\[all-(?:gpl|lgpl|nonfree)(?:,static)?\]:[a-z0-9-]+)))?[\x22\x27]?(?: --clean)?", command.strip())
-            if match:
-                return "[Agent] " + " ".join(part for part in match.groups() if part)
-        return f"[Agent] {tool}"
-    if kind == "tool_execution_end" and tool in ("read", "write", "edit", "powershell", "bash"):
-        return f"[Agent] {tool}: {'failed' if event.get('isError') else 'completed'}"
-    if kind == "agent_start":
-        return "[Agent] Session started"
-    if kind == "agent_end":
-        return "[Agent] Turn completed"
-    return ""
-
-
-def build_progress(event: dict, active: dict[str, str]) -> str:
-    """Expose bounded native build feedback from Pi's streamed tool results."""
-    call = event.get("toolCallId")
-    if not isinstance(call, str):
-        return ""
-    kind = event.get("type")
-    if kind == "tool_execution_start":
-        message = public_progress(event)
-        if message.startswith(("[Agent] build ", "[Agent] test ", "[Agent] smoke ")):
-            active[call] = ""
-        return ""
-    if call not in active or kind not in ("tool_execution_update", "tool_execution_end"):
-        return ""
-    result = event.get("partialResult") if kind == "tool_execution_update" else event.get("result")
-    text = "\n".join(item.get("text", "") for item in (result or {}).get("content", [])
-                     if isinstance(item, dict) and item.get("type") == "text")
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    latest = "\n".join(lines[-4:])[-1200:]
-    previous = active[call]
-    active[call] = latest
-    if kind == "tool_execution_end":
-        active.pop(call, None)
-    if not latest or previous == latest:
-        return ""
-    # Pi emits a cumulative tail; publish only the newly observed suffix.
-    old_lines, new_lines = previous.splitlines(), latest.splitlines()
-    overlap = next((n for n in range(min(len(old_lines), len(new_lines)), 0, -1)
-                    if old_lines[-n:] == new_lines[:n]), 0)
-    latest = "\n".join(new_lines[overlap:])
-    # Prefix each line and neutralize Actions commands/control characters.
-    return "\n".join("[Build] " + re.sub(r"[\x00-\x1f\x7f]", " ", line).replace("::", ": :")
-                     for line in latest.splitlines())
-
-
-def run_pi(command: list[str], env: dict, prompt: str, *, resume: bool) -> int:
-    args = [*command, "--print", "--mode", "json", "--provider", "autoheal",
-            "--model", env["OPENAI_MODEL"], "--no-extensions",
+    os.environ["OPENAI_BASE_URL"] = url
+    os.environ["OPENAI_MODEL"] = model
+    os.environ["PI_CODING_AGENT_DIR"] = str(directory)
+    os.environ["PI_CODING_AGENT_SESSION_DIR"] = str(directory / "sessions")
+    return [*command, "--mode", "rpc", "--provider", "autoheal",
+            "--model", model, "--no-extensions",
             "--extension", str(Path(__file__).with_name("extensions") / "responses.ts"),
             "--no-approve", "--offline",
             "--no-context-files", "--no-skills", "--no-prompt-templates",
-            "--tools", "read,write,edit,powershell" if os.name == "nt" else "read,write,edit,bash", *(["--continue"] if resume else [])]
-    directory = Path(env["PI_CODING_AGENT_DIR"])
-    key = env["OPENAI_API_KEY"]
-    completed = False
-    active_builds = {}
-    # Raw session data stays private. Public CI receives only safe action summaries.
-    with (directory / "last-events.jsonl").open("w", encoding="utf-8") as raw, \
-         (directory / "last-stderr.log").open("w", encoding="utf-8") as stderr, \
-         (directory / "progress.log").open("a", encoding="utf-8") as progress, \
-         subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=stderr, encoding="utf-8", errors="replace", bufsize=1) as proc:
+            "--tools", "read,write,edit,powershell" if os.name == "nt" else "read,write,edit,bash"]
+
+
+def _remove_credentials(*, keep_pi_key: bool = False) -> None:
+    """Delete by name only; never fetch a credential's value."""
+    from .trace import SENSITIVE
+    for name in tuple(os.environ.keys()):
+        if SENSITIVE.search(name) and not (keep_pi_key and name.upper()=="OPENAI_API_KEY"):
+            del os.environ[name]
+
+
+class PiSession:
+    """One native Pi RPC process for the whole repair, including retry turns.
+
+    Popen uses OS environment inheritance, not a Python copy of the key.
+    Pi takes ownership of authentication once, and Python clears its own
+    environment before launching any Git/native validation helper.
+    """
+    def __init__(self, directory: Path):
+        self.directory=directory
+        self.turn=0
+        self.proc=None
+        self.trace=None
+        self.stderr=None
+
+    def __enter__(self):
+        # Actions command files are not secret values, but must not be
+        # inherited by Agent tools. Restore them for the trusted supervisor.
+        excluded={"GITHUB_ENV","GITHUB_OUTPUT","GITHUB_PATH","GITHUB_STEP_SUMMARY",
+                  "GITHUB_STATE","ACTIONS_ID_TOKEN_REQUEST_URL"}
+        saved={k:os.environ[k] for k in tuple(os.environ.keys()) if k.upper() in excluded}
         try:
-            proc.stdin.write(prompt)
-            proc.stdin.close()
-        except BrokenPipeError:
-            # An early Pi startup failure must still report stderr and exit status.
-            pass
-        for line in proc.stdout:
-            raw.write(line.replace(key, "[redacted]"))
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            for message in (public_progress(event), build_progress(event, active_builds)):
-                if message:
-                    message = message.replace(key, "[redacted]")
-                    print(message, flush=True)
-                    progress.write(message + "\n")
-                    progress.flush()
-            if event.get("type") == "agent_end":
-                completed = any(msg.get("role") == "assistant" and msg.get("stopReason") in ("stop", "toolUse")
-                                for msg in event.get("messages", [])[-1:])
-        code = proc.wait()
-    stderr_path = directory / "last-stderr.log"
-    stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace").replace(key, "[redacted]")
-    stderr_path.write_text(stderr_text, encoding="utf-8")
-    if code or not completed:
-        # The failure tail is useful to operators; never publish transcripts.
-        message = f"[Agent] Pi did not complete a turn (exit {code})"
-        lines = [message]
-        lines.extend("[Pi stderr] " + re.sub(r"[\x00-\x1f\x7f]", " ", line).replace("::", ": :")
-                     for line in stderr_text[-4000:].splitlines()[-20:])
-        with (directory / "progress.log").open("a", encoding="utf-8") as progress:
-            for line in lines:
-                print(line, flush=True)
-                progress.write(line + "\n")
-        return code or 1
-    return 0
+            _remove_credentials(keep_pi_key=True)
+            for name in saved:
+                del os.environ[name]
+            args=configure_pi(self.directory)
+            self.trace=Trace(self.directory,resume=False)
+            self.stderr=tempfile.TemporaryFile(mode="w+",encoding="utf-8",errors="replace")
+            self.proc=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                stderr=self.stderr,encoding="utf-8",errors="replace",bufsize=1)
+        except BaseException:
+            if self.stderr is not None:
+                self.stderr.close()
+            if self.trace is not None:
+                self.trace.__exit__(None,None,None)
+            raise
+        finally:
+            _remove_credentials()
+            os.environ.update(saved)
+        return self
+
+    def prompt(self,prompt: str) -> int:
+        self.turn+=1
+        trace=self.trace
+        proc=self.proc
+        trace.turn=self.turn
+        trace.record("turn_start","Agent",f"Starting repair turn {self.turn}")
+        command_id=f"repair-{self.turn}"
+        completed=False
+        settled=False
+        accepted=False
+        try:
+            proc.stdin.write(json.dumps({"id":command_id,"type":"prompt","message":prompt})+"\n")
+            proc.stdin.flush()
+        except (BrokenPipeError,OSError):
+            trace.record("protocol_error","Agent","Pi RPC input closed")
+        else:
+            for line in proc.stdout:
+                try:
+                    event=json.loads(line)
+                except json.JSONDecodeError:
+                    trace.record("protocol_error","Agent","Pi emitted a non-JSON event")
+                    continue
+                if not isinstance(event,dict):
+                    continue
+                kind=event.get("type")
+                if kind=="response" and event.get("id")==command_id:
+                    if not event.get("success") or (event.get("data") or {}).get("disposition")!="started":
+                        trace.record("protocol_error","Agent","Pi rejected repair prompt")
+                        break
+                    accepted=True
+                trace.consume(event)
+                if kind=="agent_end":
+                    completed=any(msg.get("role")=="assistant" and
+                        msg.get("stopReason") in ("stop","toolUse")
+                        for msg in event.get("messages",[])[-1:])
+                if kind=="agent_settled":
+                    settled=True
+                    break
+        success=accepted and completed and settled
+        code=proc.poll()
+        trace.record("turn_end","Agent",f"Pi turn {'completed' if success else 'failed'}",
+                     completed=success,**({"exit_code":code} if code is not None else {}))
+        return 0 if success else code or 1
+
+    def __exit__(self, exc_type, exc, tb):
+        proc=self.proc
+        try:
+            if proc is not None:
+                try:
+                    proc.stdin.close()
+                except (OSError,BrokenPipeError):
+                    pass
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                proc.stdout.close()
+            if self.stderr is not None:
+                self.stderr.seek(0)
+                text=self.stderr.read()
+                if text:
+                    self.trace.record("pi_stderr","Pi stderr",text)
+            if proc is not None:
+                self.trace.record("session_end","Agent",f"Pi session exited ({proc.returncode})",
+                                  exit_code=proc.returncode)
+        finally:
+            if self.stderr is not None:
+                self.stderr.close()
+            if self.trace is not None:
+                self.trace.__exit__(exc_type,exc,tb)
+        if exc_type is None and proc is not None and proc.returncode:
+            raise RuntimeError(f"Pi RPC process exited with code {proc.returncode}")
 
 
 def _declined(base: str) -> bool:
@@ -202,7 +216,7 @@ def progress_identity(root: Path, directory: Path) -> str:
     return digest.hexdigest()
 
 
-def supervise() -> int:
+def supervise(session: PiSession) -> int:
     """Let the Agent build and iterate; the standard PR CI owns final acceptance."""
     data = native.context()
     base = data["base_sha"]
@@ -216,17 +230,14 @@ def supervise() -> int:
     directory.mkdir(parents=True, exist_ok=True)
     for file in (directory/"targets").glob("*/*/*/last-result.json"):
         file.unlink()
-    command, env = configure_pi(directory / "pi")
     prompt = Path("scripts/ffbuild/autoheal/prompts/repair.md").read_text(encoding="utf-8")
     # No fixed repair-round cap: continue while the actual candidate or
     # native feedback changes, subject to no-progress and the runner budget.
     deadline = time.monotonic() + 5*60*60
     previous = None
     unchanged = 0
-    turn = 0
     while time.monotonic() < deadline:
-        code = run_pi(command,env,prompt,resume=bool(turn))
-        turn += 1
+        code = session.prompt(prompt)
         partial = False
         try:
             if code:
@@ -265,7 +276,9 @@ def supervise() -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args()
-    raise SystemExit(supervise())
+    with PiSession(native.runtime_dir() / "pi") as session:
+        code = supervise(session)
+    raise SystemExit(code)
 
 
 if __name__ == "__main__":
