@@ -1,9 +1,7 @@
 """Recover only artifacts produced by successful jobs of one immutable plan."""
 from __future__ import annotations
 
-import argparse
 import json
-import os
 import shutil
 import subprocess
 from functools import lru_cache
@@ -50,10 +48,18 @@ def produced_artifact(artifacts: list[dict], name: str, job: dict) -> dict | Non
     """Only a unique, unexpired artifact created after this job started."""
     matches = [a for a in artifacts if a.get("name") == name and not a.get("expired")]
     started = job.get("started_at")
-    if (len(matches) == 1 and isinstance(started, str) and started
-            and matches[0].get("created_at", "") >= started):
-        return matches[0]
-    return None
+    if len(matches) != 1 or not isinstance(started,str) or not started:
+        return None
+    from datetime import datetime
+    try:
+        begin = datetime.fromisoformat(started)
+        created = datetime.fromisoformat(matches[0]["created_at"])
+        completed = job.get("completed_at")
+        if created < begin or (completed is not None and created > datetime.fromisoformat(completed)):
+            return None
+    except (KeyError,TypeError,ValueError):
+        return None
+    return matches[0]
 
 
 def plan_producer(jobs: list[dict]) -> dict | None:
@@ -250,47 +256,3 @@ def download_verified_payload(record: WorkerAcceptance, dest: Path) -> None:
             raise ValueError("Overlapping worker assets")
         for src in files:
             shutil.move(str(src), str(dest / src.name))
-
-
-def collect_release(plan_attempt: int, dest: Path, plan_path: Path, version: str) -> None:
-    run_id = int(os.environ["GITHUB_RUN_ID"])
-    current = int(os.environ["GITHUB_RUN_ATTEMPT"])
-    sha = commit_sha(os.environ["GITHUB_SHA"])
-    repo = github.repository()
-    listing = github.collection(f"repos/{repo}/actions/runs/{run_id}/artifacts", "artifacts")
-    selected = plan_artifact(run_id, current, listing, expected=plan_attempt)
-    if selected is None:
-        raise ValueError("No successful plan for this build generation")
-    number, artifact, history = selected
-    with TemporaryDirectory(prefix="ffbuild-plan-") as tmp:
-        path = Path(tmp)
-        github.download_artifact(run_id, artifact["name"], path)
-        file = plan_file(path, version)
-        plan = read_version_plan(path, version, number)
-        request = plan["request"]
-        if request.get("repository_commit") != sha or request.get("production") is not True:
-            raise ValueError("Plan differs from this production source and attempt")
-        records = verify_workers(plan["jobs"],history,number,listing,run_id=run_id,
-                                 plan_file_path=file,repository_commit=sha)
-        if dest.exists() and any(dest.iterdir()):
-            raise ValueError("Artifact destination must be empty")
-        dest.mkdir(parents=True, exist_ok=True)
-        for record in records.values():
-            download_verified_payload(record,dest)
-        from .worker_reuse import recover
-        recover(plan.get("reuse", []), dest)
-        plan_path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--yaml", required=True)
-    parser.add_argument("--plan-attempt", required=True, type=int)
-    parser.add_argument("--artifacts", type=Path, default=Path("artifacts"))
-    parser.add_argument("--plan", type=Path, default=Path("ffbuild-plan.json"))
-    args = parser.parse_args()
-    collect_release(args.plan_attempt, args.artifacts, args.plan, args.yaml)
-
-
-if __name__ == "__main__":
-    main()

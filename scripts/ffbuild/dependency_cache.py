@@ -51,19 +51,26 @@ def read_seed_plan(directory: Path) -> dict:
     return json.loads((directory / "seed.json").read_text(encoding="utf-8"))
 
 
-def worker_cache(directory: Path, triplet: str) -> dict[str,str]:
-    plan = read_seed_plan(directory)
+def cache_settings(plan: dict, triplet: str) -> dict[str,str]:
     seeds = [seed for seed in plan["seeds"] if seed["triplet"] == triplet]
     if len(seeds) != 1:
         raise ValueError("Missing or ambiguous dependency cache for " + triplet)
     seed, = seeds
     result = {"download_key":plan["download_key"],"download_prefix":plan["download_prefix"],
               "seed_key":seed["key"],"seed_prefix":seed["prefix"]}
-    for kind in ("download","seed"):
+    import re
+    from .deps import cache_prefix
+    from .targets import ci_setting
+    tag = ci_setting("VCPKG_TAG")
+    for kind,expected in (("download",cache_prefix(tag)),("seed",cache_prefix(tag,triplet))):
         key,prefix = result[kind+"_key"],result[kind+"_prefix"]
-        if not isinstance(key,str) or not isinstance(prefix,str) or not prefix or not key.startswith(prefix):
+        if prefix != expected or not isinstance(key,str) or not re.fullmatch(re.escape(expected)+r"[0-9a-f]{16}",key):
             raise ValueError("Invalid planned dependency cache identity")
     return result
+
+
+def worker_cache(directory: Path, triplet: str) -> dict[str,str]:
+    return cache_settings(read_seed_plan(directory),triplet)
 
 
 def main() -> None:
@@ -77,9 +84,12 @@ def main() -> None:
     downloads = Path(os.environ["VCPKG_DOWNLOADS"])
     before = download_inventory(downloads) if args.action == "download" else {}
     plan = read_seed_plan(args.directory)
-    for seed in plan["seeds"]:
-        if args.triplet and args.triplet != seed["triplet"]:
-            continue
+    selected = [seed for seed in plan["seeds"] if not args.triplet or args.triplet == seed["triplet"]]
+    if not selected:
+        raise ValueError("Missing dependency preparation target")
+    for seed in selected:
+        cache_settings(plan,seed["triplet"])
+    for seed in selected:
         prepare_profiles(args.directory / "ffmpeg-deps", seed["triplet"], seed["features"],
                          cache=Path(os.environ["FFBUILD_CACHE_DIR"]), only_downloads=args.action == "download")
     if args.action == "download" and args.key and os.environ.get("GITHUB_OUTPUT"):

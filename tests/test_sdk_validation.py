@@ -61,9 +61,9 @@ class PlannedDistributionTests(unittest.TestCase):
                    release_date="2026-12-04",features=["avcodec","ffprobe"],
                    recipe_hash="a"*64,
                    source_pin={"repository":"ffmpeg/ffmpeg","ref":"n8.1.3","sha512":"c"*128},
-                   package="ffmpeg[all-gpl]",port="ffmpeg",expected_variants=16)
+                   package="ffmpeg[all-gpl]",port="ffmpeg")
         row = {k:job[k] for k in ("version","triplet","linkage","license",
-              "release_date","features","recipe_hash","source_pin","port","expected_variants")}
+              "release_date","features","recipe_hash","source_pin","port")}
         row.update(variant_id=job["id"],package_spec=job["package"],arch="x64",channel="release",
                    assets={kind:{"file":archive_name(job,kind=kind)} for kind in ("binary","debug")})
         with tempfile.TemporaryDirectory() as tmp:
@@ -76,7 +76,7 @@ class PlannedDistributionTests(unittest.TestCase):
                 for field,value in (("triplet","x86-windows"),("linkage","static"),
                                     ("features",[]),("recipe_hash","f"*64),
                                     ("source_pin",{}),("variant_id","ffmpeg-other"),
-                                    ("expected_variants",4),("port","wrong"),("channel","master"),
+                                    ("port","wrong"),("channel","master"),
                                     ("arch","arm64"),("package_spec","ffmpeg[base]")):
                     bad=copy.deepcopy(row)
                     bad[field]=value

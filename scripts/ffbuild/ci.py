@@ -13,7 +13,7 @@ def worker_context(directory: Path, version: str, identifier: str, generation: i
                    repository_commit: str) -> tuple[dict,dict]:
     from .planner import read_version_plan, planned_row
     from .identity import commit_sha
-    from .targets import ci_setting
+    from .targets import ci_setting, require_target_recipe
     from .dependency_cache import worker_cache
     plan = read_version_plan(directory,version,generation)
     request = plan["request"]
@@ -21,6 +21,7 @@ def worker_context(directory: Path, version: str, identifier: str, generation: i
             or request["vcpkg_tag"] != ci_setting("VCPKG_TAG")):
         raise ValueError("Worker plan differs from checkout or vcpkg version")
     row = planned_row(plan,identifier)
+    require_target_recipe(row)
     return row, worker_cache(directory / "dependencies",row["triplet"])
 
 
@@ -141,7 +142,8 @@ def main(argv: list[str] | None = None) -> None:
                 # the distribution metadata as its declared contract.
                 if job is None:
                     import yaml
-                    metadata, = args.artifacts_dir.glob("*.var.yaml")
+                    from .identity import METADATA_SUFFIX
+                    metadata, = args.artifacts_dir.glob("*"+METADATA_SUFFIX)
                     job = yaml.safe_load(metadata.read_text(encoding="utf-8"))
             assert_report(record, args.command, job)
         except Exception as exc:

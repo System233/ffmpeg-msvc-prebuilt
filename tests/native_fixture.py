@@ -6,11 +6,19 @@ from ffbuild.targets import build_requests
 from ffbuild.planner import plan_builds
 
 def recipe_fixture(job, value=None):
-    from ffbuild.compliance import _source_provenance
+    from ffbuild.identity import resolve_source_pin
+    from ffbuild.versions import config
     job.pop("abi_hash", None)
-    source = _source_provenance(job)
-    job["source_pin"] = {"repository":source["upstream_repository"],
-                         "ref":source["upstream_ref"], "sha512":source["source_sha512"]}
+    job.setdefault("tester_port","ffmpeg-tester")
+    from ffbuild.targets import parse_package
+    _, roots = parse_package(job["package"])
+    roots = set(roots)
+    if job["linkage"] == "static":
+        roots.add("static")
+    job["package"] = "ffmpeg["+",".join(sorted(roots))+"]"
+    job["features"] = sorted(set(job["features"]) | roots)
+    if "source_pin" not in job:
+        job["source_pin"] = resolve_source_pin(config(job["yaml"])["source"],job["version"])
     if not job["source_pin"]["sha512"]:
         raise ValueError("Fixture requires a pinned upstream source")
     job["recipe_hash"] = value or hashlib.sha256(json.dumps(
@@ -35,11 +43,11 @@ def install_abi(package, job, content=b"native ABI"):
     path.write_bytes(content)
     return hashlib.sha256(content).hexdigest()
 
-def release_record(job):
+def release_record(job, *, count=1):
     row = dict(job, variant_id=job["id"], channel="master" if job["yaml"] == "master" else "release",
-               package_format=1, assets={})
+               package_format=1, assets={}, expected_variants=count)
     if row["channel"] == "master":
-        row["source_commit"] = job["source_ref"]
+        row["source_commit"] = job["source_pin"]["ref"]
     for kind in ("binary", "debug") if job["linkage"] == "shared" else ("binary",):
         row["assets"][kind] = {"file": archive_name(row, kind=kind),
                                "size": 100, "digest": "sha256:" + "b"*64}

@@ -15,8 +15,9 @@ from ..identity import commit_sha, version_name, file_sha256
 from .policy import classify
 from .scope import verify_pr_merge
 from ..acceptance import target_identity
-from ..planner import plan_file, plan_files, read_version_plan
-from ..release_trigger import automatic_pr, snapshot
+from ..planner import plan_file, plan_files, read_version_plan, require_request_targets
+from ..github import automatic_pr
+from ..master import snapshot
 from ..run_artifacts import current_workers, plan_artifact, worker_evidence
 from ..targets import load_targets, require_complete_targets
 from ..worker_reuse import trusted_main_run, verify_reuse
@@ -28,8 +29,6 @@ LOG_LIMIT = 128 * 1024 * 1024
 
 def production_request(run: dict, plan: dict | None) -> dict | None:
     """Bind a main-branch production run to its exact plan and source pin."""
-    from ..identity import date_suffix
-    from ..release_trigger import snapshot
     if run.get("head_branch") != "main" or not production_workflow(run) or not plan:
         return None
     request = plan.get("request")
@@ -41,15 +40,10 @@ def production_request(run: dict, plan: dict | None) -> dict | None:
             return None
         if commit_sha(request["repository_commit"]) != commit_sha(run["head_sha"]):
             return None
-        date_suffix(request["date"])
         rows = [*plan["jobs"], *(r["job"] for r in plan.get("reuse", []))]
-        if not rows or any(r["yaml"] != version or r["release_date"] != request["date"] for r in rows):
+        if not rows:
             return None
-        if version == "master":
-            pin = snapshot({k: request[k] for k in ("ref", "commit", "sha512")})
-            if any((r.get("ref"), r.get("source_ref"), r.get("sha512")) !=
-                   (pin["ref"], pin["commit"], pin["sha512"]) for r in rows):
-                return None
+        require_request_targets(request,rows)
         return request
     except (ValueError, KeyError, TypeError):
         return None
@@ -273,8 +267,8 @@ def observations(run: dict, pr: dict | None, main: str, opened: dict,
                 if version in opened or version in blocked_versions or not production_request(run, plan):
                     continue
                 if run.get("path") == github.ALL_WORKFLOW:
-                    from ..release_trigger import maintained_stable_versions
-                    if version != "master" and version not in maintained_stable_versions():
+                    from ..versions import maintained_source_versions
+                    if version != "master" and version not in maintained_source_versions():
                         continue
                 key = (version, request.get("ref"), request.get("commit"), request.get("sha512"))
                 if key not in recipe_cache:
@@ -355,7 +349,7 @@ def active_scope(runs: list[dict], main: str, diagnostics: list) -> tuple[bool, 
 def collect(destination: Path, *, state=None) -> dict:
     """One bounded, deterministic read-only snapshot for a future batch Repair."""
     from ..state import PublishedState
-    from ..recipe_plan import write
+    from ..catalog import write_json
     main = commit_sha(github.api(f"repos/{github.repository()}/git/ref/heads/main")["object"]["sha"])
     if _git("rev-parse", "HEAD") != main or _git("status", "--porcelain", "--untracked-files=no"):
         raise ValueError("Collect requires the exact clean current main checkout")
@@ -405,7 +399,7 @@ def collect(destination: Path, *, state=None) -> dict:
                           "plan_artifact":observation.get("plan_artifact")}
                 path = destination/"plans"/str(run["id"])/str(observation["generation"])/(version+".json")
                 if path not in plan_digests:
-                    write(path, observation["plan"])
+                    write_json(path, observation["plan"])
                     plan_digests[path] = file_sha256(path)
                 source["plan"] = path.relative_to(destination).as_posix()
                 source["plan_sha256"] = plan_digests[path]
@@ -453,7 +447,7 @@ def collect(destination: Path, *, state=None) -> dict:
     result = {"schema":1, "main":main, "main_deferred":main_deferred,
               "deferred_versions":sorted(blocked_versions),
               "incidents":list(incidents.values()), "diagnostics":diagnostics}
-    write(destination/"collect.json", result)
+    write_json(destination/"collect.json", result)
     return result
 
 

@@ -18,7 +18,7 @@ from typing import TypedDict, Literal
 
 from .spec import FeatureSet, resolve_features
 from .versions import ROOT
-from .identity import SourcePin, LINKAGES, PUBLIC_LICENSES
+from .identity import SourcePin, LINKAGES, PUBLIC_LICENSES, build_key, variant_name, date_suffix, version_name, UPSTREAM_REPOSITORY, resolve_source_pin
 
 
 _PACKAGE = re.compile(r"^ffmpeg(?:\[([a-z0-9+._-]+(?:,[a-z0-9+._-]+)*)\])?$")
@@ -42,21 +42,15 @@ class NativeTarget(TypedDict):
 class TargetRequest(NativeTarget):
     yaml: str
     version: str
-    source_version: str
-    source_ref: str
-    ref: str
-    sha512: str
+    source_pin: SourcePin
     release_date: str
     port: str
     tester_port: str
-    requested_features: list[str]
-    expected_variants: int
 
 
 class BuildTarget(TargetRequest):
     id: str
     recipe_hash: str
-    source_pin: SourcePin
 
 
 class BlockedTarget(TypedDict):
@@ -73,6 +67,43 @@ def parse_package(value: str) -> tuple[str, tuple[str, ...]]:
     if not roots:
         raise ValueError("An explicit FFmpeg feature selection is required")
     return f"{value.split('[', 1)[0]}[{','.join(roots)}]", roots
+
+
+def require_recipe_target(row: dict) -> None:
+    """Validate the complete native target before identity-based decisions."""
+    build_key(row)
+    if {"abi_hash", "recipe_abi", "revision"} & row.keys():
+        raise ValueError("Legacy ABI or revision fields are not recipe inputs")
+    if set(row) != BuildTarget.__required_keys__:
+        raise ValueError("Invalid build target fields: missing or unexpected")
+    if row["id"] != variant_name(row["version"],0,row["triplet"],row["linkage"],
+                                row["license"],recipe_hash=row["recipe_hash"]):
+        raise ValueError("Build target variant identity mismatch")
+    if row["source_pin"]["repository"] != UPSTREAM_REPOSITORY:
+        raise ValueError("Unexpected upstream repository")
+    if row["port"] != "ffmpeg" or row["tester_port"] != "ffmpeg-tester":
+        raise ValueError("Invalid native target package")
+    package, roots = parse_package(row["package"])
+    features = row["features"]
+    if (package != row["package"]
+            or not isinstance(features,list) or not features
+            or any(not isinstance(f,str) or not re.fullmatch(r"[a-z0-9+._-]+",f) for f in features)
+            or features != sorted(set(features)) or not set(roots) <= set(features)):
+        raise ValueError("Inconsistent build target Feature selection")
+    license_ = "nonfree" if "license-nonfree" in features else "gpl" if "license-gpl" in features else "lgpl"
+    if license_ != row["license"] or license_ not in PUBLIC_LICENSES:
+        raise ValueError("Inconsistent build target license")
+    if ("static" in features) != (row["linkage"] == "static"):
+        raise ValueError("Inconsistent build target linkage")
+    date_suffix(row["release_date"])
+    name = version_name(row["yaml"])
+    if name == "master":
+        # Master version is the describe string; its actual source is the
+        # pinned full commit checked by build_key.
+        if row["version"] == "master":
+            raise ValueError("Symbolic Master is not a native target")
+    elif name != row["version"]:
+        raise ValueError("Inconsistent tagged source version")
 
 
 def parse_ci_env(text: str) -> dict[str, str]:
@@ -150,6 +181,24 @@ def compile_target(config: dict, version: str, target: Target, *, graph: Feature
             "license": mode, "linkage": linkage}
 
 
+def require_target_recipe(row: BuildTarget) -> None:
+    """Check the target against the authoritative checked-out recipe.
+
+    Structural validation alone cannot infer a Feature closure from its
+    roots. Historical evidence must not use this check against a newer
+    checkout; the native Worker uses its own bound repository commit.
+    """
+    from .versions import config
+    recipe = config(row["yaml"])
+    package, roots = parse_package(row["package"])
+    version = row["version"].split("-",1)[0] if row["yaml"] == "master" else row["version"]
+    expected = compile_target(recipe,version,Target(package,row["triplet"],roots))
+    if any(row[key] != value for key,value in expected.items()):
+        raise ValueError("Build target differs from recipe Feature closure")
+    if row["yaml"] != "master" and row["source_pin"] != resolve_source_pin(recipe["source"],row["version"]):
+        raise ValueError("Build target differs from declared source pin")
+
+
 def select_targets(*, arch: str = "", license_: str = "") -> tuple[Target, ...]:
     targets = tuple(t for t in load_targets()
                     if (not arch or t.triplet == arch) and
@@ -199,10 +248,9 @@ def build_requests(*, version: str = "", history: bool = False,
         if name != "master" and configuration is None and not has_source(name):
             raise ValueError(f"FFmpeg {name} is a YAML template without a source checksum")
         release = snapshot["ref"].removeprefix("n") if name == "master" else name
-        source_ref = snapshot["commit"] if name == "master" else ""
-        source_sha512 = snapshot["sha512"] if name == "master" else ""
         port = "ffmpeg"
         recipe = config(name) if configuration is None else configuration
+        source_pin = resolve_source_pin(recipe["source"],release,snapshot=snapshot if name == "master" else None)
         feature_version = name if name != "master" else release.split("-", 1)[0]
         graph = resolve_features(recipe, feature_version)
         for target in targets:
@@ -216,17 +264,11 @@ def build_requests(*, version: str = "", history: bool = False,
                                 "errors": [str(error)]})
                 continue
             requests.append({
-                "yaml": name, "version": release, "source_version": release,
-                "source_ref": source_ref, "ref": snapshot["ref"] if name == "master" else "",
-                "sha512": source_sha512, "release_date": release_date,
+                "yaml": name, "version": release, "source_pin": dict(source_pin),
+                "release_date": release_date,
                 "port": port, "tester_port": "ffmpeg-tester",
                 "triplet": target.triplet, "package": resolved["package"],
                 "features": resolved["features"],
                 "license": resolved["license"], "linkage": resolved["linkage"],
-                "requested_features": sorted(target.roots),
-                "expected_variants": 0,
             })
-    for item in requests:
-        item["expected_variants"] = sum(1 for other in requests
-                                         if other["yaml"] == item["yaml"])
     return requests, blocked

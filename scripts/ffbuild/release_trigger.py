@@ -10,71 +10,18 @@ import json
 import os
 import re
 import subprocess
-from datetime import date
 from pathlib import Path
 
 from .identity import date_suffix, utc_release_date
-from .identity import commit_sha, version_name
+from .identity import commit_sha, version_name, parse_tag
+from .github import automatic_pr
+from .master import snapshot
 from . import github
 
-BOT = "ffmpeg-dev[bot]"
-_TAG = re.compile(r"ffmpeg-(master|\d+\.\d+(?:\.\d+)?)-(\d{6})(?:R(?:[2-9]|[1-9][0-9]))?")
-_AUTO = re.compile(r"auto/ffmpeg-(\d+\.\d+(?:\.\d+)?)")
-_REPAIR = re.compile(r"autoheal/(master|\d+\.\d+(?:\.\d+)?)/[0-9a-f]{16}(?:-r[1-9]\d*)?")
-_BATCH = re.compile(r"autoheal/batch/[0-9a-f]{16}(?:-r[1-9]\d*)?")
 
 
 def git(*args: str, cwd: Path | None = None) -> str:
     return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
-
-
-def parse_tag(tag: str) -> tuple[str, str]:
-    match = _TAG.fullmatch(tag)
-    if not match:
-        raise ValueError("Expected ffmpeg-<version>-YYMMDD publication tag")
-    suffix = match[2]
-    day = date.fromisoformat(f"20{suffix[:2]}-{suffix[2:4]}-{suffix[4:]}")
-    return version_name(match[1]), day.isoformat()
-
-
-def automatic_pr(pr: dict, repo: str) -> dict[str,bool] | None:
-    """Authenticate the full version scope; values authorize new declarations."""
-    head = pr.get("head") or {}
-    branch = head.get("ref", "")
-    reserved = branch.startswith(("auto/ffmpeg-", "autoheal/", "fix/ffmpeg-"))
-    same_repo = (head.get("repo") or {}).get("full_name", "").lower() == repo.lower()
-    bot = (pr.get("user") or {}).get("login") == BOT
-    if not bot or not same_repo:
-        return None
-    labels = [v.get("name","") for v in pr.get("labels",[]) if isinstance(v,dict)]
-    version_labels = [v for v in labels if v.startswith("version:")]
-    if not reserved and not version_labels:
-        return None
-    if (pr.get("base") or {}).get("ref") != "main":
-        raise ValueError("Invalid automatic version PR branch/base")
-    versions = [version_name(v.removeprefix("version:")) for v in version_labels]
-    if len(set(versions)) != len(versions) or not versions:
-        raise ValueError("Automatic PR requires unique version labels")
-    if _BATCH.fullmatch(branch):
-        if "master" in versions:
-            raise ValueError("Master must retain an independent pinned proposal")
-        return {v:False for v in sorted(versions)}
-    match = _AUTO.fullmatch(branch) or _REPAIR.fullmatch(branch)
-    if not match or versions != [match[1]]:
-        raise ValueError("Automatic PR requires exactly one matching version label")
-    return {match[1]:bool(_AUTO.fullmatch(branch))}
-
-
-def snapshot(value: dict) -> dict:
-    if not isinstance(value, dict) or set(value) != {"ref", "commit", "sha512"}:
-        raise ValueError("Master requires a pinned source snapshot")
-    if not re.fullmatch(r"n?\d+\.[A-Za-z0-9.+-]+", value["ref"]):
-        raise ValueError("Invalid master describe")
-    if commit_sha(value["commit"]) == "0" * 40 or value["sha512"] == "0" * 128:
-        raise ValueError("Master build requires a real upstream source snapshot")
-    if not re.fullmatch(r"[0-9a-f]{128}", value["sha512"]):
-        raise ValueError("Invalid master source SHA512")
-    return value
 
 
 def event() -> dict:
@@ -153,22 +100,15 @@ def prior_source_pin(environ: dict[str, str], version: str) -> dict | None:
 
 
 def maintained_stable_versions(ref: str | None = None) -> list[str]:
-    from .versions import versions, has_source, maintained_versions
+    from .versions import maintained_source_versions
     if ref is None:
-        return maintained_versions([v for v in versions() if has_source(v)])
+        return maintained_source_versions()
     from tempfile import TemporaryDirectory
     from .autoheal.scope import _tree
-    from .spec import read_spec
     with TemporaryDirectory(prefix="ffbuild-maintained-") as tmp:
         tree = Path(tmp) / "tree"
         _tree(Path.cwd(), commit_sha(ref), tree)
-        names = []
-        for path in (tree / "ffmpeg").glob("*.yaml"):
-            if re.fullmatch(r"\d+\.\d+(?:\.\d+)?", path.stem):
-                source = read_spec(path.stem, directory=tree / "ffmpeg")[0].get("source", {})
-                if source.get("ref") and source.get("sha512"):
-                    names.append(path.stem)
-        return maintained_versions(names)
+        return maintained_source_versions(tree / "ffmpeg")
 
 
 def main_head() -> str:
@@ -318,16 +258,6 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
     else:
         pin = {"ref": "", "commit": "", "sha512": ""}
     return {"version": version, "date": utc_release_date(), "production": str(production).lower(), **pin}
-
-
-def ensure_label(version: str) -> str:
-    from . import github
-    name = "version:" + version_name(version)
-    # gh label create --force is idempotent for the bot-owned namespace.
-    subprocess.run(["gh", "label", "create", name, "--repo", github.repository(),
-                    "--color", "1d76db", "--description", "Automatic FFmpeg build target",
-                    "--force"], check=True)
-    return name
 
 
 def publication_tag_candidate(version: str, day: str, commit: str, batch: str) -> tuple[str, bool]:

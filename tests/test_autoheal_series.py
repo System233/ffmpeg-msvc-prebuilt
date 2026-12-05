@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from ffbuild.process import git_text
 
 import yaml
 
@@ -84,11 +85,11 @@ class CommitSeries(unittest.TestCase):
         trusted=Path(self.tmp.name)/"trusted"
         subprocess.run(["git","clone","-q","--single-branch","--branch","clean-base",
                         "--no-local",str(self.root),str(trusted)],check=True)
-        refs=series.git(trusted,"show-ref")
+        refs=git_text(trusted,"show-ref")
         self.assertEqual(result,series.replay(trusted,self.base,self.authorized,output))
-        self.assertEqual(self.base,series.git(trusted,"rev-parse","HEAD"))
-        self.assertEqual(refs,series.git(trusted,"show-ref"))
-        self.assertEqual("",series.git(trusted,"status","--porcelain"))
+        self.assertEqual(self.base,git_text(trusted,"rev-parse","HEAD"))
+        self.assertEqual(refs,git_text(trusted,"show-ref"))
+        self.assertEqual("",git_text(trusted,"status","--porcelain"))
         # Approval is invalid after any sequence/manifest alteration.
         altered=dict(result,tree="a"*40)
         (output/"series.json").write_text(json.dumps(altered))
@@ -163,7 +164,7 @@ class CommitSeries(unittest.TestCase):
         manifest,replayed=series.replay_repair(trusted,workspace,output)
         self.assertEqual(head,manifest["head"])
         self.assertEqual(record,replayed)
-        self.assertEqual(self.base,series.git(trusted,"rev-parse","HEAD"))
+        self.assertEqual(self.base,git_text(trusted,"rev-parse","HEAD"))
         with self.assertRaisesRegex(ValueError,"collection or series"):
             series.replay_repair(trusted,dict(workspace,collection_sha256="b"*64),output)
         record["completed"]["8.1.3"]=[dict(feedback,yaml="8.1.3")]

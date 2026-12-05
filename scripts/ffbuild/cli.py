@@ -10,7 +10,8 @@ import tempfile
 from pathlib import Path
 
 from .targets import select_targets
-from .versions import GENERATED_PORTS, ROOT, TRIPLETS, config, generate_ports, has_source, versions
+from .versions import GENERATED_PORTS, ROOT, TRIPLETS, config, has_source, versions
+from .generation import generate_ports
 
 
 def build_parser() -> argparse.ArgumentParser:

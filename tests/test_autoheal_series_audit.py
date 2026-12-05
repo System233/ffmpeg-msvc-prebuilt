@@ -4,6 +4,7 @@ import os
 import subprocess
 import unittest
 from pathlib import Path
+from ffbuild.process import git_text
 from ffbuild.identity import file_sha256
 from unittest.mock import patch, Mock
 
@@ -57,7 +58,7 @@ class SeriesAuditTests(unittest.TestCase):
             self.assertNotIn("commit_body",audit.VERDICT["properties"])
             self.assertIn("never generate replacements",(Path(audit.ROOT)/".agents/skills/ffmpeg-autoheal-audit/SKILL.md").read_text(encoding="utf-8"))
             return (REJECT if value["target"]=="7.1.5" else APPROVE,"response-"+value["target"])
-        refs=series.git(root,"show-ref")
+        refs=git_text(root,"show-ref")
         with patch.object(audit,"api_config",return_value=Mock(model="fixture")), \
              patch.object(audit,"review",side_effect=review), \
              patch.object(build,"build",side_effect=AssertionError("Audit must not build")):
@@ -66,9 +67,9 @@ class SeriesAuditTests(unittest.TestCase):
         group,=record["approved"]
         self.assertEqual(["6.1.6"],group["delivery"]["completed"])
         self.assertEqual("6.1.6",group["reviews"][0]["target"])
-        self.assertEqual(self.main,series.git(root,"rev-parse","HEAD"))
-        self.assertEqual(refs,series.git(root,"show-ref"))
-        self.assertEqual("",series.git(root,"status","--porcelain"))
+        self.assertEqual(self.main,git_text(root,"rev-parse","HEAD"))
+        self.assertEqual(refs,git_text(root,"show-ref"))
+        self.assertEqual("",git_text(root,"status","--porcelain"))
         digest=file_sha256(output/"audit.json",audit.MAX_RECORD)
         self.assertEqual(record,audit.verify(root,data,candidate,output,repo=REPO,expected_digest=digest))
         with patch.object(delivery.github,"repository",return_value=REPO), \

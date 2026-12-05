@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 from ffvcpkg import command as vcpkg_command, environment
 from .versions import ROOT
-from .identity import require_recipe_target
+from .targets import require_recipe_target
 from .targets import BuildTarget
 
 

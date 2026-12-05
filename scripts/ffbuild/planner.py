@@ -6,9 +6,9 @@ import json
 from typing import TypedDict, NotRequired, TYPE_CHECKING
 from pathlib import Path
 
-from .identity import utc_release_date, date_suffix, public_version, build_key, version_name, require_recipe_target
+from .identity import utc_release_date, date_suffix, public_version, build_key, version_name
 from .state import PublishedState
-from .targets import BuildTarget, BlockedTarget
+from .targets import BuildTarget, BlockedTarget, require_recipe_target
 
 if TYPE_CHECKING:
     from .acceptance import WorkerEvidence
@@ -34,10 +34,9 @@ def plan_builds(scan: dict, *, state: PublishedState | None = None,
         if not all(record.get(key) for key in
                    ("id", "port", "package", "triplet", "version", "recipe_hash")):
             raise ValueError("Plan record is missing its build identity")
-        if record.get("yaml") == "master" and (record.get("source_ref") == "0" * 40 or record.get("sha512") == "0" * 128):
+        if record.get("yaml") == "master" and (record.get("source_pin", {}).get("ref") == "0" * 40 or record.get("source_pin", {}).get("sha512") == "0" * 128):
             raise ValueError("Recipe-only Master cannot be used as a build plan; use the Master build workflow")
         require_recipe_target(record)
-        record = dict(record, release_date=release_date)
         group = public_version(record)
         requested.setdefault(group, []).append(record)
         existing = None if force else state.find_build(record)
@@ -62,7 +61,7 @@ def plan_builds(scan: dict, *, state: PublishedState | None = None,
     descriptions = sorted({record["version"] for record in scan["jobs"]})
     required = [row for group, wanted in requested.items() if validation or group in changed_groups for row in wanted]
     result = {"schema": 3, "jobs": jobs, "required": required,
-            "release_date": release_date, "publication_required": bool(changed_groups),
+            "publication_required": bool(changed_groups),
             "reuse": selected_reuse,
             "blocked": scan.get("blocked", []),
             "versions": [{"version": version, "pending_variants": counts.get(version, 0)}
@@ -140,7 +139,6 @@ class BuildPlan(TypedDict):
     required: list[BuildTarget]
     reuse: list[PublishedReuse | WorkerReuse]
     blocked: list[BlockedTarget]
-    release_date: str
     publication_required: bool
     versions: list[VersionCount]
 
@@ -156,6 +154,23 @@ def plan_file(directory: Path, version: str) -> Path:
 def plan_files(directory: Path) -> list[Path]:
     """Enumerate only the version plan namespace."""
     return sorted((directory / "versions").glob("*/ffbuild-plan.json"))
+
+
+def require_request_targets(request: dict, rows: list[dict]) -> None:
+    version = version_name(request["yaml"])
+    date_suffix(request["date"])
+    if any(row["yaml"] != version or row["release_date"] != request["date"] for row in rows):
+        raise ValueError("Plan target differs from requested version or date")
+    if version == "master" and rows:
+        from .master import snapshot
+        from .identity import resolve_source_pin
+        pin = snapshot({k:request[k] for k in ("ref","commit","sha512")})
+        describe = pin["ref"].removeprefix("n")
+        expected = resolve_source_pin({},describe,snapshot=pin)
+        if any(row["version"] != describe or row["source_pin"] != expected for row in rows):
+            raise ValueError("Plan target differs from requested Master source")
+    if rows and any(row["source_pin"] != rows[0]["source_pin"] for row in rows):
+        raise ValueError("Plan targets use different upstream source pins")
 
 
 def read_version_plan(directory: Path, version: str, generation: int) -> VersionPlan:
@@ -176,11 +191,11 @@ def read_version_plan(directory: Path, version: str, generation: int) -> Version
             or request["plan_attempt"] != generation):
         raise ValueError("Plan differs from its version or generation")
     require_coverage(plan)
-    date_suffix(request["date"])
+    if "release_date" in plan:
+        raise ValueError("Redundant Plan date")
     for row in plan["required"]:
         require_recipe_target(row)
-        if row["yaml"] != version or row["release_date"] != request["date"]:
-            raise ValueError("Plan target differs from requested version or date")
+    require_request_targets(request,plan["required"])
     return plan
 
 

@@ -13,18 +13,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ..identity import commit_sha
-from .scope import _tree, check_pr, check_series, version_recipe_changed
-from .series import git
-from ..release_trigger import automatic_pr
+from .scope import _tree, check_pr, check_series, version_recipe_changed, authorization, source_delta
+from ..process import git_text
+from ..github import automatic_pr
 from ..spec import read_spec
 
 
-def authorization(workspace: dict) -> dict[str,bool]:
-    return {v:t["allow_new"] for v,t in workspace["targets"].items()}
-
-
 def blob(root: Path, revision: str, path: str) -> str:
-    line = git(root,"ls-tree",revision,"--",path)
+    line = git_text(root,"ls-tree",revision,"--",path)
     meta,sep,name = line.partition("\t")
     parts = meta.split()
     if not sep or name != path or len(parts) != 3 or parts[:2] != ["100644","blob"]:
@@ -84,7 +80,7 @@ def _original_entries(root: Path, group: dict, main: str) -> list[dict]:
     if len(scope)==1 and set(group["completed"])==set(scope):
         paths = check_pr(scope,main,head,root)
         return [{"target":next(iter(scope)),"commit":head,"paths":paths}]
-    base = git(root,"merge-base",main,head)
+    base = git_text(root,"merge-base",main,head)
     entries = check_series(base,head,scope,root)
     if {e["target"] for e in entries} != set(scope):
         raise ValueError("Existing batch PR does not have one final commit per version")
@@ -167,7 +163,7 @@ def _project(root: Path, main: str, final: str, group: dict, entries: dict[str,d
                 introduced.add(path)
             tree = commit_sha(index("write-tree"))
             source = sources[version]["commit"]
-            if git(root,"rev-parse",source+"^") == parent and git(root,"rev-parse",source+"^{tree}") == tree:
+            if git_text(root,"rev-parse",source+"^") == parent and git_text(root,"rev-parse",source+"^{tree}") == tree:
                 parent = source
             else:
                 parent = project_commit(root,source,parent,tree)
@@ -239,3 +235,64 @@ def closed_stable_subset(root: Path, delivery: dict, accepted: set[str]) -> set[
         if closed == result:
             return closed
         result = closed
+
+
+# The prior source/security review remains applicable only if its build
+# control plane is unchanged. New native CI always verifies the new head.
+CONTROL_PATHS=("scripts","ports","triplets",".github",".agents","pyproject.toml",
+               "requirements.txt","vcpkg-configuration.json")
+
+
+def project_rebase(root: Path, base: str, head: str, main: str, scope: dict,
+                   *, scanner: bool=False) -> dict:
+    """Reconstruct a linear sequence with identical deltas and recipe effects.
+
+    No checkout, merge conflict resolution, candidate execution or remote
+    write is permitted. A different effective recipe needs a fresh audit.
+    """
+    base,head,main=map(commit_sha,(base,head,main))
+    if base==main:
+        return {"head":head,"control":[],"recipes":[]}
+    git_text(root,"merge-base","--is-ancestor",base,main)
+    control=git_text(root,"diff","--name-only",base,main,"--",*CONTROL_PATHS).splitlines()
+    if scanner:
+        if git_text(root,"rev-list","--parents","-n","1",head).split()!=[head,base]:
+            raise ValueError("Scanner proposal is not one linear commit")
+        check_pr(scope,base,head,root)
+        entries=[{"commit":head,"parent":base}]
+    else:
+        entries=check_series(base,head,scope,root)
+    with TemporaryDirectory(prefix="ffbuild-refresh-") as temp:
+        env=dict(os.environ,GIT_INDEX_FILE=str(Path(temp)/"index"))
+        def index_git(*args, data=None):
+            return subprocess.check_output(["git","--no-replace-objects","-c","core.hooksPath=/dev/null",*args],
+                    cwd=root,env=env,input=data).decode("utf-8").strip()
+        index_git("read-tree",main)
+        parent=main
+        for entry in entries:
+            patch=source_delta(root,entry["parent"],entry["commit"])
+            index_git("apply","--cached","--binary","--check","-",data=patch)
+            index_git("apply","--cached","--binary","-",data=patch)
+            tree=index_git("write-tree")
+            rebased=project_commit(root,entry["commit"],parent,tree)
+            if source_delta(root,parent,rebased)!=patch:
+                raise ValueError("Rebased commit delta differs from approved bytes")
+            parent=rebased
+    check_pr(scope,main,parent,root)
+    if not scanner:
+        fresh=check_series(main,parent,scope,root)
+        if [(e["target"],e["delta_sha256"]) for e in fresh]!=[
+                (e["target"],e["delta_sha256"]) for e in entries]:
+            raise ValueError("Rebased commit sequence differs from approved deltas")
+    changed=[v for v in sorted(scope) if version_recipe_changed(v,head,parent,root)]
+    return {"head":parent,"control":control,"recipes":changed}
+
+
+def rebase_exact(root: Path, base: str, head: str, main: str, scope: dict,
+                 *, scanner: bool=False) -> str:
+    projected=project_rebase(root,base,head,main,scope,scanner=scanner)
+    if projected["control"]:
+        raise ValueError("Trusted build or review contract changed; fresh audit required")
+    if projected["recipes"]:
+        raise ValueError("Rebased effective recipe differs; fresh audit required")
+    return projected["head"]

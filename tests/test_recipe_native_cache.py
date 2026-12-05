@@ -102,7 +102,7 @@ class NativeRecipeMatrix(unittest.TestCase):
         from ffbuild.master import recipe_snapshot
         from ffbuild.release_trigger import maintained_stable_versions
         from ffbuild.targets import build_requests
-        from ffbuild.versions import generate_ports
+        from ffbuild.generation import generate_ports
         binary=Path(os.environ["FFBUILD_TEST_VCPKG_BIN"]).resolve()
         env=ffvcpkg.environment(dict(os.environ,VCPKG_ROOT=str(binary.parent),
             VCPKG_DOWNLOADS=str(binary.parent/"downloads")))

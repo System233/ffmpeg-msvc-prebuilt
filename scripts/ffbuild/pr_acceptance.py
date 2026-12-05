@@ -22,8 +22,6 @@ def derive_required(version: str, plan: dict, *, pr: dict, source: Path, output:
     from .recipe import VersionRecipe
     from .release_trigger import master_pr_pin
     request = plan["request"]
-    if request["date"] != plan["release_date"]:
-        raise ValueError("PR Plan date differs from its request")
     pin = master_pr_pin(pr) if version == "master" else None
     if pin and any(request.get(k) != pin[k] for k in pin):
         raise ValueError("PR Plan differs from independently approved Master pin")

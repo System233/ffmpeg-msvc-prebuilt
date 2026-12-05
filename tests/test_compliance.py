@@ -24,7 +24,10 @@ from ffbuild.catalog import register_release
 
 
 def fake_job() -> dict:
+    from ffbuild.identity import resolve_source_pin
+    from ffbuild.versions import config
     return {
+        "source_pin":resolve_source_pin(config("9.1")["source"],"9.1"),
         "yaml": "9.1", "version": "9.1", "release_date": "2026-11-25",
         "triplet": "arm64-windows",
         "port": "ffmpeg", "package": "ffmpeg[base]",
@@ -304,7 +307,7 @@ class ImmutableComplianceUpgradeTests(unittest.TestCase):
             recipe_fixture(job,"d"*64)
             (pkg / "CONTROL").write_text(
                 "Package: ffmpeg\nVersion: 9.1\nPort-Version: 0\n"
-                "\nFeature: base\n", encoding="utf-8")
+                + "\n\n".join("Feature: "+f for f in job["features"])+"\n", encoding="utf-8")
             (pkg / "BUILD_INFO").write_text("LibraryLinkage: static\n")
             (pkg / "bin").mkdir()
             (pkg / "bin" / "ffmpeg.exe").write_bytes(b"MZdummy executable")

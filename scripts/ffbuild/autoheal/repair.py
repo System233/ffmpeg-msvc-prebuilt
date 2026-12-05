@@ -4,11 +4,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import subprocess
 from pathlib import Path
 
 from .scope import check_worktree
+from ..github import step_summary
 from .trace import redact
 
 
@@ -21,8 +21,8 @@ def prepare_workspace(workspace: dict) -> dict:
     """Generate all authorized baseline Ports and one shared dependency plan."""
     from . import build as native
     from ..identity import commit_sha, version_name
-    from ..versions import generate_ports
-    from ..release_trigger import snapshot
+    from ..generation import generate_ports
+    from ..master import snapshot
     from ..targets import ci_setting
     from ..deps import global_dependency_plan
     base = commit_sha(workspace["base_sha"])
@@ -71,26 +71,10 @@ def require_ready(workspace: dict) -> None:
         raise ValueError("Dependency environment was not prepared for this incident")
 
 
-def candidate_report(path: Path) -> str:
-    """A human-readable report, not a validation or authorization protocol."""
-    if not path.is_file() or path.is_symlink() or path.stat().st_size > 65536:
-        raise ValueError("Missing repair report")
-    report = redact(path.read_text(encoding="utf-8")).strip()
-    if not report or re.search(r"(?m)^Decision: no_safe_fix[ \t]*$", report):
-        raise ValueError("Missing candidate repair report")
-    return report
-
-
-def step_summary(text: str) -> None:
-    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(path, "a", encoding="utf-8") as stream:
-            stream.write(text + "\n")
-
-
 def repair(output: Path) -> bool:
     """Run one Agent for the prepared collection, export only validated commits."""
     from . import build as native
-    from .projection import authorization
+    from .scope import authorization
     from .series import export_repair
     from .runner import PiSession, supervise
     # These are non-secret context reads; do not launch Git or any native

@@ -5,6 +5,8 @@ import shutil
 import subprocess
 import unittest
 from pathlib import Path
+from ffbuild.autoheal.projection import rebase_exact
+from ffbuild.autoheal.scope import authorization
 from ffbuild.identity import file_sha256
 from unittest.mock import patch, Mock
 
@@ -36,8 +38,8 @@ class RefreshTests(unittest.TestCase):
         self.commit_fix("6.1.6",patch="6.x/unrelated.patch",create=True)
         current=self.git("rev-parse","HEAD")
         refs=self.git("show-ref")
-        result=refresh.rebase_exact(self.root,self.main,head,current,authorized)
-        self.assertEqual(result,refresh.rebase_exact(self.root,self.main,head,current,authorized))
+        result=rebase_exact(self.root,self.main,head,current,authorized)
+        self.assertEqual(result,rebase_exact(self.root,self.main,head,current,authorized))
         self.assertEqual(current,self.git("rev-parse","HEAD"))
         self.assertEqual(refs,self.git("show-ref"))
         entries=scope.check_series(current,result,authorized,self.root)
@@ -56,13 +58,13 @@ class RefreshTests(unittest.TestCase):
         self.git("add",".")
         self.git("commit","-qm","Change inherited recipe")
         with self.assertRaisesRegex(ValueError,"effective recipe differs"):
-            refresh.rebase_exact(self.root,self.main,head,self.git("rev-parse","HEAD"),{"7.1.5":False})
+            rebase_exact(self.root,self.main,head,self.git("rev-parse","HEAD"),{"7.1.5":False})
         (self.root/"scripts").mkdir()
         (self.root/"scripts/tool.py").write_text("# changed")
         self.git("add",".")
         self.git("commit","-qm","Change trusted tools")
         with self.assertRaisesRegex(ValueError,"contract changed"):
-            refresh.rebase_exact(self.root,self.main,head,self.git("rev-parse","HEAD"),{"7.1.5":False})
+            rebase_exact(self.root,self.main,head,self.git("rev-parse","HEAD"),{"7.1.5":False})
 
     def test_refresh_scanner_preserves_proposal_commit(self):
         self.git("checkout","--detach",self.main)
@@ -74,7 +76,7 @@ class RefreshTests(unittest.TestCase):
         self.git("checkout","main")
         self.commit_fix("6.1.6",patch="6.x/other.patch",create=True)
         main=self.git("rev-parse","HEAD")
-        new=refresh.rebase_exact(self.root,self.main,proposal,main,{"8.1.4":True},scanner=True)
+        new=rebase_exact(self.root,self.main,proposal,main,{"8.1.4":True},scanner=True)
         self.assertEqual(main,self.git("rev-parse",new+"^"))
         self.assertEqual(self.git("show","-s","--format=%B",proposal),self.git("show","-s","--format=%B",new))
         self.assertEqual(["ffmpeg/8.1.4.yaml"],scope.check_pr({"8.1.4":True},main,new,self.root))
@@ -93,7 +95,7 @@ class FreshReviewTests(unittest.TestCase):
         self.git("checkout","--detach",self.main)
         head=self.commit_fix("7.1.5",patch="7.x/repair.patch",create=True)
         workspace=self.context(self.main,[("7.1.5",None,False)])
-        manifest=series.binding(self.root,self.main,head,projection.authorization(workspace))
+        manifest=series.binding(self.root,self.main,head,authorization(workspace))
         group,=projection.project(self.root,workspace,manifest,repo=REPO)["deliveries"]
         old_group={"delivery":group,"reviews":[{"target":e["target"],"commit":e["commit"],
             "delta_sha256":e["delta_sha256"],"verdict":self.verdict,"response_id":"prior-review"}

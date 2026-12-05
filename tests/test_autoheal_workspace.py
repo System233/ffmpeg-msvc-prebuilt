@@ -13,7 +13,7 @@ import yaml
 from ffbuild.autoheal import workspace, scope
 from ffbuild.recipe import rows_for
 from ffbuild.targets import load_targets
-from ffbuild.versions import generate_ports
+from ffbuild.generation import generate_ports
 from ffbuild.planner import plan_builds
 from ffbuild.state import PublishedState
 

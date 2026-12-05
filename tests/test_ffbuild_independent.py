@@ -38,7 +38,7 @@ class NoLegacyImplementation(unittest.TestCase):
             self.assertEqual(2, len({j["recipe_hash"] for j in jobs}))
             self.assertEqual(2, len({j["id"] for j in jobs}))
             with self.assertRaisesRegex(ValueError, "Duplicate|duplicate"):
-                register_release(db, [release_record(j) for j in jobs])
+                register_release(db, [release_record(j,count=len(jobs)) for j in jobs])
 
     def test_import_graph_is_isolated(self):
         for source in (ROOT / "scripts/ffbuild").rglob("*.py"):
@@ -49,6 +49,40 @@ class NoLegacyImplementation(unittest.TestCase):
                         self.assertFalse(name.name.startswith(("scripts", "ffport", "ops")), source)
                 if isinstance(statement, ast.ImportFrom) and statement.level == 0:
                     self.assertFalse((statement.module or "").startswith(("scripts", "ffport", "ops")), source)
+
+    def test_runtime_import_graph_is_acyclic(self):
+        from graphlib import TopologicalSorter
+        from importlib.util import resolve_name
+        root = ROOT / "scripts"
+        modules = {".".join(p.relative_to(root).with_suffix("").parts): p
+                   for p in (root/"ffbuild").rglob("*.py") if p.name != "__init__.py"}
+        edges = {name:set() for name in modules}
+
+        class Imports(ast.NodeVisitor):
+            def __init__(self, name):
+                self.name = name
+
+            def visit_If(self, node):
+                if isinstance(node.test,ast.Name) and node.test.id == "TYPE_CHECKING":
+                    for child in node.orelse:
+                        self.visit(child)
+                else:
+                    self.generic_visit(node)
+
+            def add(self, names):
+                edges[self.name].update(n for n in names if n in modules and n != self.name)
+
+            def visit_Import(self, node):
+                self.add(a.name for a in node.names)
+
+            def visit_ImportFrom(self, node):
+                base = (resolve_name("."*node.level+(node.module or ""),self.name.rpartition(".")[0])
+                        if node.level else node.module)
+                self.add([base,*[(base or "")+"."+a.name for a in node.names]])
+
+        for name,path in modules.items():
+            Imports(name).visit(ast.parse(path.read_text(encoding="utf-8")))
+        self.assertEqual(set(modules),set(TopologicalSorter(edges).static_order()))
 
     def test_original_build_engine_is_used_by_versioned_port(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -212,13 +246,13 @@ class PackageRoundTrip(unittest.TestCase):
             from ffbuild.publication import _verify_distribution
             _verify_distribution(record, root / "release")
             db = root / "data"
-            register_release(db, [record])
+            register_release(db, [dict(record,expected_variants=1)])
             self.assertEqual(1, len(list(db.glob("releases/*.json"))))
             self.assertIsNotNone(PublishedState(directory=db).find_build(job))
             modified = dict(record, assets=dict(record["assets"]))
             modified["assets"]["binary"] = dict(record["assets"]["binary"], digest="sha256:" + "f"*64)
             with self.assertRaisesRegex(ValueError, "different|immutable|conflict"):
-                register_release(db, [modified])
+                register_release(db, [dict(modified,expected_variants=1)])
 
 
 if __name__ == "__main__":

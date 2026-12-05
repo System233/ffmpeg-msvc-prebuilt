@@ -144,7 +144,7 @@ class ScopeTests(unittest.TestCase):
 
 class TrustAndContractTests(unittest.TestCase):
     def test_unknown_or_fork_pr_is_never_trusted(self):
-        from ffbuild.release_trigger import automatic_pr
+        from ffbuild.github import automatic_pr
         pr = {"user":{"login":"ffmpeg-dev[bot]"},
               "head":{"ref":"autoheal/8.1.1/"+"a"*16,"repo":{"full_name":"outsider/fork"}},
               "base":{"ref":"main"},"labels":[{"name":"version:8.1.1"}]}

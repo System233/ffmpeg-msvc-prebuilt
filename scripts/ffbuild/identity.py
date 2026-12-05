@@ -107,6 +107,18 @@ def utc_release_date() -> str:
     return datetime.now(timezone.utc).date().isoformat()
 
 
+_TAG = re.compile(r"ffmpeg-(master|\d+\.\d+(?:\.\d+)?)-(\d{6})(?:R(?:[2-9]|[1-9][0-9]))?")
+
+
+def parse_tag(tag: str) -> tuple[str, str]:
+    match = _TAG.fullmatch(tag)
+    if not match:
+        raise ValueError("Expected ffmpeg-<version>-YYMMDD publication tag")
+    suffix = match[2]
+    day = date.fromisoformat(f"20{suffix[:2]}-{suffix[2:4]}-{suffix[4:]}")
+    return version_name(match[1]), day.isoformat()
+
+
 def date_suffix(value: str) -> str:
     parsed = date.fromisoformat(value)
     if parsed.isoformat() != value or not 2000 <= parsed.year <= 2099:
@@ -174,11 +186,29 @@ def dated_variant_path(record: dict) -> str:
             f"{record['triplet']}-{record['linkage']}-{record['license']}.yaml")
 
 
+METADATA_SUFFIX = ".var.yaml"
+AUDIT_SUFFIX = ".audit.zip"
+
+
+def distribution_identifier(record: dict) -> str:
+    identifier = record.get("variant_id",record.get("id"))
+    if not isinstance(identifier,str) or not re.fullmatch(r"ffmpeg-[A-Za-z0-9._+-]+", identifier):
+        raise ValueError("Invalid distribution variant identity")
+    if "variant_id" in record and "id" in record and record["variant_id"] != record["id"]:
+        raise ValueError("Conflicting distribution variant identity")
+    return identifier
+
+
 def audit_name(record: dict) -> str:
-    identifier = record["variant_id"]
-    if not re.fullmatch(r"ffmpeg-[A-Za-z0-9._+-]+", identifier):
-        raise ValueError("Invalid audit variant identity")
-    return identifier + ".audit.zip"
+    return distribution_identifier(record) + AUDIT_SUFFIX
+
+
+def metadata_name(record: dict) -> str:
+    return distribution_identifier(record) + METADATA_SUFFIX
+
+
+def distribution_names(record: dict) -> set[str]:
+    return {metadata_name(record),audit_name(record),*archive_names(record).values()}
 
 
 def release_order(day: str, tag: str) -> tuple[str, int, str]:
@@ -203,23 +233,12 @@ def build_key(row: dict) -> tuple:
         raise ValueError("Missing build target dimensions")
     variant_name(row["version"],0,row["triplet"],row["linkage"],row["license"],
                  recipe_hash=value)
-    ref, published = row.get("source_ref"), row.get("source_commit")
-    if ref and published and ref != published:
-        raise ValueError("Conflicting upstream commits")
     if public_version(row) == "master":
-        commit = commit_sha(ref or published or "")
-        if commit == "0"*40 or pin[1] != commit:
+        commit = commit_sha(pin[1])
+        if commit == "0"*40 or pin[1] != commit or (
+                "source_commit" in row and row["source_commit"] != commit):
             raise ValueError("Master source pin differs from commit")
     return row["version"], row["triplet"], row["linkage"], row["license"], value, pin
-
-
-def require_recipe_target(row: dict) -> None:
-    """Validate modern build inputs, never historical/observed ABI fields."""
-    if not isinstance(row, dict):
-        raise ValueError("Build target must be a JSON object")
-    build_key(row)
-    if {"abi_hash", "recipe_abi", "revision"} & row.keys():
-        raise ValueError("Legacy ABI or revision fields are not recipe inputs")
 
 
 def planned_metadata(job: dict, *, release_date: str | None = None) -> dict:
@@ -233,10 +252,9 @@ def planned_metadata(job: dict, *, release_date: str | None = None) -> dict:
     result.update(variant_id=job["id"], package_spec=job["package"],
                   arch=job["triplet"].split("-")[0],
                   channel="master" if job["yaml"]=="master" else "release",
-                  release_date=release_date if release_date is not None else job["release_date"],
-                  expected_variants=job.get("expected_variants",0))
+                  release_date=release_date if release_date is not None else job["release_date"])
     if job["yaml"]=="master":
-        result["source_commit"]=job["source_ref"]
+        result["source_commit"]=job["source_pin"]["ref"]
     return result
 
 
@@ -249,12 +267,12 @@ def require_planned_metadata(record: dict, job: dict, *, release_date: str | Non
             raise ValueError("Distribution metadata differs from planned target on "+key)
 
 
-def resolve_source_pin(source: dict, row: dict) -> SourcePin:
-    """Resolve declared upstream source from recipe data and actual snapshot."""
+def resolve_source_pin(source: dict, version: str, *, snapshot: dict | None = None) -> SourcePin:
+    """Resolve the declared upstream source or one explicit Master snapshot."""
     return {"repository":source.get("repo",UPSTREAM_REPOSITORY),
-            "ref":row.get("source_ref") or row.get("ref") or
-                  source.get("ref","n${VERSION}").replace("${VERSION}",row["version"]),
-            "sha512":row.get("sha512") or source.get("sha512")}
+            "ref":snapshot["commit"] if snapshot is not None else
+                  source.get("ref","n${VERSION}").replace("${VERSION}",version),
+            "sha512":snapshot["sha512"] if snapshot is not None else source.get("sha512")}
 
 
 def validate_dated_record(record: dict) -> None:

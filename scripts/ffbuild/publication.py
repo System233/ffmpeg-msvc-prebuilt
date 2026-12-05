@@ -15,7 +15,7 @@ from pathlib import Path
 
 import yaml
 
-from .identity import record_release_tag, archive_name, date_suffix, audit_name, validate_dated_record, require_planned_metadata, require_archive_names, file_sha256
+from .identity import record_release_tag, archive_name, date_suffix, audit_name, validate_dated_record, require_planned_metadata, require_archive_names, file_sha256, distribution_names, METADATA_SUFFIX, metadata_name
 from .state import PublishedState, check_reuse
 from .store import release_index
 from .symbols import verify_symbols, verify_debug_layout
@@ -601,8 +601,7 @@ def _promoted_commit(job: dict, promotion: dict, record: dict, directory: Path) 
     source_date = promotion["worker"]["release_date"]
     if source_date != record["release_date"] or source_date > job["release_date"]:
         raise ValueError("Promoted artifact date differs from publication request")
-    files = {job["id"]+".var.yaml", job["id"]+".audit.zip",
-             *(a["file"] for a in record["assets"].values())}
+    files = distribution_names(record)
     if (set(evidence["files"]) != files or any(
             Path(name).name != name or not (directory/name).is_file()
             or (directory/name).is_symlink() or file_sha256(directory/name) != evidence["files"][name]
@@ -617,15 +616,17 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
     plan = None
     promoted = {}
     if expected_plan is not None:
-        from .planner import require_coverage
+        from .planner import require_coverage, require_request_targets
         plan = json.loads(expected_plan.read_text(encoding="utf-8"))
         require_coverage(plan)
-        from .identity import require_recipe_target
-        for row in [*plan["jobs"], *(entry["job"] for entry in plan.get("reuse", []))]:
+        if plan.get("request") is not None:
+            require_request_targets(plan["request"],plan["required"])
+        from .targets import require_recipe_target
+        for row in plan["required"]:
             require_recipe_target(row)
         promoted = {entry["job"]["id"]: entry for entry in plan.get("reuse", []) if "worker" in entry}
     records = {}
-    for metadata in sorted(artifacts_dir.glob("*.var.yaml")):
+    for metadata in sorted(artifacts_dir.glob("*"+METADATA_SUFFIX)):
         record = yaml.safe_load(metadata.read_text(encoding="utf-8"))
         if not isinstance(record, dict) or not record.get("variant_id"):
             raise ValueError(f"Invalid FFmpeg variant: {metadata}")
@@ -633,6 +634,8 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
             raise ValueError("Nonfree FFmpeg artifacts must never be redistributed")
         if not record.get("release_date") or not record.get("recipe_hash") or not record.get("source_pin"):
             raise ValueError("Native dated release metadata requires recipe and source pin")
+        if metadata.name != metadata_name(record):
+            raise ValueError("Distribution metadata filename differs from its variant")
         if record.get("abi_hash"):
             abi = record["abi_hash"]
             if (not isinstance(abi, str) or len(abi) != 64
@@ -674,8 +677,7 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
             job, source = entry["job"], entry["record"]
             check_reuse(job, source)
             # Original archive name/date and SHA remain unchanged.
-            target = dict(release_index(source), publication_date=job["release_date"],
-                          expected_variants=job.get("expected_variants", 0))
+            target = dict(release_index(source), publication_date=job["release_date"])
             reused.append((source, target))
 
     groups: dict[str, list[dict]] = {}
@@ -683,15 +685,22 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
         record.pop("publication_tag", None)
         tag = record_release_tag(record)
         groups.setdefault(tag, []).append(record)
+    from collections import Counter
+    from .identity import public_version
+    counts = Counter((public_version(row),row["release_date"]) for row in plan["required"]) if plan is not None else {}
     for tag, group in groups.items():
         slots = {(r["triplet"], r["linkage"], r["license"]) for r in group}
         if len(slots) != len(group):
             raise ValueError(f"Duplicate public variant slot in {tag}")
         if len({(r["version"], r.get("source_commit")) for r in group}) != 1:
             raise ValueError(f"Different FFmpeg source snapshots in {tag}")
-        expected = {r.get("expected_variants", 0) for r in group}
-        if not dry_run and expected_plan is not None and expected != {len(group)}:
-            raise ValueError(f"Incomplete dated release matrix: {tag}")
+        if plan is not None:
+            first = group[0]
+            count = counts[(public_version(first),first.get("publication_date",first["release_date"]))]
+            if count != len(group):
+                raise ValueError(f"Incomplete dated release matrix: {tag}")
+            for record in group:
+                record["expected_variants"] = count
 
     if dry_run:
         if expected_plan is None and not groups:
@@ -705,7 +714,7 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
         raise ValueError("CI publication requires explicit production authorization")
     if production:
         from .identity import commit_sha
-        from .release_trigger import snapshot
+        from .master import snapshot
         from .identity import public_version
         request = plan.get("request") if expected_plan is not None else None
         from . import github
@@ -810,7 +819,8 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
 
 def recover_index(tag: str, data_dir: Path) -> None:
     """Recover a published Release's exact catalog row without a compiler or CI ZIPs."""
-    from .release_trigger import parse_tag, git
+    from .identity import parse_tag
+    from .release_trigger import git
     from .identity import commit_sha
     version, day = parse_tag(tag)
     if os.environ.get("GITHUB_REF") != "refs/heads/main":

@@ -13,7 +13,7 @@ from ffbuild.recipe import overlay_identity, rows_for
 from ffbuild.recipe_plan import workflow_plan
 from ffbuild.state import PublishedState
 from ffbuild.targets import load_targets
-from ffbuild.versions import generate_ports
+from ffbuild.generation import generate_ports
 from native_fixture import release_record, successful_worker
 
 SHA = "a"*40
@@ -56,7 +56,7 @@ class IncrementalPR(unittest.TestCase):
 
     def test_fully_published_pr_still_has_complete_required_matrix(self):
         from ffbuild.catalog import register_release
-        register_release(self.root/"data",[release_record(row) for row in self.rows])
+        register_release(self.root/"data",[release_record(row,count=len(self.rows)) for row in self.rows])
         plan=plan_builds({"schema":3,"jobs":self.rows},state=self.state,validation=True)
         self.assertFalse(plan["publication_required"])
         self.assertEqual([],plan["jobs"])
@@ -71,7 +71,7 @@ class IncrementalPR(unittest.TestCase):
         import copy
         from ffbuild.versions import ROOT
         from ffbuild.catalog import register_release
-        register_release(self.root/"data",[release_record(row) for row in self.rows])
+        register_release(self.root/"data",[release_record(row,count=len(self.rows)) for row in self.rows])
         plan=plan_builds({"schema":3,"jobs":self.rows},state=self.state,validation=True)
         plan["request"]={"date":"2026-12-04"}
         rebuilt=pr_acceptance.derive_required("8.1.3",plan,pr=pr(),source=ROOT,
@@ -99,7 +99,7 @@ class IncrementalPR(unittest.TestCase):
         unrelated=candidate/"scripts/cmake/ffmpeg-portfile.cmake"
         unrelated.parent.mkdir(parents=True)
         unrelated.write_text('message(FATAL_ERROR "candidate engine must not run")',encoding="utf-8")
-        plan={"request":{"date":"2026-12-04"},"release_date":"2026-12-04"}
+        plan={"request":{"date":"2026-12-04"}}
         output=self.root/"derived"
         self.assertEqual(self.rows,pr_acceptance.derive_required("8.1.3",plan,
             pr=pr(),source=candidate,output=output))
@@ -335,7 +335,7 @@ class IncrementalPR(unittest.TestCase):
         fresh = next(r for r in self.rows if r["triplet"]=="x64-windows" and r["linkage"]=="shared")
         # A complete prior release is required by the catalog. Make just the
         # selected target stale by changing its recipe identity.
-        published = [release_record(r) for r in self.rows]
+        published = [release_record(r,count=len(self.rows)) for r in self.rows]
         for row in published:
             if row["variant_id"]==fresh["id"]:
                 row["recipe_hash"]="f"*64

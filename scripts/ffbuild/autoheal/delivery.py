@@ -11,15 +11,18 @@ import subprocess
 import os
 import re
 from pathlib import Path
+from ..process import bounded, git_text
 from tempfile import TemporaryDirectory
 
 from .. import github
 
-from . import series, audit
+from . import audit
 from ..identity import commit_sha
 from ..run_artifacts import PR_GATE
 from .scope import check_series
-from ..release_trigger import automatic_pr, ensure_label, snapshot
+from ..github import automatic_pr
+from ..github import ensure_label
+from ..master import snapshot
 
 
 def run(*command: str, cwd: Path | None = None, env: dict | None = None) -> str:
@@ -65,7 +68,7 @@ def body_for(group: dict, record: dict) -> str:
 
 def _remote_head(root: Path, branch: str) -> str | None:
     ref="refs/heads/"+branch
-    lines=series.git(root,"ls-remote","origin",ref).split()
+    lines=git_text(root,"ls-remote","origin",ref).split()
     if not lines:
         return None
     if len(lines)!=2 or lines[1]!=ref:
@@ -109,7 +112,7 @@ def _deliver_group(root: Path, group: dict, record: dict) -> None:
             or not audit._approved(delivery,group["reviews"])):
         raise ValueError("Delivery does not match independently approved commits")
     branch=branch_for(delivery,record)
-    series.git(root,"check-ref-format","refs/heads/"+branch)
+    git_text(root,"check-ref-format","refs/heads/"+branch)
     pr=_current_owner(delivery,branch)
     remote=_remote_head(root,branch)
     expected=delivery["pr"]["head"]["sha"] if delivery["pr"] else None
@@ -131,7 +134,7 @@ def _deliver_group(root: Path, group: dict, record: dict) -> None:
             raise ValueError("Main or proposal moved before delivery")
         if remote!=head:
             ref="refs/heads/"+branch
-            series.git(root,"push",f"--force-with-lease={ref}:{remote or ''}","origin",f"{head}:{ref}")
+            git_text(root,"push",f"--force-with-lease={ref}:{remote or ''}","origin",f"{head}:{ref}")
         if not pr:
             title=delivery["commits"][0]["subject"] if len(delivery["scope"])==1 else (
                 "Repair FFmpeg "+", ".join(sorted(delivery["scope"])))
@@ -192,7 +195,7 @@ def approved_for_pr(pr: dict, root: Path, *, _seen: frozenset= frozenset()) -> t
     with TemporaryDirectory(prefix="ffbuild-series-approval-") as temp:
         directory=Path(temp)
         github.download_artifact(run_id,name,directory)
-        record=json.loads(audit.bounded(directory/"audit.json",audit.MAX_RECORD))
+        record=json.loads(bounded(directory/"audit.json",audit.MAX_RECORD))
     if (record.get("schema")!=1 or record.get("kind")!=kind or record.get("audit_run")!=run_id or record.get("audit_attempt")!=attempt
             or not record.get("model")):
         raise ValueError("Invalid independent audit provenance")
@@ -207,8 +210,8 @@ def approved_for_pr(pr: dict, root: Path, *, _seen: frozenset= frozenset()) -> t
     if delivery["pr"] and delivery["pr"]["number"]!=pr["number"]:
         raise ValueError("Audit belongs to another existing PR")
     original=commit_sha(delivery["head"])
-    series.git(root,"fetch","--no-tags","origin",base,original)
-    series.git(root,"merge-base","--is-ancestor",base,"origin/main")
+    git_text(root,"fetch","--no-tags","origin",base,original)
+    git_text(root,"merge-base","--is-ancestor",base,"origin/main")
     if (record["binding"]["main"]!=base or
             check_series(base,original,scope,root)!=delivery["commits"]
             or not audit._approved(delivery,group["reviews"])):
@@ -223,11 +226,11 @@ def approved_for_pr(pr: dict, root: Path, *, _seen: frozenset= frozenset()) -> t
             return approved_for_pr(dict(pr,body=previous.get("body") or ""),root,
                                    _seen=_seen|{locator})
         try:
-            from .refresh import rebase_exact
-            series.git(root,"fetch","--no-tags","origin",head)
+            from .projection import rebase_exact
+            git_text(root,"fetch","--no-tags","origin",head)
             count=len(delivery["commits"])
-            actual_base=series.git(root,"rev-parse",f"{head}~{count}")
-            series.git(root,"merge-base","--is-ancestor",actual_base,"origin/main")
+            actual_base=git_text(root,"rev-parse",f"{head}~{count}")
+            git_text(root,"merge-base","--is-ancestor",actual_base,"origin/main")
             if rebase_exact(root,base,original,actual_base,scope)!=head:
                 raise ValueError("Unexpected projected head")
         except (ValueError,KeyError,OSError,subprocess.SubprocessError) as exc:
@@ -272,9 +275,9 @@ def _scanner_proposal(pr: dict, scope: dict, root: Path, main: str) -> bool:
         return False
     version=next(iter(scope))
     head=commit_sha(pr["head"]["sha"])
-    if len(series.git(root,"rev-list",f"{main}..{head}").splitlines())!=1:
+    if len(git_text(root,"rev-list",f"{main}..{head}").splitlines())!=1:
         return False
-    message=series.git(root,"show","-s","--format=%B",head)
+    message=git_text(root,"show","-s","--format=%B",head)
     from ..updates import proposal_source, _source_sha512, _recover_proposal
     try:
         proposal_source(version,message)
@@ -326,7 +329,7 @@ def merge_current(*, check: bool=False, expected: dict | None=None) -> dict:
     from .collect import discover
     root=Path.cwd()
     main=main_head()
-    if series.git(root,"rev-parse","HEAD")!=main:
+    if git_text(root,"rev-parse","HEAD")!=main:
         raise ValueError("Merge requires the exact current main checkout")
     if not _strict_merge_protection():
         return {"ready":"false","identity":""}

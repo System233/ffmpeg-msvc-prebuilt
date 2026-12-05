@@ -2,23 +2,19 @@
 from __future__ import annotations
 
 import json
+import re
 import os
-import subprocess
 from tempfile import TemporaryDirectory
 from pathlib import Path
 
 from ..identity import commit_sha, file_sha256
-from .scope import check_series, check_worktree
+from ..process import git_text
+from .scope import check_series, check_worktree, authorization
+from .trace import redact
 
 MAX_BUNDLE = 16 * 1024 * 1024
 MAX_MANIFEST = 256 * 1024
 MAX_REPAIR = 8 * 1024 * 1024
-
-
-def git(root: Path, *args: str) -> str:
-    return subprocess.check_output(
-        ["git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null", *args],
-        cwd=root, text=True, encoding="utf-8").strip()
 
 
 def binding(root: Path, base: str, head: str, authorized: dict[str, bool]) -> dict:
@@ -34,10 +30,10 @@ def _write_bundle(root: Path, manifest: dict, output: Path) -> dict:
     output.mkdir(parents=True, exist_ok=True)
     bundle = output/"candidate.bundle"
     base, head = manifest["base"], manifest["head"]
-    if git(root,"rev-parse","HEAD") != head:
+    if git_text(root,"rev-parse","HEAD") != head:
         raise ValueError("Candidate head moved before export")
-    git(root,"bundle","create",str(bundle),f"{base}..HEAD")
-    if git(root,"bundle","list-heads",str(bundle)).splitlines() != [f"{head} HEAD"]:
+    git_text(root,"bundle","create",str(bundle),f"{base}..HEAD")
+    if git_text(root,"bundle","list-heads",str(bundle)).splitlines() != [f"{head} HEAD"]:
         raise ValueError("Candidate bundle must contain only its exact HEAD")
     manifest["bundle_sha256"] = file_sha256(bundle,MAX_BUNDLE)
     (output/"series.json").write_text(json.dumps(manifest,indent=2,ensure_ascii=False)+"\n",encoding="utf-8")
@@ -45,9 +41,9 @@ def _write_bundle(root: Path, manifest: dict, output: Path) -> dict:
 
 
 def candidate(root: Path, base: str, authorized: dict[str,bool]) -> dict:
-    if git(root,"status","--porcelain","--untracked-files=no"):
+    if git_text(root,"status","--porcelain","--untracked-files=no"):
         raise ValueError("Commit the complete candidate before export")
-    head = commit_sha(git(root,"rev-parse","HEAD"))
+    head = commit_sha(git_text(root,"rev-parse","HEAD"))
     manifest = binding(root,base,head,authorized)
     check_worktree(authorized,base,root)
     return manifest
@@ -61,17 +57,26 @@ def export(root: Path, base: str, authorized: dict[str, bool], output: Path) -> 
 def repair_feedback(root: Path, workspace: dict) -> tuple[dict,dict]:
     """Recheck every completed commit against the final pinned version recipe."""
     from . import build as native
-    from .projection import authorization
     authorized = authorization(workspace)
     manifest = candidate(root,workspace["base_sha"],authorized)
     completed = {}
     for entry in manifest["commits"]:
         version = entry["target"]
         completed[version] = native.successful_feedback(version,workspace)
-    if git(root,"rev-parse","HEAD") != manifest["head"] or git(root,"status","--porcelain","--untracked-files=no"):
+    if git_text(root,"rev-parse","HEAD") != manifest["head"] or git_text(root,"status","--porcelain","--untracked-files=no"):
         raise ValueError("Candidate moved while checking native feedback")
     check_worktree(authorized,workspace["base_sha"],root)
     return manifest,completed
+
+
+def candidate_report(path: Path) -> str:
+    """A human-readable report, not a validation or authorization protocol."""
+    if not path.is_file() or path.is_symlink() or path.stat().st_size > 65536:
+        raise ValueError("Missing repair report")
+    report = redact(path.read_text(encoding="utf-8")).strip()
+    if not report or re.search(r"(?m)^Decision: no_safe_fix[ \t]*$", report):
+        raise ValueError("Missing candidate repair report")
+    return report
 
 
 def export_repair(root: Path, workspace: dict, output: Path) -> dict:
@@ -80,13 +85,12 @@ def export_repair(root: Path, workspace: dict, output: Path) -> dict:
     No missing version is represented as a passing candidate. The final PR
     matrix remains independent of these untrusted local build results.
     """
-    from .repair import candidate_report, redact
     manifest,feedback = repair_feedback(root,workspace)
     description = candidate_report(root/"fix_report.md")
     # No credential is provisioned to the Repair Runner. Reject recognizable
     # credential material without fetching or comparing any real secret.
-    contents = git(root,"diff","--binary","--full-index",manifest["base"],manifest["head"])
-    messages = git(root,"log","--format=%B",f"{manifest['base']}..{manifest['head']}")
+    contents = git_text(root,"diff","--binary","--full-index",manifest["base"],manifest["head"])
+    messages = git_text(root,"log","--format=%B",f"{manifest['base']}..{manifest['head']}")
     from .trace import TOKEN, PEM, URL_AUTH, BEARER
     if any(pattern.search(contents) or pattern.search(messages)
            for pattern in (TOKEN, PEM, URL_AUTH, BEARER)):
@@ -135,10 +139,10 @@ def replay(root: Path, base: str, authorized: dict[str, bool], candidate: Path) 
     bundle = (candidate/"candidate.bundle").absolute()
     if file_sha256(bundle, MAX_BUNDLE) != manifest.get("bundle_sha256"):
         raise ValueError("Candidate bundle digest differs")
-    if git(root, "bundle", "list-heads", str(bundle)).splitlines() != [f"{head} HEAD"]:
+    if git_text(root, "bundle", "list-heads", str(bundle)).splitlines() != [f"{head} HEAD"]:
         raise ValueError("Candidate bundle contains unexpected refs")
-    git(root, "bundle", "verify", str(bundle))
-    git(root, "fetch", "--no-tags", "--no-write-fetch-head", str(bundle), "HEAD")
+    git_text(root, "bundle", "verify", str(bundle))
+    git_text(root, "fetch", "--no-tags", "--no-write-fetch-head", str(bundle), "HEAD")
     actual = binding(root, base, head, authorized)
     actual["bundle_sha256"] = manifest["bundle_sha256"]
     if actual != manifest:
@@ -159,7 +163,6 @@ def replay_repair(root: Path, workspace: dict, directory: Path) -> tuple[dict,di
     if (not isinstance(record,dict) or set(record) != {*expected,"completed","unresolved"}
             or any(record.get(k)!=v for k,v in expected.items())):
         raise ValueError("Repair artifact differs from its collection or series binding")
-    from .projection import authorization
     authorized = authorization(workspace)
     manifest = replay(root,workspace["base_sha"],authorized,directory)
     completed = {entry["target"] for entry in manifest["commits"]}

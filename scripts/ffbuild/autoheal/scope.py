@@ -3,10 +3,45 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+import subprocess
+from ..process import bounded, git_bytes
 
 import yaml as pyyaml
 
 from ..identity import version_name, commit_sha, UPSTREAM_REPOSITORY
+
+
+MAX_PATCH = 512 * 1024
+
+
+def authorization(workspace: dict) -> dict[str,bool]:
+    return {v:t["allow_new"] for v,t in workspace["targets"].items()}
+
+
+def check_source_patches(after: Path, paths: list[str]) -> None:
+    """Parse newly added upstream patches without applying or executing them."""
+    for relative in paths:
+        if not relative.startswith("patches/"):
+            continue
+        patch = after / relative
+        text = bounded(patch, MAX_PATCH).decode("utf-8")
+        if re.search(r"(?m)^(?:GIT binary patch|Binary files .* differ|(?:new file|deleted file|old|new) mode (?!100644$))", text):
+            raise ValueError("Unsafe binary or non-regular upstream patch")
+        # Git's parser handles both plain unified diffs and git-format patches.
+        result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "apply",
+                                 "--numstat", "-z", str(patch.resolve())],
+                                cwd=after, capture_output=True, check=True)
+        entries = result.stdout.split(b"\0")
+        if not entries or entries[-1] != b"" or len(entries) < 2:
+            raise ValueError("Source patch contains no textual changes")
+        for entry in entries[:-1]:
+            fields = entry.decode("utf-8").split("\t", 2)
+            if len(fields) != 3 or not fields[0].isdigit() or not fields[1].isdigit():
+                raise ValueError("Unexpected source patch change")
+            path = fields[2]
+            if (not path or "\\" in path or ":" in path or any(ord(c) < 32 for c in path)
+                    or any(part.lower() in ("", ".", "..", ".git") for part in path.split("/"))):
+                raise ValueError("Unsafe upstream patch path")
 
 
 def _patch_list(document: object) -> set[str]:
@@ -18,13 +53,13 @@ def _patch_list(document: object) -> set[str]:
     return set(patches)
 
 
-def _git(root: Path, *args: str) -> bytes:
-    import subprocess
-    return subprocess.check_output(["git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null", *args], cwd=root)
+def source_delta(root: Path, base: str, head: str) -> bytes:
+    return git_bytes(root,"diff","--binary","--full-index","--no-renames",
+                "--no-ext-diff","--no-color",base,head)
 
 
 def _delta(root: Path, *args: str) -> list[tuple[str, str]]:
-    fields = _git(root, "diff", "--name-status", "-z", "--no-renames", *args).decode("utf-8").split("\0")
+    fields = git_bytes(root, "diff", "--name-status", "-z", "--no-renames", *args).decode("utf-8").split("\0")
     if fields[-1] != "" or len(fields[:-1]) % 2:
         raise ValueError("Unexpected Git delta")
     return list(zip(fields[0:-1:2], fields[1:-1:2]))
@@ -35,7 +70,7 @@ def _tree(root: Path, revision: str, dest: Path) -> None:
     import io
     import zipfile
     dest.mkdir()
-    archive = _git(root, "archive", "--format=zip", revision, "ffmpeg", "patches")
+    archive = git_bytes(root, "archive", "--format=zip", revision, "ffmpeg", "patches")
     with zipfile.ZipFile(io.BytesIO(archive)) as z:
         for info in z.infolist():
             name = info.filename
@@ -160,7 +195,7 @@ def _rules(authorized: dict[str, bool], changed: list[tuple[str, str]], before: 
 
 def _regular_git_modes(root: Path, *args: str) -> None:
     # Reject type and executable-bit changes even if the file name is allowed.
-    fields = _git(root, "diff", "--raw", "-z", "--no-renames", *args).decode("utf-8").split("\0")
+    fields = git_bytes(root, "diff", "--raw", "-z", "--no-renames", *args).decode("utf-8").split("\0")
     for header in fields[:-1:2]:
         columns = header.split()
         if len(columns) != 5 or columns[1] != "100644":
@@ -170,10 +205,10 @@ def _regular_git_modes(root: Path, *args: str) -> None:
 def verify_pr_merge(root: Path, base: str, head: str, merge: str,
                     authorized: dict[str,bool]) -> list[str]:
     base,head,merge = map(commit_sha,(base,head,merge))
-    parents = _git(root,"rev-list","--parents","-n","1",merge).decode().split()
+    parents = git_bytes(root,"rev-list","--parents","-n","1",merge).decode().split()
     if parents != [merge,base,head]:
         raise ValueError("PR merge commit does not match the recorded base and head")
-    if _git(root,"merge-tree","--write-tree",base,head).strip() != _git(root,"rev-parse",merge+"^{tree}").strip():
+    if git_bytes(root,"merge-tree","--write-tree",base,head).strip() != git_bytes(root,"rev-parse",merge+"^{tree}").strip():
         raise ValueError("PR merge tree does not match the recorded base and head")
     check_pr(authorized,base,head,root)
     return check_pr(authorized,base,merge,root)
@@ -183,7 +218,7 @@ def check_pr(authorized: dict[str,bool], base: str, head: str, root: Path) -> li
     import tempfile
     from ..identity import commit_sha
     base, head = commit_sha(base), commit_sha(head)
-    merge_base = _git(root, "merge-base", base, head).decode().strip()
+    merge_base = git_bytes(root, "merge-base", base, head).decode().strip()
     delta = _delta(root, merge_base, head)
     _regular_git_modes(root, merge_base, head)
     with tempfile.TemporaryDirectory(prefix="ffbuild-scope-") as temp:
@@ -209,7 +244,7 @@ def check_worktree(authorized: dict[str,bool], base: str, root: Path, *,
             raise ValueError(f"Staged change hidden by worktree: {path}")
     runtime_files = {"agent_context.json", "fix_report.md"}
     runtime_dirs = set()
-    for path in _git(root, "ls-files", "--others", "--exclude-standard", "-z").decode("utf-8").split("\0"):
+    for path in git_bytes(root, "ls-files", "--others", "--exclude-standard", "-z").decode("utf-8").split("\0"):
         if not path or path in runtime_files or path.split("/")[0] in runtime_dirs:
             continue
         delta[path] = "A"
@@ -222,7 +257,7 @@ def check_worktree(authorized: dict[str,bool], base: str, root: Path, *,
         before = Path(temp) / "before"
         _tree(root, base, before)
         if staged:
-            staged_tree = _git(root, "write-tree").decode().strip()
+            staged_tree = git_bytes(root, "write-tree").decode().strip()
             staged_snapshot = Path(temp) / "staged"
             _tree(root, staged_tree, staged_snapshot)
             _rules(subset(staged), staged, before, staged_snapshot)
@@ -242,14 +277,13 @@ def check_series(base: str, head: str, authorized: dict[str, bool], root: Path) 
     import tempfile
     from ..identity import commit_sha
     from ..spec import read_spec, load_recipe, validate_repair_declaration
-    from .audit import check_source_patches
 
     base, head = commit_sha(base), commit_sha(head)
     if (not authorized or any(type(allow_new) is not bool for allow_new in authorized.values())
             or any(version_name(v) != v for v in authorized)):
         raise ValueError("Missing authorized version set")
     # Bound the number of commits, reject empty histories and merge commits.
-    commits = _git(root, "rev-list", "--reverse", f"--max-count={len(authorized)+1}",
+    commits = git_bytes(root, "rev-list", "--reverse", f"--max-count={len(authorized)+1}",
                    f"{base}..{head}").decode().splitlines()
     if not commits or len(commits) > len(authorized):
         raise ValueError("Expected at most one final commit per authorized version")
@@ -262,7 +296,7 @@ def check_series(base: str, head: str, authorized: dict[str, bool], root: Path) 
         _tree(root, base, before)
         for index, commit in enumerate(commits):
             commit = commit_sha(commit)
-            parents = _git(root,"rev-list","--parents","-n","1",commit).decode().split()
+            parents = git_bytes(root,"rev-list","--parents","-n","1",commit).decode().split()
             if parents != [commit,parent]:
                 raise ValueError("Candidate history must be linear and descend from the exact base")
             changed = _delta(root,parent,commit)
@@ -283,7 +317,7 @@ def check_series(base: str, head: str, authorized: dict[str, bool], root: Path) 
             source = (read_spec(target,directory=before/"ffmpeg")[0].get("source") or {}
                       if (before/"ffmpeg"/f"{target}.yaml").is_file() else {})
             is_new = target != "master" and (authorized[target] or not (source.get("ref") and source.get("sha512")))
-            message = _git(root,"show","-s","--format=%B",commit).decode("utf-8").rstrip()
+            message = git_bytes(root,"show","-s","--format=%B",commit).decode("utf-8").rstrip()
             subject = message.splitlines()[0] if message else ""
             prefix = f"feat(ffmpeg): add {target}" if is_new else f"fix({target}): "
             if (len(subject) > 120 or len(message.encode("utf-8")) > 16384
@@ -295,10 +329,9 @@ def check_series(base: str, head: str, authorized: dict[str, bool], root: Path) 
             if not is_new:
                 from ..messages import repair_title
                 repair_title(target, subject)
-            patch = _git(root,"diff","--binary","--full-index","--no-renames",
-                         "--no-ext-diff","--no-color",parent,commit)
+            patch = source_delta(root,parent,commit)
             result.append({"target":target,"commit":commit,"parent":parent,
-                           "tree":commit_sha(_git(root,"rev-parse",f"{commit}^{{tree}}").decode().strip()),
+                           "tree":commit_sha(git_bytes(root,"rev-parse",f"{commit}^{{tree}}").decode().strip()),
                            "delta_sha256":hashlib.sha256(patch).hexdigest(),
                            "paths":sorted(validated),"subject":subject})
             used.add(target)

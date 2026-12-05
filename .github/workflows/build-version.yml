@@ -186,7 +186,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TARGET_VERSION: ${{ inputs.yaml }}
           PLAN_ATTEMPT: ${{ inputs.plan_attempt }}
-        run: python -m ffbuild.run_artifacts --yaml "$TARGET_VERSION" --plan-attempt "$PLAN_ATTEMPT"
+        run: python -m ffbuild.worker_reuse --yaml "$TARGET_VERSION" --plan-attempt "$PLAN_ATTEMPT"
       - name: Publish verified single-version Release
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}

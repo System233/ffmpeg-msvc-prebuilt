@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from ffbuild.autoheal.scope import authorization
 
 import yaml
 from ffbuild.autoheal import projection, scope, series, workspace
@@ -49,7 +50,7 @@ class ProjectionTests(unittest.TestCase):
 
     def check_projection(self, context):
         head=self.git("rev-parse","HEAD")
-        manifest=series.binding(self.root,context["base_sha"],head,projection.authorization(context))
+        manifest=series.binding(self.root,context["base_sha"],head,authorization(context))
         refs=self.git("show-ref")
         result=projection.project(self.root,context,manifest,repo=REPO)
         self.assertEqual(head,self.git("rev-parse","HEAD"))

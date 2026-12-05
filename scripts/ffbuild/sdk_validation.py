@@ -599,13 +599,14 @@ def validate_archives(binary: Path, debug: Path | None, *, triplet: str,
 
 def validate_directory(directory: Path, *, generator: str = MSVC_GENERATOR,
                        pkgconf: Path | None = None, expected_job: dict | None = None):
-    records = sorted(directory.glob("*.var.yaml"))
+    from .identity import METADATA_SUFFIX, metadata_name
+    records = sorted(directory.glob("*"+METADATA_SUFFIX))
     if len(records) != 1:
         raise ValueError("SDK validation requires exactly one Worker distribution")
     row = yaml.safe_load(records[0].read_text(encoding="utf-8"))
     if expected_job is not None:
         from .identity import require_planned_metadata, require_archive_names
-        if records[0].name != expected_job["id"]+".var.yaml":
+        if records[0].name != metadata_name(expected_job):
             raise ValueError("SDK distribution metadata differs from planned target")
         require_planned_metadata(row,expected_job)
         require_archive_names(row)

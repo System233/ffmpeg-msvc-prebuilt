@@ -67,7 +67,7 @@ def discover() -> list[str]:
 
 def _eligible_publications(name: str, data: Path) -> list[dict]:
     from . import catalog
-    from .release_trigger import parse_tag
+    from .identity import parse_tag
     from .targets import load_targets, parse_package
     expected = set()
     for target in load_targets():
@@ -226,7 +226,7 @@ def proposal_source(version: str, message: str) -> tuple[str,str] | None:
     if (len(lines) != 3 or lines[0] != subject or lines[1] != ""
             or not lines[2].startswith("Recipe-Source: ")):
         raise ValueError("Unexpected orphan proposal commit")
-    from .release_trigger import parse_tag
+    from .identity import parse_tag
     tag = lines[2].removeprefix("Recipe-Source: ")
     name, _ = parse_tag(tag)
     if name.split(".")[:2] != version.split(".")[:2] or tuple(map(int,name.split("."))) >= tuple(map(int,version.split("."))):
@@ -274,7 +274,7 @@ def apply_versions(new: list[str], *, sha512: str = "") -> None:
         raise RuntimeError("GH_TOKEN is required to create upstream version pull requests")
     subprocess.run(["gh", "auth", "setup-git"], cwd=ROOT, check=True)
     original = _git("rev-parse", "HEAD").stdout.strip()
-    from .release_trigger import ensure_label
+    from .github import ensure_label
     from . import github
     from .spec import read_spec
     from .autoheal.scope import check_pr

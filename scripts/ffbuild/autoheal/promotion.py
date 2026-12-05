@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from ..process import git_text
 
 from .. import github
 
-from . import series
 from ..identity import commit_sha, UPSTREAM_REPOSITORY
 from .scope import version_recipe_changed
-from ..release_trigger import automatic_pr, snapshot
+from ..github import automatic_pr
+from ..master import snapshot
 
 
 def merged_pin(repository_commit: str, *, root: Path, state=None) -> dict | None:
@@ -20,7 +21,7 @@ def merged_pin(repository_commit: str, *, root: Path, state=None) -> dict | None
     evidence is an error, never a request to silently fetch another HEAD.
     """
     head = commit_sha(repository_commit)
-    changed = series.git(root,"log","-1","--first-parent","--format=%H",head,"--","ffmpeg/master.yaml")
+    changed = git_text(root,"log","-1","--first-parent","--format=%H",head,"--","ffmpeg/master.yaml")
     if not changed:
         return None
     changed = commit_sha(changed)
@@ -30,9 +31,9 @@ def merged_pin(repository_commit: str, *, root: Path, state=None) -> dict | None
         if latest:
             tag=record_release_tag(latest["variants"][0])
             try:
-                published=commit_sha(series.git(root,"rev-parse",f"refs/tags/{tag}^{{commit}}"))
-                series.git(root,"merge-base","--is-ancestor",changed,published)
-                series.git(root,"merge-base","--is-ancestor",published,head)
+                published=commit_sha(git_text(root,"rev-parse",f"refs/tags/{tag}^{{commit}}"))
+                git_text(root,"merge-base","--is-ancestor",changed,published)
+                git_text(root,"merge-base","--is-ancestor",published,head)
             except (ValueError,subprocess.SubprocessError):
                 pass
             else:
@@ -71,13 +72,13 @@ def merged_pin(repository_commit: str, *, root: Path, state=None) -> dict | None
     # Rebase merge may replace the Git commit ID, never its accepted recipe.
     source_head=commit_sha(pr["head"]["sha"])
     base=group["delivery"]["base"]
-    if series.git(root,"rev-parse",changed+"^")!=base:
+    if git_text(root,"rev-parse",changed+"^")!=base:
         # A deterministic refreshed head is accepted only through the same
         # validated linear parent relationship.
-        base=series.git(root,"rev-parse",source_head+"^")
-        if series.git(root,"rev-parse",changed+"^")!=base:
+        base=git_text(root,"rev-parse",source_head+"^")
+        if git_text(root,"rev-parse",changed+"^")!=base:
             raise ValueError("Merged Master commit parent differs from accepted proposal")
-    if series.git(root,"rev-parse",changed+"^{tree}")!=series.git(root,"rev-parse",source_head+"^{tree}"):
+    if git_text(root,"rev-parse",changed+"^{tree}")!=git_text(root,"rev-parse",source_head+"^{tree}"):
         raise ValueError("Merged Master tree differs from accepted proposal")
     runs=github.workflow_runs(github.VALIDATE_WORKFLOW,event="pull_request",head_sha=source_head)
     matching=[r for r in runs if r.get("head_sha")==source_head
@@ -98,7 +99,7 @@ def merged_pin(repository_commit: str, *, root: Path, state=None) -> dict | None
     request=plan["request"]
     merge=pr_plan_commit(run,authority,request)
     if (request["pr_base"]!=base or request["pr_head"]!=source_head
-            or series.git(root,"rev-parse",merge+"^{tree}")!=series.git(root,"rev-parse",changed+"^{tree}")
+            or git_text(root,"rev-parse",merge+"^{tree}")!=git_text(root,"rev-parse",changed+"^{tree}")
             or snapshot({k:request[k] for k in pin})!=pin):
         raise ValueError("Master repair Plan differs from merged approved tree or source")
     if not has_matrix_acceptance(jobs,commit=base):

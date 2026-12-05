@@ -153,6 +153,10 @@ def generate_dependency_manifest(manifests: list[dict], destination: Path, *,
     return by_triplet
 
 
+def cache_prefix(tag: str, triplet: str | None = None) -> str:
+    return f"ffbuild-downloads-{tag}-" if triplet is None else f"ffbuild-seed-{tag}-{triplet}-"
+
+
 def dependency_plan(manifests: list[dict], targets, destination: Path, *, overlays: str | None = None):
     """Generate dependency-only Port and stable cache identities; never query vcpkg."""
     dep = destination / "ffmpeg-deps"
@@ -165,20 +169,20 @@ def dependency_plan(manifests: list[dict], targets, destination: Path, *, overla
     all_declarations = sorted({json.dumps(entry, sort_keys=True, separators=(",", ":"))
         for feature in manifest["features"].values() for entry in feature["dependencies"]})
     download_deps = digest(all_declarations)
-    download_prefix = f"ffbuild-downloads-{tag}-"
+    download_prefix = cache_prefix(tag)
     download_key = download_prefix + download_deps[:16]
     seeds = []
     for triplet, names in sorted(profiles.items()):
         key = digest({"overlays": overlays, "triplet": triplet_recipe(triplet),
                       "profiles": [manifest["features"][name]["dependencies"] for name in names]})
-        prefix = f"ffbuild-seed-{tag}-{triplet}-"
+        prefix = cache_prefix(tag,triplet)
         seeds.append({"triplet": triplet, "features": names,
                       "key": prefix + key[:16], "prefix": prefix})
     return {"seeds": seeds, "download_key": download_key, "download_prefix": download_prefix}
 
 
-def global_dependency_plan(ports: dict[str,Path], destination: Path, *, overlays: str | None = None) -> dict:
-    """One global dependency declaration set for CI and repair preparation."""
+def global_dependency_manifests(ports: dict[str,Path]) -> list[dict]:
+    """One global dependency declaration set for CLI, CI and repair preparation."""
     from .port import manifest_for
     from .spec import resolve_features
     from .versions import config
@@ -192,4 +196,8 @@ def global_dependency_plan(ports: dict[str,Path], destination: Path, *, overlays
         # selected real Master snapshot, deduplicated by dependency_plan.
         recipe = config(name)
         profiles.append(manifest_for(recipe,resolve_features(recipe,name),name))
-    return dependency_plan(profiles,load_targets(),destination,overlays=overlays)
+    return profiles
+
+
+def global_dependency_plan(ports: dict[str,Path], destination: Path, *, overlays: str | None = None) -> dict:
+    return dependency_plan(global_dependency_manifests(ports),load_targets(),destination,overlays=overlays)

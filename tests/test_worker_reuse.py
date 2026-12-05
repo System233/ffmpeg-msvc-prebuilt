@@ -10,7 +10,7 @@ import os
 from ffbuild import acceptance, worker_reuse
 from native_fixture import successful_worker
 from ffbuild.recipe import rows_for
-from ffbuild.versions import generate_ports
+from ffbuild.generation import generate_ports
 from ffbuild.targets import load_targets, select_targets
 from ffbuild.planner import plan_builds
 from ffbuild.state import PublishedState
@@ -30,9 +30,9 @@ class WorkerReuse(unittest.TestCase):
                 plan = plan_builds({"schema":3,"jobs":rows},state=state,force=True)
                 plans.append(plan)
                 for row in rows:
-                    prior = dict(row,recipe_hash="f"*64) if version == "8.1.3" else row
+                    prior = dict(row,recipe_hash="f"*64,id=row["id"].rsplit("-r",1)[0]+"-r"+"f"*12) if version == "8.1.3" else row
                     key = acceptance.target_identity(prior)
-                    evidence[key] = {"record":{"target":key,"variant":row["id"]},
+                    evidence[key] = {"record":{"target":key,"variant":prior["id"]},
                                      "release_date":"2026-12-03"}
             for plan in plans:
                 worker_reuse.apply_reuse(plan,evidence)
@@ -129,7 +129,6 @@ class WorkerReuse(unittest.TestCase):
             root=Path(tmp)
             port,=generate_ports(["8.1.3"],output=root/"ports")
             row=rows_for("8.1.3",port,targets=load_targets(),date="2026-12-03")[0]
-            row["expected_variants"]=1
             plan=plan_builds({"schema":3,"jobs":[row]},force=True,state=PublishedState(directory=root/"data"))
             plan["request"]={"yaml":"8.1.3","date":row["release_date"],"production":True,"plan_attempt":1,"repository_commit":"d"*40}
             shared=root/"ffbuild-plans-a1"

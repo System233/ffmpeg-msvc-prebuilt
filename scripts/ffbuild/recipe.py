@@ -5,8 +5,8 @@ import hashlib
 import json
 from pathlib import Path
 
-from .identity import variant_name, resolve_source_pin
-from .targets import ci_setting, BuildTarget
+from .identity import variant_name
+from .targets import ci_setting, BuildTarget, parse_package
 from .versions import ROOT
 
 
@@ -65,17 +65,14 @@ def rows_for(name: str, port: Path, *, targets, date: str, snapshot=None,
     port_hash = tree_hash(identity_port or port)
     overlays = overlays or overlay_identity()
     triplets = {t.triplet: triplet_recipe(t.triplet) for t in targets}
-    from .versions import config
-    source = (config(name) if configuration is None else configuration)["source"]
     compiled: list[BuildTarget] = []
     for row in rows:
-        source_pin = resolve_source_pin(source,row)
         # Master uses its normalized recipe hash, and the actual upstream pin
         # is a separate part of the published identity.
         recipe_hash = digest({"port": port_hash, "overlays": overlays,
-                              "features": row["requested_features"],
+                              "features": list(parse_package(row["package"])[1]),
                               "triplet": triplets[row["triplet"]]})
-        compiled.append({**row,"source_pin":source_pin,"recipe_hash":recipe_hash,
+        compiled.append({**row,"recipe_hash":recipe_hash,
                          "id":variant_name(row["version"],0,row["triplet"],row["linkage"],
                                            row["license"],recipe_hash=recipe_hash)})
     return compiled

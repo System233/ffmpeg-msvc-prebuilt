@@ -2,15 +2,9 @@
 
 from __future__ import annotations
 
-import json
-import os
-import re
-import shutil
-import tempfile
 from pathlib import Path
 from typing import Any
 
-from .port import ffmpeg_port_name, generate_port
 from .spec import read_spec, resolve_features
 from .identity import RELEASE_VERSION
 
@@ -26,15 +20,16 @@ def source_root() -> Path:
     return ROOT
 
 
-def versions() -> list[str]:
+def versions(directory: Path | None = None) -> list[str]:
     return sorted(
-        (p.stem for p in (source_root() / "ffmpeg").glob("*.yaml") if p.stem not in {"base", "master"}),
+        (p.stem for p in (directory if directory is not None else source_root() / "ffmpeg").glob("*.yaml")
+         if RELEASE_VERSION.fullmatch(p.stem)),
         key=lambda s: tuple(int(x) for x in s.split(".")),
     )
 
 
-def config(name: str) -> dict[str, Any]:
-    return read_spec(name, directory=source_root() / "ffmpeg")[0]
+def config(name: str, *, directory: Path | None = None) -> dict[str, Any]:
+    return read_spec(name, directory=directory if directory is not None else source_root() / "ffmpeg")[0]
 
 
 def spec_files(name: str) -> set[str]:
@@ -42,8 +37,8 @@ def spec_files(name: str) -> set[str]:
     return {path.relative_to(root).as_posix() for path in read_spec(name, directory=root / "ffmpeg")[1]}
 
 
-def has_source(name: str) -> bool:
-    source = config(name).get("source", {})
+def has_source(name: str, *, directory: Path | None = None) -> bool:
+    source = config(name, directory=directory).get("source", {})
     return bool(source.get("ref") and source.get("sha512"))
 
 
@@ -75,95 +70,8 @@ def maintained_versions(items: list[str]) -> list[str]:
     return sorted(selected, key=lambda v: tuple(map(int, v.split("."))))
 
 
-def generate_ports(names: list[str] | None = None, *, output: Path | None = None,
-                   master: dict[str, str] | None = None,
-                   include_deps: bool = False) -> list[Path]:
-    """Generate selected Ports; 'deps' always covers all supported versions.
-
-    The internal version-only default remains available to scan and repair.
-    The public CLI requests include_deps for a full generation.
-    """
-    from .deps import DEPENDENCY_PORT, generate_dependency_port, is_dependency_port
-    from .master import recipe_snapshot
-
-    full = names is None
-    selected = ([name for name in versions() if has_source(name)]
-                if full else list(dict.fromkeys(names)))
-    if full and master is not None:
-        selected.append("master")
-    want_deps = include_deps or "deps" in selected
-    selected = [name for name in selected if name != "deps"]
-    if not selected and not want_deps:
-        raise ValueError("No source-backed FFmpeg versions selected")
-    known = set(versions())
-    for name in selected:
-        if name != "master" and (name not in known or not has_source(name)):
-            raise ValueError(f"Not a source-backed FFmpeg version: {name}")
-    if ("master" in selected) != (master is not None):
-        raise ValueError("Master generation requires a pinned source snapshot")
-
-    destination = output or GENERATED_PORTS
-    if destination.is_symlink():
-        raise ValueError("Generated Port directory cannot be a symlink")
-    destination = destination.resolve()
-    if destination == ROOT or destination in ROOT.parents or (destination.exists() and not destination.is_dir()):
-        raise ValueError("Invalid generated Port directory")
-    if full and destination != GENERATED_PORTS.resolve() and destination.exists():
-        # Explicit local output may not overwrite unrelated user files.
-        for entry in destination.iterdir():
-            if entry.is_symlink() or (entry.name != "seed-plan.json" and
-                    not is_dependency_port(entry) and
-                    not (entry.is_dir() and (entry / "vcpkg.json").is_file()
-                         and (entry / "policy.cmake").is_file()
-                         and (entry / "portfile.cmake").is_file())):
-                raise ValueError(f"Output directory contains non-generated content: {entry.name}")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".generated-ports-", dir=destination.parent) as temporary:
-        stage = Path(temporary)
-        results = []
-        for name in selected:
-            pin = (dict(source_version=master["ref"], ref=master["commit"], sha512=master["sha512"])
-                   if name == "master" else {})
-            results.append(generate_port(name, destination=stage, source_root=source_root(), **pin))
-        if want_deps:
-            # Derive global dependencies from fresh generated manifests, never
-            # from the existing output directory or the selected version subset.
-            # Only the requested version Ports and deps leave the staging area.
-            normalized = recipe_snapshot()
-            available = dict(zip(selected, results))
-            with tempfile.TemporaryDirectory(prefix="dependency-inputs-", dir=stage) as inputs:
-                dependency_ports = []
-                for name in [*(name for name in versions() if has_source(name)), "master"]:
-                    if name in available and (name != "master" or master == normalized):
-                        dependency_ports.append(available[name])
-                    else:
-                        pin = (dict(source_version=normalized["ref"], ref=normalized["commit"],
-                                    sha512=normalized["sha512"]) if name == "master" else {})
-                        dependency_ports.append(generate_port(name, destination=Path(inputs),
-                                                              source_root=source_root(), **pin))
-                dependency_port = stage / DEPENDENCY_PORT
-                generate_dependency_port(dependency_ports, dependency_port)
-                results.append(dependency_port)
-        if full:
-            # Replace the generated set, including any obsolete dependency plan.
-            if destination.exists():
-                shutil.rmtree(destination)
-            stage.rename(destination)
-        else:
-            # Update selected directories without removing other generated Ports.
-            destination.mkdir(parents=True, exist_ok=True)
-            for port in results:
-                target = destination / port.name
-                if target.is_symlink() or (target.exists() and not target.is_dir()):
-                    raise ValueError(f"Invalid generated Port directory: {target.name}")
-                if port.name == DEPENDENCY_PORT and target.exists() and not is_dependency_port(target):
-                    raise ValueError("Output directory contains non-generated content: " + target.name)
-            for port in results:
-                target = destination / port.name
-                if target.exists():
-                    shutil.rmtree(target)
-                port.rename(target)
-    return [destination / port.name for port in results]
+def maintained_source_versions(directory: Path | None = None) -> list[str]:
+    return maintained_versions([v for v in versions(directory) if has_source(v,directory=directory)])
 
 
 def feature_version(name: str, source_version: str | None = None) -> str:

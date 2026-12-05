@@ -16,11 +16,12 @@ from tempfile import TemporaryDirectory
 from .. import github
 from ..identity import commit_sha, version_name, file_sha256
 from .scope import check_pr, version_recipe_changed, verify_pr_merge
-from .series import git
+from ..process import git_text
 from ..acceptance import artifact_identity, target_identity
 from ..planner import require_coverage
 from ..run_artifacts import plan_artifact_name, worker_variant
-from ..release_trigger import automatic_pr, snapshot
+from ..github import automatic_pr
+from ..master import snapshot
 from ..targets import require_complete_targets, load_targets
 from ..versions import ROOT, TRIPLETS
 
@@ -139,7 +140,7 @@ def proposal_blobs(root: Path, main: str, version: str, proposal: dict) -> dict[
     paths = verify_pr_merge(root,main,head,merge,scope)
     changed = {}
     for path in paths:
-        item = git(root,"ls-tree",merge,"--",path)
+        item = git_text(root,"ls-tree",merge,"--",path)
         meta, sep, actual = item.partition("\t")
         fields = meta.split()
         if not sep or actual != path or len(fields) != 3 or fields[:2] != ["100644","blob"]:
@@ -209,7 +210,7 @@ def bind_collection(directory: Path, expected: str, *, root: Path = ROOT) -> dic
     data = read_collection(directory,expected)
     main = commit_sha(data["main"])
     repo = github.repository()
-    if git(root,"rev-parse","HEAD") != main:
+    if git_text(root,"rev-parse","HEAD") != main:
         raise ValueError("Collection must be bound on its exact trusted main checkout")
     if commit_sha(github.api(f"repos/{repo}/git/ref/heads/main")["object"]["sha"]) != main:
         raise ValueError("Main moved after collection")
@@ -274,7 +275,7 @@ def bind_collection(directory: Path, expected: str, *, root: Path = ROOT) -> dic
             if any(r["repository_commit"] != merge for r in requests):
                 raise ValueError("PR incident combines different merge checkouts")
             try:
-                git(root,"fetch","--no-tags","origin",head,merge)
+                git_text(root,"fetch","--no-tags","origin",head,merge)
             except (OSError,subprocess.SubprocessError):
                 deferred[version] = "Original PR Git objects unavailable"
                 continue
@@ -314,9 +315,9 @@ def prepare_collected(directory: Path, expected: str) -> dict:
     workspace = bind_collection(directory,expected,root=ROOT)
     if not workspace["targets"]:
         raise ValueError("No current repair targets remain")
-    if git(ROOT,"status","--porcelain","--untracked-files=no"):
+    if git_text(ROOT,"status","--porcelain","--untracked-files=no"):
         raise ValueError("Repair requires a clean trusted checkout")
-    git(ROOT,"checkout","--detach",workspace["base_sha"])
+    git_text(ROOT,"checkout","--detach",workspace["base_sha"])
     # Recompute the effective recipe under the combined baseline before any
     # native command or Agent. Historical production failures can only be
     # carried forward when their current acceptance identities still match.

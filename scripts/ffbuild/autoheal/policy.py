@@ -6,7 +6,7 @@ import re
 SYSTEM_STEPS = (
     "checkout", "bootstrap", "restore", "cache", "download sources",
     "prepare architecture", "scan", "generate", "plan", "publish",
-    "upload", "verify worker vcpkg abi", "save completed", "verify no external dependencies",
+    "upload", "save completed", "verify no external dependencies",
 )
 SOURCE_ERROR = re.compile(
     r"(?:libav(?:codec|device|filter|format|util)|libsw(?:resample|scale)|fftools|"
@@ -72,8 +72,6 @@ def classify(job: dict, log_text: str, *, commit: str | None = None) -> tuple[st
         return ("sdk", "distribution_consumer", False)
     if titles["worker-package"] in failed:
         return ("package", "packaging", False)
-    if any("verify worker vcpkg abi" in step for step in failed):
-        return ("abi", "abi_mismatch", False)
     if any(step in {titles[key] for key in ("prepare-host","distribution","record-acceptance","upload-acceptance")} or any(tag in step for tag in SYSTEM_STEPS) for step in failed if step != titles["native-build"]):
         return ("environment", "infrastructure", False)
     if titles["native-build"] in failed:

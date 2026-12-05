@@ -53,7 +53,7 @@ def patch_arm_sdk() -> None:
 
 def submit_dependencies(*, vcpkg_root: Path, triplet: str | None = None) -> None:
     """Submit dependency declarations using vcpkg's native manifest graph."""
-    from .versions import generate_ports
+    from .generation import generate_ports
     from .targets import configured_triplets
     from .deps import dependency_port_profiles
     triplets = (triplet,) if triplet is not None else configured_triplets()

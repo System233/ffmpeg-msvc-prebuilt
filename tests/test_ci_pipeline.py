@@ -10,7 +10,8 @@ from unittest.mock import patch, Mock
 from ffbuild import ci
 from ffbuild.recipe import rows_for, overlay_identity, tree_hash
 from ffbuild.recipe_plan import workflow_plan, make_version_plan
-from ffbuild.versions import generate_ports, ROOT
+from ffbuild.versions import ROOT
+from ffbuild.generation import generate_ports
 from ffbuild.targets import select_targets, load_targets
 from ffbuild.state import PublishedState
 from ffbuild.planner import plan_builds
@@ -25,7 +26,7 @@ class RecipePlanning(unittest.TestCase):
             root=Path(directory)
             port,=generate_ports(["8.1.3"],output=root/"initial")
             rows=rows_for("8.1.3",port,targets=select_targets(arch="x64-windows"),date="2026-12-01")
-            register_release(root/"data",[release_record(row) for row in rows])
+            register_release(root/"data",[release_record(row,count=len(rows)) for row in rows])
             state=PublishedState(directory=root/"data")
             with patch("ffbuild.recipe_plan.select_targets",return_value=select_targets(arch="x64-windows")), \
                  patch("ffbuild.release_trigger.maintained_targets",return_value=["8.1.3"]), \
@@ -82,6 +83,19 @@ class RecipePlanning(unittest.TestCase):
             self.assertEqual({"FFBUILD_JOB":job},{k:json.loads(v) for k,v in emitted.items()})
             outputs = dict(line.split("=",1) for line in (root/"outputs").read_text().splitlines())
             self.assertEqual({"triplet":job["triplet"],"linkage":job["linkage"],**cache},outputs)
+            # Both duplicate plan entries can agree on a changed request;
+            # the Worker must still reject it against the actual recipe.
+            planfile=root/"versions"/first["version"]/"ffbuild-plan.json"
+            saved=planfile.read_text()
+            altered=json.loads(saved)
+            for key in ("required","jobs"):
+                for target in altered[key]:
+                    if target["id"] == identifier:
+                        target["package"]="ffmpeg[base]"
+            planfile.write_text(json.dumps(altered))
+            with self.assertRaisesRegex(ValueError,"recipe Feature closure"):
+                original(root,first["version"],identifier,1,"a"*40)
+            planfile.write_text(saved)
             file = root/"dependencies/seed.json"
             seed_plan = json.loads(file.read_text())
             seed_plan["seeds"] = []
@@ -118,13 +132,13 @@ class RecipePlanning(unittest.TestCase):
             baseline = rows()
             for row in baseline:
                 data = {"port":tree_hash(port), "overlays":overlay_identity(),
-                        "features":row["requested_features"],
+                        "features":row["package"].split("[",1)[1][:-1].split(","),
                         "triplet":{"name":row["triplet"],"content":(ROOT/"triplets"/
                             (row["triplet"]+".cmake")).read_text(encoding="utf-8")}}
                 calculated=hashlib.sha256(json.dumps(data,ensure_ascii=False,sort_keys=True,
                     separators=(",",":")).encode("utf-8")).hexdigest()
                 self.assertEqual(calculated,row["recipe_hash"])
-            register_release(root/"data",[release_record(r) for r in baseline])
+            register_release(root/"data",[release_record(r,count=len(baseline)) for r in baseline])
             state = PublishedState(directory=root/"data")
             with patch.dict(os.environ,{"ARM_WINDOWS_SDK":"10.0.99999.0",
                     "VCPKG_INSTALL_OPTIONS":"--unrelated-abi-option",
@@ -147,7 +161,7 @@ class RecipePlanning(unittest.TestCase):
         from ffbuild.acceptance import target_identity
         from ffbuild.spec import resolve_features
         from ffbuild.versions import config
-        from ffbuild.release_trigger import snapshot
+        from ffbuild.master import snapshot
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
             placeholder=recipe_snapshot()
@@ -199,7 +213,7 @@ class RecipePlanning(unittest.TestCase):
             def rows():
                 return rows_for("8.1.3",port,targets=targets,date="2026-12-01")
             original = rows()
-            register_release(root/"data", [release_record(row) for row in original])
+            register_release(root/"data", [release_record(row,count=len(original)) for row in original])
             state = PublishedState(directory=root/"data")
             for relative in (".github/workflows/build-version.yml",
                              ".github/actions/build-plan/action.yml",
@@ -226,16 +240,89 @@ class RecipePlanning(unittest.TestCase):
             plan,_=make_version_plan("master",request=request,targets=select_targets(arch="x64-windows"),
                 state=state,force=True,destination=root/"ports",overlays="d"*64)
             rows=plan["required"]
-            register_release(root/"data",[release_record(row) for row in rows])
+            register_release(root/"data",[release_record(row,count=len(rows)) for row in rows])
             state.refresh()
             self.assertEqual([],plan_builds({"schema":3,"jobs":rows},state=state)["jobs"])
-            changed=[dict(r,source_pin=dict(r["source_pin"],sha512="c"*128),sha512="c"*128) for r in rows]
+            changed=[dict(r,source_pin=dict(r["source_pin"],sha512="c"*128)) for r in rows]
             self.assertEqual(len(rows),len(plan_builds({"schema":3,"jobs":changed},state=state)["jobs"]))
             # A readable historical release without a pin is not a hit for a modern row.
             legacy=root/"legacy"
-            register_release(legacy,[{k:v for k,v in release_record(r).items() if k!="source_pin"} for r in rows])
+            register_release(legacy,[{k:v for k,v in release_record(r,count=len(rows)).items() if k!="source_pin"} for r in rows])
             self.assertEqual(len(rows),len(plan_builds({"schema":3,"jobs":rows},
                 state=PublishedState(directory=legacy))["jobs"]))
+
+    def test_target_contract_and_plan_date_reject_inconsistent_inputs(self):
+        from ffbuild.targets import require_recipe_target
+        from ffbuild.recipe import VersionRecipe
+        from ffbuild.planner import plan_file, read_version_plan
+        import copy
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            rows,_=VersionRecipe("8.1.3",root).materialize(
+                targets=select_targets(arch="x64-windows"),date="2026-12-05")
+            row=rows[0]
+            require_recipe_target(row)
+            for change in ({"id":"wrong"},{"package":"ffmpeg[not-present]"},{"features":[]},
+                           {"extra":True},{"license":"nonfree"},{"requested_features":[]},
+                           {"source_version":"0.0"},{"linkage":"static" if row["linkage"]=="shared" else "shared"}):
+                with self.subTest(change=change),self.assertRaises(ValueError):
+                    require_recipe_target(dict(row,**change))
+            missing=dict(row)
+            missing.pop("features")
+            with self.assertRaises(ValueError):
+                require_recipe_target(missing)
+            plan=plan_builds({"schema":3,"jobs":rows},state=PublishedState(directory=root/"data"),force=True)
+            plan["request"]={"yaml":"8.1.3","date":"2026-12-05","plan_attempt":1}
+            file=plan_file(root,"8.1.3")
+            file.parent.mkdir(parents=True)
+            file.write_text(json.dumps(plan))
+            self.assertEqual(plan,read_version_plan(root,"8.1.3",1))
+            plan["release_date"]="2026-12-04"
+            file.write_text(json.dumps(plan))
+            with self.assertRaisesRegex(ValueError,"Plan date"):
+                read_version_plan(root,"8.1.3",1)
+            del plan["release_date"]
+            plan["request"]["date"]="2026-12-04"
+            file.write_text(json.dumps(plan))
+            with self.assertRaisesRegex(ValueError,"requested version or date"):
+                read_version_plan(root,"8.1.3",1)
+
+    def test_master_request_binds_describe_and_source_pin(self):
+        from ffbuild.recipe import VersionRecipe
+        from ffbuild.planner import require_request_targets
+        pin={"ref":"n9.1-12-gaaaaaaa","commit":"a"*40,"sha512":"b"*128}
+        with tempfile.TemporaryDirectory() as tmp:
+            rows,_=VersionRecipe("master",Path(tmp)).materialize(
+                targets=select_targets(arch="x64-windows"),date="2026-12-05",snapshot=pin)
+            request=dict(pin,yaml="master",date="2026-12-05")
+            require_request_targets(request,rows)
+            for change in ({"date":"2026-12-04"},{"sha512":"c"*128},
+                           {"commit":"d"*40},{"ref":"n9.1-13-gaaaaaaa"}):
+                with self.subTest(change=change),self.assertRaises(ValueError):
+                    require_request_targets(dict(request,**change),rows)
+
+    def test_dependency_cache_namespace_rejects_foreign_tag_triplet_and_suffix(self):
+        from ffbuild.dependency_cache import worker_cache
+        from ffbuild.deps import cache_prefix
+        from ffbuild.targets import ci_setting
+        import copy
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            tag=ci_setting("VCPKG_TAG")
+            triplet="x64-windows"
+            prefix=cache_prefix(tag,triplet)
+            download=cache_prefix(tag)
+            plan={"download_key":download+"a"*16,"download_prefix":download,
+                  "seeds":[{"triplet":triplet,"key":prefix+"b"*16,"prefix":prefix}]}
+            file=root/"seed.json"
+            file.write_text(json.dumps(plan))
+            self.assertEqual(prefix,worker_cache(root,triplet)["seed_prefix"])
+            for invalid in (cache_prefix("1900.01.01",triplet),cache_prefix(tag,"arm64-windows"),prefix):
+                altered=copy.deepcopy(plan)
+                altered["seeds"][0].update(prefix=invalid,key=invalid+"short" if invalid==prefix else invalid+"b"*16)
+                file.write_text(json.dumps(altered))
+                with self.assertRaisesRegex(ValueError,"cache identity"):
+                    worker_cache(root,triplet)
 
     def test_required_partition_rejects_missing_duplicate_or_modified_rows(self):
         import copy

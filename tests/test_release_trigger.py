@@ -11,7 +11,8 @@ from unittest.mock import patch
 
 import yaml
 
-from ffbuild import release_trigger as trigger
+from ffbuild import release_trigger as trigger, github
+from ffbuild.identity import parse_tag
 from ffbuild.autoheal.scope import check_pr, check_worktree
 from ffbuild.identity import record_release_tag
 from ffbuild.targets import build_requests
@@ -22,7 +23,7 @@ SHA = "a" * 40
 
 
 def pr(version="8.1.3", *, bot=True, kind="new", same_repo=True, labels=None):
-    return {"number": 42, "user": {"login": trigger.BOT if bot else "human"},
+    return {"number": 42, "user": {"login": github.BOT if bot else "human"},
             "head": {"ref": f"auto/ffmpeg-{version}" if kind == "new" else
                     f"autoheal/{version}/0123456789abcdef",
                     "repo": {"full_name": REPO if same_repo else "fork/ffmpeg"}, "sha": SHA},
@@ -32,33 +33,33 @@ def pr(version="8.1.3", *, bot=True, kind="new", same_repo=True, labels=None):
 
 class TriggerTests(unittest.TestCase):
     def test_only_authorized_bot_version_pr_compiles(self):
-        self.assertEqual({"8.1.3":True}, trigger.automatic_pr(pr(), REPO))
-        self.assertEqual({"master":False}, trigger.automatic_pr(pr("master", kind="repair"), REPO))
+        self.assertEqual({"8.1.3":True}, github.automatic_pr(pr(), REPO))
+        self.assertEqual({"master":False}, github.automatic_pr(pr("master", kind="repair"), REPO))
         for ordinary in (pr(bot=False), pr(same_repo=False)):
             self.assertEqual({"versions": ""}, trigger.pr_gate({"pull_request": ordinary}, REPO))
         self.assertEqual({"versions": ""}, trigger.pr_gate({}, REPO))
         for labels in ([], ["version:7.1"], ["version:8.1.3", "version:7.1"]):
             with self.assertRaises(ValueError):
-                trigger.automatic_pr(pr(labels=labels), REPO)
+                github.automatic_pr(pr(labels=labels), REPO)
 
     def test_batch_pr_requires_exact_unique_stable_version_labels(self):
         proposal=pr(kind="repair",labels=["version:8.1.3","version:7.1.5"])
         proposal["head"]["ref"]="autoheal/batch/0123456789abcdef"
-        self.assertEqual({"7.1.5":False,"8.1.3":False},trigger.automatic_pr(proposal,REPO))
+        self.assertEqual({"7.1.5":False,"8.1.3":False},github.automatic_pr(proposal,REPO))
         for labels in ([],["version:master","version:7.1.5"],["version:8.1.3","version:8.1.3"]):
             proposal["labels"]=[{"name":v} for v in labels]
             with self.assertRaises(ValueError):
-                trigger.automatic_pr(proposal,REPO)
+                github.automatic_pr(proposal,REPO)
 
     def test_tag_date_is_pinned_and_same_day_retry_preserves_asset_date(self):
         for tag in ("ffmpeg-8.1.3-261125", "ffmpeg-8.1.3-261125R2", "ffmpeg-8.1.3-261125R10"):
-            self.assertEqual(("8.1.3", "2026-11-25"), trigger.parse_tag(tag))
+            self.assertEqual(("8.1.3", "2026-11-25"), parse_tag(tag))
             row = {"version": "8.1.3", "release_date": "2026-11-25", "publication_tag": tag}
             self.assertEqual(tag, record_release_tag(row))
         for invalid in ("ffmpeg-8.1.3", "ffmpeg-master-261132", "ffmpeg-8.1.3-261125R1",
                         "ffmpeg-8.1.3-261125-r2", "ffmpeg-8.1.3-261125R02", "ffmpeg-8.1.3-261125-2", "ffmpeg-8.1.3-261125.2", "ffmpeg-8.1.3-261125r2", "ffmpeg-8.1.3-261125-R2", "ffmpeg-8.1.3-261125-extra"):
             with self.assertRaises(ValueError):
-                trigger.parse_tag(invalid)
+                parse_tag(invalid)
 
     def test_upstream_discovery_does_not_backfill_old_versions(self):
         from ffbuild.updates import select_new_versions
@@ -148,7 +149,7 @@ class TriggerTests(unittest.TestCase):
         with (patch.object(trigger,"git",return_value=SHA),
               patch.object(trigger,"main_head",return_value=SHA),
               patch("ffbuild.versions.versions", return_value=inventory),
-              patch("ffbuild.versions.has_source", side_effect=lambda v: v != "9.2"),
+              patch("ffbuild.versions.has_source", side_effect=lambda v, *, directory=None: v != "9.2"),
               patch.object(subprocess,"run") as dispatch):
             result=trigger.maintained_targets(payload,env)
             self.assertEqual(["3.4.14","4.4.8","5.1.10","6.1.6","7.1.6","8.1.4","9.1","master"],result)
@@ -374,8 +375,8 @@ class TriggerTests(unittest.TestCase):
         from ffbuild.autoheal.collect import production_request
         request={"yaml":"master","date":"2026-11-25","production":True,
                  "repository_commit":SHA,"ref":"n9.1-123-gabcdef0","commit":"b"*40,"sha512":"c"*128}
-        rows=[{"yaml":"master","release_date":request["date"],"ref":request["ref"],
-               "source_ref":request["commit"],"sha512":request["sha512"]}]
+        rows=[{"yaml":"master","version":request["ref"].removeprefix("n"),"release_date":request["date"],
+               "source_pin":{"repository":"ffmpeg/ffmpeg","ref":request["commit"],"sha512":request["sha512"]}}]
         run={"path":".github/workflows/build-master.yml","name":"Build Master","event":"schedule","head_branch":"main","head_sha":SHA}
         plan={"jobs":rows,"request":request}
         self.assertEqual(request,production_request(run,plan))
@@ -386,7 +387,7 @@ class TriggerTests(unittest.TestCase):
         self.assertIsNone(production_request(run,
             dict(plan,request=dict(request,yaml="9.1"),jobs=[dict(rows[0],yaml="9.1")])))
         self.assertIsNone(production_request(dict(run,head_sha="d"*40),plan))
-        self.assertIsNone(production_request(run,dict(plan,jobs=[dict(rows[0],source_ref="e"*40)])))
+        self.assertIsNone(production_request(run,dict(plan,jobs=[dict(rows[0],source_pin=dict(rows[0]["source_pin"],ref="e"*40))])))
 
 
     def test_same_day_publication_tag_allocates_read_only_and_resumes_exact_batch(self):

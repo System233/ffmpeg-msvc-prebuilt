@@ -99,7 +99,7 @@ class RecipeAndPatchGuard(unittest.TestCase):
             patch.parent.mkdir(parents=True)
             subprocess.run(["git", "init", "-q", str(root)], check=True)
             patch.write_text("diff --git a/sample.c b/sample.c\n--- a/sample.c\n+++ b/sample.c\n@@ -1 +1 @@\n-old\n+new\n", encoding="utf-8")
-            audit.check_source_patches(root, ["patches/8.x/test.patch"])
+            scope.check_source_patches(root, ["patches/8.x/test.patch"])
             patch.write_text("not a source patch\n", encoding="utf-8")
             with self.assertRaises((ValueError, subprocess.CalledProcessError)):
-                audit.check_source_patches(root, ["patches/8.x/test.patch"])
+                scope.check_source_patches(root, ["patches/8.x/test.patch"])

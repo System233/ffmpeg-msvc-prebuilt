@@ -102,7 +102,7 @@ class DynamicCIConfiguration(unittest.TestCase):
                 rows,blocked=build_requests(version="8.1.3")
                 self.assertFalse(blocked)
                 self.assertEqual(count,len(rows))
-                self.assertTrue(all(row["expected_variants"]==count for row in rows))
+                self.assertTrue(all("expected_variants" not in row for row in rows))
                 require_complete_targets(rows,version="8.1.3",targets=targets)
                 for i,row in enumerate(rows):
                     row["id"]=str(i)

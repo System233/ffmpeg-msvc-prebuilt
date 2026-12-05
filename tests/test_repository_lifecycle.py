@@ -22,7 +22,7 @@ from ffbuild.identity import archive_name, variant_name, record_release_tag
 from ffbuild.targets import build_requests
 from ffbuild.planner import plan_builds, plan_file
 from ffbuild.state import PublishedState
-from ffbuild.release_trigger import BOT
+from ffbuild.github import BOT
 
 from ffbuild import retention as retention_policy
 
@@ -47,9 +47,9 @@ def records(rows, tag=None):
     result = []
     for job in rows:
         r = dict(job, variant_id=job["id"], channel="master" if job["yaml"]=="master" else "release",
-                 package_format=1, package_spec=job["package"], assets={})
-        if job.get("source_ref"):
-            r["source_commit"] = job["source_ref"]
+                 package_format=1, package_spec=job["package"], assets={}, expected_variants=len(rows))
+        if job["yaml"] == "master":
+            r["source_commit"] = job["source_pin"]["ref"]
         for k in (("binary","debug") if r["linkage"]=="shared" else ("binary",)):
             name=archive_name(r, kind=k)
             r["assets"][k]={"file":name,"size":100,"digest":"sha256:"+hashlib.sha256((name+r["recipe_hash"]).encode()).hexdigest()}
@@ -164,7 +164,7 @@ class CatalogLifecycle(unittest.TestCase):
 
 class GateLifecycle(unittest.TestCase):
     def test_legacy_auto_merge_PR_cannot_pass_as_ordinary_PR(self):
-        from ffbuild.release_trigger import automatic_pr
+        from ffbuild.github import automatic_pr
         legacy=pr(80,SHA,master=True)
         legacy["head"]["ref"]="fix/ffmpeg-master-r2"
         legacy["labels"]=[{"name":"ffmpeg-master"}]
@@ -233,7 +233,7 @@ class RetryLifecycle(unittest.TestCase):
 
     def test_prior_pin_survives_a_newer_plan_that_omits_the_version(self):
         from ffbuild.release_trigger import prior_source_pins
-        from ffbuild.recipe_plan import write
+        from ffbuild.catalog import write_json
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             artifacts=[]
@@ -246,7 +246,7 @@ class RetryLifecycle(unittest.TestCase):
                          "ref":"n9.2-1-gabcdef0" if version=="master" else "",
                          "commit":"b"*40 if version=="master" else "",
                          "sha512":"c"*128 if version=="master" else ""}
-                write(root/name/"versions"/version/"ffbuild-plan.json",
+                write_json(root/name/"versions"/version/"ffbuild-plan.json",
                       {"schema":3,"required":[],"jobs":[],"reuse":[],"request":request})
                 artifacts.append({"name":name,"created_at":started,"id":attempt,"digest":"d"*64})
                 history.append((attempt,{},[{"name":"plan","conclusion":"success","started_at":started}]))
@@ -266,7 +266,8 @@ class RetryLifecycle(unittest.TestCase):
     def test_shared_plan_artifact_recovers_only_selected_version_and_latest_workers(self):
         from ffbuild.autoheal.collect import production_request
         import shutil
-        from ffbuild.recipe_plan import make_version_plan, write
+        from ffbuild.recipe_plan import make_version_plan
+        from ffbuild.catalog import write_json
         from ffbuild.recipe import overlay_identity
         from ffbuild.targets import select_targets
         from ffbuild.state import PublishedState
@@ -285,7 +286,7 @@ class RetryLifecycle(unittest.TestCase):
                     state=PublishedState(directory=root / "data"), force=True,
                     destination=artifact, overlays=overlay_identity())
                 requests[version] = plan
-                write(artifact / "versions" / version / "ffbuild-plan.json", plan)
+                write_json(artifact / "versions" / version / "ffbuild-plan.json", plan)
                 for index, row in enumerate(plan["jobs"]):
                     # Retry one worker, keeping earlier successful siblings.
                     attempt = 2 if index == 0 and version == "8.1.3" else 1
@@ -307,14 +308,14 @@ class RetryLifecycle(unittest.TestCase):
                     reports = {}
                     for suite in ("verify-sdk", "verify-installed-sdk") if row["linkage"] == "static" else ("verify-sdk",):
                         report = root / (suite+".json")
-                        write(report, sdk_report_fixture(row,suite))
+                        write_json(report, sdk_report_fixture(row,suite))
                         reports[suite] = report
                     evidence = record_worker(artifact/"versions"/version/"ffbuild-plan.json", row,
                         folder, run_id=1, attempt=attempt, repository_commit=SHA, plan_attempt=1,
                         artifact=distribution, reports=reports)
                     evidence_name = f"acceptance-a{attempt}-{row['id']}"
                     artifacts.append({"name":evidence_name, "created_at":"2026-12-01T01:00:00Z"})
-                    write(root/evidence_name/"worker-acceptance.json", evidence)
+                    write_json(root/evidence_name/"worker-acceptance.json", evidence)
             history = [(i+1, {}, jobs) for i,jobs in enumerate(histories)]
             def download(run_id, name, dest):
                 shutil.copytree(artifact if name == "ffbuild-plans-a1" else root/name, dest, dirs_exist_ok=True)
@@ -331,7 +332,8 @@ class RetryLifecycle(unittest.TestCase):
                 self.assertEqual(requests["8.1.3"], plan)
                 self.assertEqual(plan["request"], production_request(
                     {"path":".github/workflows/build-all.yml","name":"Build All", "head_branch":"main", "head_sha":SHA, "event":"push"}, plan))
-                run_artifacts.collect_release(1, root/"collected", root/"plan.json", "8.1.3")
+                from ffbuild.worker_reuse import collect_release
+                collect_release(1, root/"collected", root/"plan.json", "8.1.3")
                 self.assertEqual(requests["8.1.3"],json.loads((root/"plan.json").read_text()))
                 self.assertEqual({name for r in plan["jobs"] for name in distribution_names(r)},
                                  {f.name for f in (root/"collected").iterdir()})
@@ -396,7 +398,7 @@ class ScannerLifecycle(unittest.TestCase):
             def fake_git(*args):
                 return subprocess.CompletedProcess([],0,SHA if args[0]=="rev-parse" else SHA+"\t"+args[-1],"")
             result=subprocess.CompletedProcess([],0,"exists","")
-            with patch.dict(os.environ,{"GH_TOKEN":"mock","GITHUB_REPOSITORY":REPO}),patch.object(updates,"ROOT",root),patch.object(updates,"_git",side_effect=fake_git),patch.object(updates.subprocess,"run",return_value=result),patch.object(github,"api",return_value=[]),patch.object(updates,"_recover_proposal",side_effect=[ValueError("untrusted orphan"),{"9.1.1":{"extends":"9.1"}}]) as recover,patch.object(updates,"_create_proposal") as create,patch("ffbuild.release_trigger.ensure_label",return_value="version:9.1.1"):
+            with patch.dict(os.environ,{"GH_TOKEN":"mock","GITHUB_REPOSITORY":REPO}),patch.object(updates,"ROOT",root),patch.object(updates,"_git",side_effect=fake_git),patch.object(updates.subprocess,"run",return_value=result),patch.object(github,"api",return_value=[]),patch.object(updates,"_recover_proposal",side_effect=[ValueError("untrusted orphan"),{"9.1.1":{"extends":"9.1"}}]) as recover,patch.object(updates,"_create_proposal") as create,patch("ffbuild.github.ensure_label",return_value="version:9.1.1"):
                 from contextlib import redirect_stdout
                 from io import StringIO
                 with redirect_stdout(StringIO()) as stdout, self.assertRaisesRegex(ValueError,"untrusted orphan"):

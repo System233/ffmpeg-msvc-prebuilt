@@ -7,7 +7,8 @@ import re
 from pathlib import Path
 from typing import TypedDict
 
-from .identity import require_recipe_target, commit_sha, file_sha256
+from .identity import commit_sha, file_sha256, distribution_names, METADATA_SUFFIX
+from .targets import require_recipe_target
 from .planner import planned_row
 from .recipe import digest
 from .targets import BuildTarget
@@ -57,31 +58,21 @@ def artifact_identity(artifact: dict) -> ArtifactBinding:
 
 def target_identity(row: BuildTarget) -> str:
     """Full recipe, source and target identity, independent of run/date."""
-    fields = ("yaml", "version", "port", "tester_port", "package", "triplet",
-              "features", "requested_features", "license", "linkage",
-              "recipe_hash", "source_ref", "ref", "sha512",
-              "source_pin")
     require_recipe_target(row)
-    if row["yaml"] == "master" and row["source_pin"]["sha512"] != row.get("sha512"):
-        raise ValueError("Master source checksum differs from exact source pin")
-    return digest({field: row.get(field) for field in fields})
+    # ID is derived from the target; date describes this particular build.
+    return digest({field: value for field,value in row.items() if field not in ("id","release_date")})
 
 
 def payload_hashes(folder: Path) -> dict:
     result = {}
     for path in folder.iterdir():
         if (not path.is_file() or path.is_symlink() or
-                not path.name.endswith((".zip", ".var.yaml"))):
+                not path.name.endswith((".zip", METADATA_SUFFIX))):
             raise ValueError("Unexpected distribution file")
         result[path.name] = file_sha256(path)
     if not result:
         raise ValueError("Empty distribution")
     return result
-
-
-def expected_payload_names(row: dict) -> set[str]:
-    from .identity import archive_names
-    return {row["id"]+".var.yaml",row["id"]+".audit.zip",*archive_names(row).values()}
 
 
 def read_report(path: Path, suite: str, row: dict) -> dict:
@@ -135,7 +126,7 @@ def record_worker(plan_file: Path, row: dict, folder: Path, *,
     if set(reports) != set(required_reports(row)):
         raise ValueError("Missing required SDK acceptance reports")
     files = payload_hashes(folder)
-    if set(files) != expected_payload_names(row):
+    if set(files) != distribution_names(row):
         raise ValueError("Incomplete or unexpected distribution assets")
     binding = worker_binding(plan_file,planned,run_id=run_id,attempt=attempt,
                              plan_attempt=plan_attempt,repository_commit=repository_commit,
@@ -161,8 +152,8 @@ def verify_record(record: dict, *, row: dict, plan_file: Path,
     for suite, result in results.items():
         assert_report(result, suite, row)
     files = record.get("files")
-    if (not isinstance(files,dict) or set(files) != expected_payload_names(row) or
-            any(Path(k).name != k or not k.endswith((".zip",".var.yaml")) or
+    if (not isinstance(files,dict) or set(files) != distribution_names(row) or
+            any(Path(k).name != k or not k.endswith((".zip",METADATA_SUFFIX)) or
                 not isinstance(v,str) or not re.fullmatch(r"[0-9a-f]{64}",v) for k,v in files.items())):
         raise ValueError("Worker evidence lacks distribution integrity")
 

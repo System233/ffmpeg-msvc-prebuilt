@@ -17,7 +17,8 @@ from pathlib import Path
 import yaml
 
 from .symbols import verify_symbols, verify_debug_layout
-from .identity import is_lts, variant_name, archive_names, require_recipe_target, planned_metadata, file_sha256
+from .targets import require_recipe_target
+from .identity import is_lts, variant_name, archive_names, planned_metadata, file_sha256, audit_name, metadata_name
 from .compliance import PACKAGE_FORMAT_VERSION, compliance_files, PUBLIC_COPYRIGHT, PUBLIC_SPDX, verify_system_archive_members
 
 
@@ -135,8 +136,6 @@ def package_job(package: Path, job: dict, output: Path,
         raise ValueError("Expected the stable ffmpeg package identity")
     from .identity import date_suffix
     date_suffix(job["release_date"])
-    if job["yaml"] == "master" and not re.fullmatch(r"[0-9a-f]{40}", job.get("source_ref", "")):
-        raise ValueError("Master requires the full pinned upstream commit")
     job = dict(job)
     # Native ABI is observed evidence only; never supplied by a Plan.
     abi_input = package / "share" / port / "vcpkg_abi_info.txt"
@@ -182,7 +181,7 @@ def package_job(package: Path, job: dict, output: Path,
     assets = {kind:_archive(output/name,payloads[kind],copyright_file,evidence=public)
               for kind,name in names.items()}
     # Audit evidence is an internal sibling artifact, never a release asset.
-    audit = output / f"{identifier}.audit.zip"
+    audit = output / audit_name(job)
     for name in ("CONTROL", "BUILD_INFO", "share/ffmpeg/vcpkg_abi_info.txt"):
         file = package / name
         if file.is_file():
@@ -197,13 +196,13 @@ def package_job(package: Path, job: dict, output: Path,
     record = dict(planned_metadata(job),
         features=sorted(actual_features),
         lts=job["yaml"]!="master" and is_lts(job["version"]),
-        ffmpeg_ref=job.get("ref") or "n"+job.get("source_version",control_version),
+        ffmpeg_ref="n"+job["version"],
         build_date=datetime.now(timezone.utc).isoformat(),
         package_format=PACKAGE_FORMAT_VERSION, compliance=evidence_summary,
         assets=assets, dependencies=sorted(deps))
     if "abi_hash" in job:
         record["abi_hash"]=job["abi_hash"]
-    metadata = output / f"{identifier}.var.yaml"
+    metadata = output / metadata_name(job)
     metadata.write_text(yaml.safe_dump(record, allow_unicode=True, sort_keys=False),
                         encoding="utf-8")
     return metadata

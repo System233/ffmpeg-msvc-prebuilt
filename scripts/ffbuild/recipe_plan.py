@@ -7,6 +7,7 @@ import shutil
 from pathlib import Path
 
 from .identity import utc_release_date
+from .catalog import write_json
 from . import github
 from .recipe import VersionRecipe, overlay_identity
 from .targets import ci_setting, select_targets, load_targets
@@ -19,17 +20,12 @@ from .deps import global_dependency_plan
 PLAN_DIR = Path("build-plan")
 
 
-def write(path: Path, value) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
-
 def make_version_plan(name: str, *, request: dict, targets, state, force: bool,
                       destination: Path, overlays: str, automatic: bool = False,
                       master_resolver=None, promotion_resolver=None) -> tuple[dict, Path]:
     """Generate each selected version once and decide whether it has work."""
     from .master import master_metadata
-    from .release_trigger import snapshot
+    from .master import snapshot
     master_resolver = master_resolver or master_metadata
     pin = {key: request.get(key, "") for key in ("ref", "commit", "sha512")}
     date = request["date"]
@@ -39,7 +35,7 @@ def make_version_plan(name: str, *, request: dict, targets, state, force: bool,
             normalized_rows, _ = recipe.materialize(targets=targets, date=date)
             if state.master_recipes_match({
                     (r["triplet"], r["linkage"], r["license"]): r["recipe_hash"] for r in normalized_rows}):
-                return {"schema": 3, "jobs": [], "required": [], "reuse": [], "blocked": [], "release_date": date,
+                return {"schema": 3, "jobs": [], "required": [], "reuse": [], "blocked": [],
                         "publication_required": False, "versions": [], "request": dict(request, **pin)}, recipe.port
         if not all(pin.values()) and automatic and promotion_resolver is not None:
             promoted = promotion_resolver(request["repository_commit"])
@@ -56,7 +52,8 @@ def make_version_plan(name: str, *, request: dict, targets, state, force: bool,
 
 def workflow_plan(environ=None, payload=None, *, destination: Path = PLAN_DIR) -> dict:
     """Shared Ubuntu planning for maintenance, explicit release, and bot PR."""
-    from .release_trigger import automatic_pr, build_gate, maintained_targets, prior_source_pins, version_parallel
+    from .github import automatic_pr
+    from .release_trigger import build_gate, maintained_targets, prior_source_pins, version_parallel
     env = dict(os.environ if environ is None else environ)
     if payload is None:
         payload = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
@@ -137,10 +134,10 @@ def workflow_plan(environ=None, payload=None, *, destination: Path = PLAN_DIR) -
     triplets = {row["triplet"] for _, plan in pending for row in plan["jobs"]}
     if triplets:
         dependencies = global_dependency_plan(ports, destination/"dependencies", overlays=overlays)
-        write(destination / "dependencies" / "seed.json", dependencies)
+        write_json(destination / "dependencies" / "seed.json", dependencies)
         dependencies["seeds"] = [s for s in dependencies["seeds"] if s["triplet"] in triplets]
     for name, plan in pending:
-        write(plan_file(destination, name), plan)
+        write_json(plan_file(destination, name), plan)
         jobs = [{"id":row["id"]} for row in plan["jobs"]]
         result.append({"version": name, "jobs": jobs, "has_jobs": bool(jobs), "publication_required": plan["publication_required"],
                        "production": plan["request"]["production"], "date": plan["request"]["date"]})

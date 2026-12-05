@@ -11,7 +11,7 @@ from ffbuild import catalog, updates
 from ffbuild.recipe import rows_for
 from ffbuild.spec import read_spec, validate_repair_declaration
 from ffbuild.targets import load_targets
-from ffbuild.versions import generate_ports
+from ffbuild.generation import generate_ports
 from native_fixture import release_record
 
 
@@ -40,7 +40,7 @@ class InheritPublishedRecipe(unittest.TestCase):
         self.published=self.git("rev-parse","HEAD")
         port,=generate_ports(["8.1.3"],output=Path(self.tmp.name)/"ports")
         rows=rows_for("8.1.3",port,targets=load_targets(),date="2026-12-01")
-        catalog.register_release(self.data,[release_record(row) for row in rows])
+        catalog.register_release(self.data,[release_record(row,count=len(rows)) for row in rows])
         self.tag="ffmpeg-8.1.3-261201"
         self.git("tag","-a",self.tag,"-m","fixture publication")
         # Unpublished changes to the predecessor and its family must not

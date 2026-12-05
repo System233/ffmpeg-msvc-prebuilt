@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import argparse
+import json
 import subprocess
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -37,7 +39,7 @@ def trusted_pr_run(run: dict, *, pr_number: int | None = None,
     requires that the PR was merged. Historical heads are checked against
     their actual merge checkout below, not the current branch tip.
     """
-    from .release_trigger import automatic_pr
+    from .github import automatic_pr
     repo = github.repository().lower()
     if (run.get("path") != github.VALIDATE_WORKFLOW
             or run.get("event") != "pull_request"
@@ -259,3 +261,46 @@ def recover(entries: list[dict], dest: Path) -> None:
     for entry in entries:
         if "worker" in entry:
             run_artifacts.download_verified_payload(entry["worker"]["record"],dest)
+
+
+def collect_release(plan_attempt: int, dest: Path, plan_path: Path, version: str) -> None:
+    run_id = int(os.environ["GITHUB_RUN_ID"])
+    current = int(os.environ["GITHUB_RUN_ATTEMPT"])
+    sha = commit_sha(os.environ["GITHUB_SHA"])
+    repo = github.repository()
+    listing = github.collection(f"repos/{repo}/actions/runs/{run_id}/artifacts", "artifacts")
+    selected = run_artifacts.plan_artifact(run_id, current, listing, expected=plan_attempt)
+    if selected is None:
+        raise ValueError("No successful plan for this build generation")
+    number, artifact, history = selected
+    with TemporaryDirectory(prefix="ffbuild-plan-") as tmp:
+        path = Path(tmp)
+        github.download_artifact(run_id, artifact["name"], path)
+        file = plan_file(path, version)
+        plan = read_version_plan(path, version, number)
+        request = plan["request"]
+        if request.get("repository_commit") != sha or request.get("production") is not True:
+            raise ValueError("Plan differs from this production source and attempt")
+        records = run_artifacts.verify_workers(plan["jobs"],history,number,listing,run_id=run_id,
+                                 plan_file_path=file,repository_commit=sha)
+        if dest.exists() and any(dest.iterdir()):
+            raise ValueError("Artifact destination must be empty")
+        dest.mkdir(parents=True, exist_ok=True)
+        for record in records.values():
+            run_artifacts.download_verified_payload(record,dest)
+        recover(plan.get("reuse", []), dest)
+        plan_path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--yaml", required=True)
+    parser.add_argument("--plan-attempt", required=True, type=int)
+    parser.add_argument("--artifacts", type=Path, default=Path("artifacts"))
+    parser.add_argument("--plan", type=Path, default=Path("ffbuild-plan.json"))
+    args = parser.parse_args()
+    collect_release(args.plan_attempt, args.artifacts, args.plan, args.yaml)
+
+
+if __name__ == "__main__":
+    main()

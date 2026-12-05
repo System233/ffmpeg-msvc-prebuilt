@@ -10,6 +10,41 @@ from typing import Any
 from urllib.parse import urlencode
 
 
+BOT = "ffmpeg-dev[bot]"
+_AUTO = re.compile(r"auto/ffmpeg-(\d+\.\d+(?:\.\d+)?)")
+_REPAIR = re.compile(r"autoheal/(master|\d+\.\d+(?:\.\d+)?)/[0-9a-f]{16}(?:-r[1-9]\d*)?")
+_BATCH = re.compile(r"autoheal/batch/[0-9a-f]{16}(?:-r[1-9]\d*)?")
+
+
+def automatic_pr(pr: dict, repo: str) -> dict[str,bool] | None:
+    """Authenticate the full version scope; values authorize new declarations."""
+    from .identity import version_name
+    head = pr.get("head") or {}
+    branch = head.get("ref", "")
+    reserved = branch.startswith(("auto/ffmpeg-", "autoheal/", "fix/ffmpeg-"))
+    same_repo = (head.get("repo") or {}).get("full_name", "").lower() == repo.lower()
+    bot = (pr.get("user") or {}).get("login") == BOT
+    if not bot or not same_repo:
+        return None
+    labels = [v.get("name","") for v in pr.get("labels",[]) if isinstance(v,dict)]
+    version_labels = [v for v in labels if v.startswith("version:")]
+    if not reserved and not version_labels:
+        return None
+    if (pr.get("base") or {}).get("ref") != "main":
+        raise ValueError("Invalid automatic version PR branch/base")
+    versions = [version_name(v.removeprefix("version:")) for v in version_labels]
+    if len(set(versions)) != len(versions) or not versions:
+        raise ValueError("Automatic PR requires unique version labels")
+    if _BATCH.fullmatch(branch):
+        if "master" in versions:
+            raise ValueError("Master must retain an independent pinned proposal")
+        return {v:False for v in sorted(versions)}
+    match = _AUTO.fullmatch(branch) or _REPAIR.fullmatch(branch)
+    if not match or versions != [match[1]]:
+        raise ValueError("Automatic PR requires exactly one matching version label")
+    return {match[1]:bool(_AUTO.fullmatch(branch))}
+
+
 def write_outputs(values: dict, path: Path | None = None) -> None:
     lines = []
     for key,value in values.items():
@@ -22,6 +57,22 @@ def write_outputs(values: dict, path: Path | None = None) -> None:
         lines.append(f"{key}={value}\n")
     with (Path(os.environ["GITHUB_OUTPUT"]) if path is None else path).open("a",encoding="utf-8") as stream:
         stream.writelines(lines)
+
+
+def step_summary(text: str) -> None:
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(path, "a", encoding="utf-8") as stream:
+            stream.write(text + "\n")
+
+
+def ensure_label(version: str) -> str:
+    from .identity import version_name
+    name = "version:" + version_name(version)
+    # gh label create --force is idempotent for the bot-owned namespace.
+    subprocess.run(["gh", "label", "create", name, "--repo", repository(),
+                    "--color", "1d76db", "--description", "Automatic FFmpeg build target",
+                    "--force"], check=True)
+    return name
 
 
 def repository() -> str:

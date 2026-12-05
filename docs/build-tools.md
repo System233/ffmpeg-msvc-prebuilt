@@ -252,3 +252,37 @@ Previously released SDKs keep the original Find Module invocation.
 
 See [CMake black-box contract baseline](cmake-contract-baseline.md) for the
 pre-fix test matrix, native prerequisites, and deliberately failing contracts.
+
+### Build target and batch ownership
+
+A native BuildTarget describes exactly one recipe, source pin, and native
+Feature selection. Matrix cardinality is not a build input or an immutable
+Worker property. The publisher derives batch size from the required Plan
+matrix, including verified reused Workers and published variants; original
+artifact dates and bytes remain unchanged. The Plan reader rejects conflicting
+dates and invalid target fields. Historical catalog records stay readable;
+pre-contract Worker Plans with removed fields must be replanned rather than
+interpreted by a compatibility path.
+
+Version enumeration and Port-set generation are separate. CLI generation,
+production planning and Repair use the same global dependency declaration
+collector. Workers verify cache namespaces against the configured vcpkg Tag
+and Triplet before cache restoration. The shared artifact reader rejects
+creation timestamps outside known job execution bounds.
+
+The offline architecture regression checks the static runtime import graph,
+including imports inside functions. Pure version selection, artifact
+reading, source-delta verification and deterministic projection no longer
+import their orchestration consumers. TYPE_CHECKING-only imports are not
+runtime edges.
+
+BuildTarget now stores one exact source_pin and the resolved upstream version.
+The requested Feature roots are parsed from the canonical package spec; they
+are not serialized a second time. The native Worker re-derives the Feature
+closure from its bound checkout before building. Source provenance consumes
+the planned pin and checks tagged releases against the authored declaration.
+The request date is authoritative for a version Plan, while each portable
+target retains its original build date. There is no duplicate top-level
+Plan date. The internal worker proof digest covers all target fields except
+the derived variant ID and build date. Previous transient proofs must be
+replanned; published recipe identities and archive naming remain unchanged.

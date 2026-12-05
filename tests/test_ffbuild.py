@@ -94,7 +94,8 @@ class PlannerTests(unittest.TestCase):
         result = plan(version="master", snapshot=snapshot, state=EmptyState(),
                       targets=LGPL_STATIC, force=True)
         self.assertEqual(1, len(result["jobs"]))
-        self.assertEqual(snapshot["ref"], result["jobs"][0]["ref"])
+        self.assertEqual(snapshot["ref"].removeprefix("n"), result["jobs"][0]["version"])
+        self.assertEqual(snapshot["commit"], result["jobs"][0]["source_pin"]["ref"])
 
     def test_github_output_is_single_line_json(self):
         with tempfile.TemporaryDirectory() as tmp:

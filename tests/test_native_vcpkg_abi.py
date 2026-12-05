@@ -20,7 +20,8 @@ from ffbuild.port import ffmpeg_port_name, generate_port
 from ffbuild.state import PublishedState
 from ffbuild.catalog import register_release
 from ffbuild.targets import Target
-from ffbuild.versions import ROOT, generate_ports, has_source, versions
+from ffbuild.versions import ROOT, has_source, versions
+from ffbuild.generation import generate_ports
 
 
 

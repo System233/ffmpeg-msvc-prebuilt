@@ -7,7 +7,8 @@ from unittest.mock import Mock, patch
 
 from ffbuild.autoheal import collect as collector
 from ffbuild.acceptance import target_identity
-from ffbuild.recipe_plan import make_version_plan, write
+from ffbuild.recipe_plan import make_version_plan
+from ffbuild.catalog import write_json
 from ffbuild.recipe import overlay_identity
 from ffbuild.targets import load_targets
 from ffbuild.state import PublishedState
@@ -99,7 +100,7 @@ class CollectLifecycle(unittest.TestCase):
                 plan,_=make_version_plan(version,request=request,targets=load_targets(),state=state,
                          force=True,destination=plan_root,overlays=overlay_identity())
                 plans[version]=plan
-                write(plan_root/"versions"/version/"ffbuild-plan.json",plan)
+                write_json(plan_root/"versions"/version/"ffbuild-plan.json",plan)
             def download(run_id,name,folder):
                 import shutil
                 self.assertEqual((10,"ffbuild-plans-a1"),(run_id,name))

@@ -5,7 +5,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from ffbuild.versions import ROOT, generate_ports
+from ffbuild.versions import ROOT
+from ffbuild.generation import generate_ports
 
 
 def digest(path):

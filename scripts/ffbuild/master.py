@@ -4,11 +4,24 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import tempfile
 import urllib.request
 from pathlib import Path
-from .identity import UPSTREAM_URL
+from .identity import UPSTREAM_URL, commit_sha
+
+
+def snapshot(value: dict) -> dict:
+    if not isinstance(value, dict) or set(value) != {"ref", "commit", "sha512"}:
+        raise ValueError("Master requires a pinned source snapshot")
+    if not re.fullmatch(r"n?\d+\.[A-Za-z0-9.+-]+", value["ref"]):
+        raise ValueError("Invalid master describe")
+    if commit_sha(value["commit"]) == "0" * 40 or value["sha512"] == "0" * 128:
+        raise ValueError("Master build requires a real upstream source snapshot")
+    if not re.fullmatch(r"[0-9a-f]{128}", value["sha512"]):
+        raise ValueError("Invalid master source SHA512")
+    return value
 
 
 def recipe_snapshot() -> dict[str, str]:

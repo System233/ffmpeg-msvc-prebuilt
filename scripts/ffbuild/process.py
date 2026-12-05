@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import tempfile
+from pathlib import Path
 
 
 # Never expose CI/model credentials or GitHub command files to a consumer
@@ -55,3 +56,23 @@ def run_bounded(args, *, env=None, cwd=None, check=False, timeout=None):
         if check:
             result.check_returncode()
         return result
+
+
+def bounded(path: Path, limit: int) -> bytes:
+    if not path.is_file() or path.is_symlink() or path.stat().st_size > limit:
+        raise ValueError("Audit input missing, unsafe or oversized: " + path.name)
+    data = path.read_bytes()
+    if len(data) > limit:
+        raise ValueError("Oversized audit input")
+    return data
+
+
+def git_bytes(root: Path, *args: str) -> bytes:
+    """Exact Git object data; disable replacement objects and repository hooks."""
+    return subprocess.check_output(
+        ["git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null", *args],
+        cwd=root)
+
+
+def git_text(root: Path, *args: str) -> str:
+    return git_bytes(root,*args).decode("utf-8").replace("\r\n","\n").replace("\r","\n").strip()

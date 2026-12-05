@@ -15,14 +15,15 @@ from . import projection, series
 from urllib.request import Request, build_opener, HTTPRedirectHandler, urlopen
 
 from .api import APIConfig, api_config
-from .build import version_for, pin_args
-from .repair import redact, step_summary
-from .scope import _tree
+from .build import version_for, source_for
+from .trace import redact
+from ..github import step_summary
+from .scope import _tree, MAX_PATCH, source_delta
+from ..process import bounded, git_text
 from ..spec import read_spec, resolve_features, load_recipe, validate_repair_declaration
 from ..port import manifest_for, _policy_script
 from ..versions import ROOT
 
-MAX_PATCH = 512 * 1024
 MAX_FILE = 4 * 1024 * 1024
 MAX_RESPONSE = 8 * 1024 * 1024
 
@@ -69,15 +70,6 @@ READ_CONTEXT = {"type": "function", "name": "read_context",
                     "properties": {"source": {"type": "string", "enum": ["baseline", "candidate", "upstream", "repair_log", "original_log"]},
                                    "path": STRING, "start_line": {"type": "integer"}, "end_line": {"type": "integer"}},
                     "required": ["source", "path", "start_line", "end_line"]}}
-
-
-def bounded(path: Path, limit: int) -> bytes:
-    if not path.is_file() or path.is_symlink() or path.stat().st_size > limit:
-        raise ValueError("Audit input missing, unsafe or oversized: " + path.name)
-    data = path.read_bytes()
-    if len(data) > limit:
-        raise ValueError("Oversized audit input")
-    return data
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -248,32 +240,6 @@ def review(config: APIConfig, prompt: str, context: Context) -> tuple[dict, str]
         return verdict, result["id"]
 
 
-def check_source_patches(after: Path, paths: list[str]) -> None:
-    """Parse newly added upstream patches without applying or executing them."""
-    for relative in paths:
-        if not relative.startswith("patches/"):
-            continue
-        patch = after / relative
-        text = bounded(patch, MAX_PATCH).decode("utf-8")
-        if re.search(r"(?m)^(?:GIT binary patch|Binary files .* differ|(?:new file|deleted file|old|new) mode (?!100644$))", text):
-            raise ValueError("Unsafe binary or non-regular upstream patch")
-        # Git's parser handles both plain unified diffs and git-format patches.
-        result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "apply",
-                                 "--numstat", "-z", str(patch.resolve())],
-                                cwd=after, capture_output=True, check=True)
-        entries = result.stdout.split(b"\0")
-        if not entries or entries[-1] != b"" or len(entries) < 2:
-            raise ValueError("Source patch contains no textual changes")
-        for entry in entries[:-1]:
-            fields = entry.decode("utf-8").split("\t", 2)
-            if len(fields) != 3 or not fields[0].isdigit() or not fields[1].isdigit():
-                raise ValueError("Unexpected source patch change")
-            path = fields[2]
-            if (not path or "\\" in path or ":" in path or any(ord(c) < 32 for c in path)
-                    or any(part.lower() in ("", ".", "..", ".git") for part in path.split("/"))):
-                raise ValueError("Unsafe upstream patch path")
-
-
 def check_contract(yaml: str, before: Path, after: Path, data: dict) -> tuple[dict, dict]:
     """Deterministic semantic gate using only trusted recipe and policy code."""
     validate_repair_declaration(load_recipe(after / "ffmpeg" / (yaml + ".yaml")))
@@ -285,11 +251,6 @@ def check_contract(yaml: str, before: Path, after: Path, data: dict) -> tuple[di
             or _policy_script(old_graph) != _policy_script(new_graph)):
         raise ValueError("Candidate changes dependency/feature/license contract")
     return original, modified
-
-
-def delta(root: Path, base: str, tree: str) -> bytes:
-    return subprocess.check_output(["git", "-c", "core.hooksPath=/dev/null", "diff",
-        "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-color", base, tree], cwd=root)
 
 
 def _logs(root: Path | None) -> list[dict]:
@@ -314,7 +275,7 @@ def _review_group(root: Path, workspace: dict, delivery: dict, report: dict, tex
         after=scratch/"projected"
         _tree(root,delivery["base"],main)
         _tree(root,delivery["head"],after)
-        cumulative=delta(root,delivery["base"],delivery["head"])
+        cumulative=source_delta(root,delivery["base"],delivery["head"])
         if len(cumulative)>2*1024*1024:
             raise ValueError("Projected cumulative diff exceeds audit budget")
         inventory=_logs(logs)
@@ -330,20 +291,18 @@ def _review_group(root: Path, workspace: dict, delivery: dict, report: dict, tex
                 original,modified=check_contract(v,before,after,data)
                 if not delivery["scope"][v]:
                     check_contract(v,main,after,data)
-                pin=pin_args(data)
-                source={"ref":pin.get("ref") or original["source"]["ref"].replace(chr(36)+"{VERSION}",v),
-                        "sha512":pin.get("sha512") or original["source"]["sha512"]}
+                expected=source_for(data,original["source"])
+                source={key:expected[key] for key in ("ref","sha512")}
                 for failed in (target["diagnostics"] if target else []):
-                    expected={"repository":UPSTREAM_REPOSITORY,**source}
                     if failed["row"]["source_pin"]!=expected:
                         raise ValueError("Collected source pin differs from actual audited baseline")
-                patch=delta(root,entry["parent"],entry["commit"])
+                patch=source_delta(root,entry["parent"],entry["commit"])
                 if len(patch)>MAX_PATCH:
                     raise ValueError("Individual projected delta exceeds audit budget")
                 prompt=json.dumps({"target":v,"source":source,"commit":entry,
                     "review_context":workspace.get("review_context",{"kind":"repair"}),
                     "entire_destination":delivery["commits"],
-                    "commit_message":series.git(root,"show","-s","--format=%B",entry["commit"]),
+                    "commit_message":git_text(root,"show","-s","--format=%B",entry["commit"]),
                     "authorized_scope":delivery["scope"],"baseline_config":original,
                     "candidate_config":modified,"cumulative_pr_diff":cumulative.decode("utf-8"),
                     "patch":patch.decode("utf-8"),"retained_prior_pr_version":target is None,

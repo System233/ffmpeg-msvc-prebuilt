@@ -536,7 +536,11 @@ def _source_provenance(job: dict) -> dict:
         if not patch.is_file():
             raise FileNotFoundError(f"Provenance patch missing: {name}")
         files.append({"path": f"patches/{name}", "sha256": _sha256(patch.read_bytes())})
-    pin = resolve_source_pin(source,job)
+    pin = job["source_pin"]
+    from .identity import source_pin_key
+    source_pin_key(pin)
+    if job["yaml"] != "master" and pin != resolve_source_pin(source,job["version"]):
+        raise ValueError("Build source pin differs from declared source")
     return {"upstream_repository":pin["repository"],"upstream_ref":pin["ref"],
             "source_sha512":pin["sha512"],"patches":files}
 

@@ -32,17 +32,17 @@ def make_variant(root, date, triplet, linkage, abi_input, *, version="9.1", chan
         "version": version, "release_date": date, "triplet": triplet,
         "port": "ffmpeg", "package": "ffmpeg[base]",
         "features": ["base"], "license": "lgpl", "linkage": linkage,
-        "expected_variants": 2,
     }
     if channel == "master":
-        job.update(source_ref="a" * 40, ref="n" + version, sha512="b" * 128)
+        job["source_pin"]={"repository":"ffmpeg/ffmpeg","ref":"a"*40,"sha512":"b"*128}
     recipe_fixture(job,hashlib.sha256(abi_input).hexdigest())
     package = root / "package"
     copyright = package / "share/ffmpeg/copyright"
     copyright.parent.mkdir(parents=True)
     copyright.write_text("GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3\n", encoding="utf-8")
     (copyright.parent / "vcpkg_abi_info.txt").write_bytes(abi_input)
-    (package / "CONTROL").write_text(f"Package: ffmpeg\nVersion: {version}\n\nFeature: base\n", encoding="utf-8")
+    (package / "CONTROL").write_text(f"Package: ffmpeg\nVersion: {version}\n\n" +
+        "\n\n".join("Feature: "+f for f in job["features"])+"\n", encoding="utf-8")
     (package / "BUILD_INFO").write_text("LibraryLinkage: " + ("dynamic" if linkage == "shared" else "static") + "\n", encoding="utf-8")
     (package / "bin").mkdir()
     (package / "bin/ffmpeg.exe").write_bytes(abi_input)
@@ -57,6 +57,17 @@ def package_variant(variant, output):
 
 
 class DatedPublication(unittest.TestCase):
+    def test_distribution_metadata_name_binds_exact_variant(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            variant=make_variant(root/"build","2026-12-04","x64-windows","static",b"fixture")
+            out=root/"out"
+            package_variant(variant,out)
+            metadata, = out.glob("*.var.yaml")
+            metadata.rename(out/"ffmpeg-other.var.yaml")
+            with self.assertRaisesRegex(ValueError,"metadata filename differs"):
+                publish(artifacts_dir=out,data_dir=root/"data",dry_run=True)
+
     def test_promoted_worker_preserves_build_date_and_payload(self):
         from ffbuild.acceptance import target_identity, payload_hashes
         with tempfile.TemporaryDirectory() as tmp:
@@ -64,8 +75,7 @@ class DatedPublication(unittest.TestCase):
             variant = make_variant(root/"build","2026-12-03","x64-windows","static",b"fixture")
             job = variant[0]
             job.update(recipe_hash="a"*64,
-                       source_pin={"repository":"ffmpeg/ffmpeg","ref":"n9.1","sha512":_source_provenance(job)["source_sha512"]},
-                       expected_variants=1)
+                       source_pin={"repository":"ffmpeg/ffmpeg","ref":"n9.1","sha512":_source_provenance(job)["source_sha512"]})
             job["id"] = variant_name(job["version"],0,job["triplet"],job["linkage"],job["license"],
                                      recipe_hash=job["recipe_hash"])
             out = root/"out"
@@ -97,6 +107,36 @@ class DatedPublication(unittest.TestCase):
             path.write_text(json.dumps(plan),encoding="utf-8")
             with self.assertRaisesRegex(ValueError,"payload"):
                 publish(artifacts_dir=out,data_dir=root/"data",expected_plan=path,dry_run=True)
+
+    def test_worker_reuse_survives_expanded_publication_matrix(self):
+        from ffbuild.acceptance import target_identity, payload_hashes
+        from ffbuild.worker_reuse import apply_reuse
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            old=make_variant(root/"old","2026-12-03","x64-windows","static",b"original")
+            out=root/"out"
+            producer="d"*40
+            with patch.dict(os.environ,{"GITHUB_SHA":producer,"GITHUB_REPOSITORY":"test/repo"}):
+                original=package_variant(old,out)
+            self.assertNotIn("expected_variants",old[0])
+            self.assertNotIn("expected_variants",original)
+            current=dict(old[0],release_date="2026-12-04")
+            new=make_variant(root/"new","2026-12-04","arm64-windows","static",b"new")
+            identity=target_identity(old[0])
+            evidence={"target":identity,"variant":old[0]["id"],"files":payload_hashes(out),
+                      "repository_commit":producer}
+            plan=plan_builds({"schema":3,"jobs":[current,new[0]]},
+                             state=PublishedState(directory=root/"data"),force=True)
+            apply_reuse(plan,{identity:{"release_date":"2026-12-03","record":evidence}})
+            self.assertEqual([new[0]],plan["jobs"])
+            self.assertEqual(1,len(plan["reuse"]))
+            package_variant(new,out)
+            file=root/"plan.json"
+            file.write_text(json.dumps(plan))
+            before={p.name:p.read_bytes() for p in out.iterdir()}
+            self.assertEqual(["ffmpeg-9.1-261204"],publish(artifacts_dir=out,data_dir=root/"data",
+                             expected_plan=file,dry_run=True))
+            self.assertEqual(before,{p.name:p.read_bytes() for p in out.iterdir()})
 
     def test_production_tag_only_after_verified_complete_batch(self):
         self._verified_production_batch("workflow_dispatch", "Build Release")
@@ -695,12 +735,12 @@ class DatedPublication(unittest.TestCase):
                 artifacts_dir=output,data_dir=root/"unused",expected_plan=plan,dry_run=True))
             master[0]["recipe_hash"]="e"*64
             plan.write_text(json.dumps({"schema":3,"required":[master[0]],"jobs":[master[0]],"reuse":[]}),encoding="utf-8")
-            with self.assertRaisesRegex(ValueError,"recipe_hash"):
+            with self.assertRaisesRegex(ValueError,"variant identity"):
                 publish(artifacts_dir=output,data_dir=root/"unused",expected_plan=plan,dry_run=True)
             data=root/"data"
             catalog.register_release(data,[dict(record,expected_variants=1)])
             state=PublishedState(directory=data)
-            newer=dict(master[0],release_date="2026-11-26",expected_variants=1)
+            newer=dict(master[0],release_date="2026-11-26")
             recipe_fixture(newer,"e"*64)
             changed=plan_builds({"schema":3,"jobs":[newer]},state=state)
             self.assertEqual([newer],changed["jobs"])
@@ -872,8 +912,8 @@ class DatedPublication(unittest.TestCase):
             prior = package_variant(old, old_dir)
             other = package_variant(common, common_dir)
             latest = package_variant(changed, root / "latest_assets")
-            register_release(data, [prior, other])
-            register_release(data, [latest, dict(other, publication_date="2026-11-24")])
+            register_release(data, [dict(prior,expected_variants=2),dict(other,expected_variants=2)])
+            register_release(data, [dict(latest,expected_variants=2),dict(other, publication_date="2026-11-24",expected_variants=2)])
             scan = {"schema": 3, "jobs": [dict(old[0], release_date="2026-11-25"),
                                          dict(common[0], release_date="2026-11-25")]}
             result = plan_builds(scan, state=PublishedState(directory=data))

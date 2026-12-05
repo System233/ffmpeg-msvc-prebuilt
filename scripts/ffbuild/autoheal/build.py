@@ -21,7 +21,8 @@ from ..sdk_validation import (_sdk_modules, expected_modules, tester_targets,
 from ..native_platform import (PE_MACHINE as _MACHINE, NATIVE_RUNTIME_TRIPLETS as _NATIVE_RUNTIME,
                                pe_machine, coff_archive_machines, can_execute)
 from ..process import PRIVATE_RUNNER_ENV as _PRIVATE_RUNNER_ENV
-from ..versions import ROOT, TRIPLETS, config, generate_ports, source_root
+from ..versions import ROOT, TRIPLETS, config, source_root
+from ..generation import generate_ports
 from ..identity import version_name
 from .scope import check_worktree
 
@@ -88,12 +89,10 @@ def spec_string(package: str, triplet: str) -> str:
     return package + ":" + triplet
 
 
-def pin_args(data: dict) -> dict:
-    if data["target_yaml"] != "master":
-        return {}
-    snapshot = data["source_snapshot"]
-    return {"source_version": snapshot["ref"], "ref": snapshot["commit"],
-            "sha512": snapshot["sha512"]}
+def source_for(data: dict, source: dict) -> dict:
+    from ..identity import resolve_source_pin
+    return resolve_source_pin(source,data["target_yaml"],
+                              snapshot=data["source_snapshot"] if data["target_yaml"] == "master" else None)
 
 
 def version_for(data: dict) -> str:
@@ -134,10 +133,8 @@ def prepare_port(data: dict, workspace: dict) -> Path:
 
 def prefetch_source(data: dict) -> None:
     """Verify/download the pinned source before model execution."""
-    pin = pin_args(data)
-    source = config(data["target_yaml"])["source"]
-    ref = pin.get("ref") or source["ref"].replace("${VERSION}", data["target_yaml"])
-    digest = pin.get("sha512") or source["sha512"]
+    pin = source_for(data,config(data["target_yaml"])["source"])
+    ref,digest = pin["ref"],pin["sha512"]
     if not re.fullmatch(r"[a-zA-Z0-9._-]+", ref) or not re.fullmatch(r"[0-9a-fA-F]{128}", digest):
         raise EnvironmentFailure("Invalid pinned source identity")
     archive = Path(os.environ["VCPKG_ROOT"]) / "downloads" / f"ffmpeg-ffmpeg-{ref}.tar.gz"
@@ -423,7 +420,7 @@ def test(version: str, value: str, *, rebuild_tester: bool = True) -> dict:
 
 def record_feedback(action: str, version: str, spec: str, operation) -> dict:
     """Keep diagnostic snapshots without changing the native operation result."""
-    from .repair import redact
+    from .trace import redact
     outcome = {"action": action, "yaml": version, "spec": spec, "status": "interrupted"}
     try:
         result = operation()

@@ -220,8 +220,8 @@ def supervise(session: PiSession) -> int:
     """Let the Agent build and iterate; the standard PR CI owns final acceptance."""
     data = native.context()
     base = data["base_sha"]
-    from .series import repair_feedback
-    from .projection import authorization
+    from .series import repair_feedback, candidate_report
+    from .scope import authorization
     authorized = authorization(data)
     root = Path.cwd()
     if git("rev-parse", "HEAD") != base or git("status", "--porcelain", "--untracked-files=no"):
@@ -246,7 +246,6 @@ def supervise(session: PiSession) -> int:
                 if check_worktree(authorized, base, root, allow_empty=True):
                     raise ValueError("A declined repair cannot leave candidate changes")
                 return 3
-            from .repair import candidate_report
             candidate_report(Path("fix_report.md"))
             manifest,feedback = repair_feedback(root,data)
             unresolved = sorted(set(authorized)-set(feedback))

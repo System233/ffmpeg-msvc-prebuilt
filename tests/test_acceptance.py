@@ -17,9 +17,9 @@ class AcceptanceEvidence(unittest.TestCase):
         root = Path(self.temp.name)
         self.folder = root / "Release"
         self.folder.mkdir()
-        self.row = dict(id="ffmpeg-fixture",yaml="8.1.3",version="8.1.3",
+        self.row = dict(id="ffmpeg-8.1.3_x64-windows-shared-lgpl-r"+"a"*12,yaml="8.1.3",version="8.1.3",
             port="ffmpeg",tester_port="ffmpeg-tester",package="ffmpeg[base]",
-            triplet="x64-windows",features=["base"],requested_features=["base"],
+            triplet="x64-windows",features=["base"],
             license="lgpl",linkage="shared",recipe_hash="a"*64,
             release_date="2026-12-04",source_pin=dict(repository="ffmpeg/ffmpeg",ref="n8.1.3",sha512="c"*128))
         self.plan = root / "plan.json"
@@ -88,7 +88,7 @@ class AcceptanceEvidence(unittest.TestCase):
     def test_source_and_recipe_change_invalidate_target(self):
         identity = acceptance.target_identity(self.row)
         self.assertEqual(identity,acceptance.target_identity(dict(self.row,release_date="2026-12-05")))
-        self.assertNotEqual(identity,acceptance.target_identity(dict(self.row,recipe_hash="f"*64)))
+        self.assertNotEqual(identity,acceptance.target_identity(dict(self.row,recipe_hash="f"*64,id="ffmpeg-8.1.3_x64-windows-shared-lgpl-r"+"f"*12)))
         changed = copy.deepcopy(self.row)
         changed["source_pin"]["sha512"] = "e"*128
         self.assertNotEqual(identity,acceptance.target_identity(changed))
@@ -160,6 +160,13 @@ class AcceptanceEvidence(unittest.TestCase):
                         plan_attempt=1,attempt=2,repository_commit="d"*40,
                         job=producer,artifacts=listing)
             download.assert_not_called()
+
+    def test_artifact_timestamp_cannot_follow_completed_worker(self):
+        job={"started_at":"2026-12-04T01:00:00Z","completed_at":"2026-12-04T01:10:00Z"}
+        artifact=dict(name="x",created_at="2026-12-04T01:02:00Z")
+        self.assertEqual(artifact,run_artifacts.produced_artifact([artifact],"x",job))
+        for timestamp in ("2026-12-04T04:10:00Z","2026-12-04T00:59:59Z","not-a-time"):
+            self.assertIsNone(run_artifacts.produced_artifact([dict(artifact,created_at=timestamp)],"x",job))
 
     def test_verified_payload_checks_all_collisions_before_moving_files(self):
         import shutil

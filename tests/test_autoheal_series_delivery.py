@@ -5,6 +5,7 @@ import os
 import subprocess
 import unittest
 from pathlib import Path
+from ffbuild.autoheal.scope import authorization
 from unittest.mock import patch
 
 from ffbuild.autoheal import delivery as writer, projection, series
@@ -27,7 +28,7 @@ class DeliveryTests(unittest.TestCase):
         self.commit_fix("8.1.3",patch="7.x/approved.patch")
         head=self.git("rev-parse","HEAD")
         workspace=self.context(self.main,[("7.1.5",None,False),("8.1.3",None,False)])
-        manifest=series.binding(self.root,self.main,head,projection.authorization(workspace))
+        manifest=series.binding(self.root,self.main,head,authorization(workspace))
         delivery,=projection.project(self.root,workspace,manifest,repo=REPO)["deliveries"]
         group={"delivery":delivery,"reviews":[dict(target=e["target"],commit=e["commit"],
                  delta_sha256=e["delta_sha256"],verdict=REVIEW,response_id="review") for e in delivery["commits"]]}
@@ -91,7 +92,7 @@ class DeliveryTests(unittest.TestCase):
                 self.commit_fix("6.1.6",patch="6.x/refresh.patch",create=True)
                 current=self.git("rev-parse","HEAD")
                 self.git("push","origin","main")
-                from ffbuild.autoheal.refresh import rebase_exact
+                from ffbuild.autoheal.projection import rebase_exact
                 rebased=rebase_exact(self.root,self.main,delivery["head"],current,delivery["scope"])
                 self.git("push","--force","origin",rebased+":refs/heads/"+branch)
                 fresh=dict(pr,head=dict(pr["head"],sha=rebased),base=dict(pr["base"],sha=current))
@@ -157,7 +158,7 @@ class MergeGate(unittest.TestCase):
             "labels":[{"name":"version:7.1.5"}]}
         with patch.object(writer.github,"repository",return_value=REPO), \
              patch.object(writer,"main_head",return_value=base), \
-             patch.object(writer.series,"git",return_value=base), \
+             patch.object(writer,"git_text",return_value=base), \
              patch.object(writer,"_strict_merge_protection",return_value=True), \
              patch("ffbuild.autoheal.collect.discover",return_value=([],{},[({},pr)])), \
              patch.object(writer,"_accepted_pr",return_value=identity), \

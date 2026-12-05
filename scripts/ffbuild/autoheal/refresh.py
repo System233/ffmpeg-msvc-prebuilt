@@ -5,87 +5,26 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from ..process import bounded, git_text
 from tempfile import TemporaryDirectory
 
 from .. import github
 
-from . import audit, series, delivery
+from . import audit, delivery
 from ..identity import commit_sha, file_sha256
-from .projection import project_commit
+from .projection import project_rebase, CONTROL_PATHS
 from .scope import check_pr, check_series, version_recipe_changed
-from ..release_trigger import automatic_pr
+from ..github import automatic_pr
 from ..spec import read_spec
 from .scope import _tree
-
-# The prior source/security review remains applicable only if its build
-# control plane is unchanged. New native CI always verifies the new head.
-CONTROL_PATHS=("scripts","ports","triplets",".github",".agents","pyproject.toml",
-               "requirements.txt","vcpkg-configuration.json")
-
-
-def project_rebase(root: Path, base: str, head: str, main: str, scope: dict,
-                   *, scanner: bool=False) -> dict:
-    """Reconstruct a linear sequence with identical deltas and recipe effects.
-
-    No checkout, merge conflict resolution, candidate execution or remote
-    write is permitted. A different effective recipe needs a fresh audit.
-    """
-    base,head,main=map(commit_sha,(base,head,main))
-    if base==main:
-        return {"head":head,"control":[],"recipes":[]}
-    series.git(root,"merge-base","--is-ancestor",base,main)
-    control=series.git(root,"diff","--name-only",base,main,"--",*CONTROL_PATHS).splitlines()
-    if scanner:
-        if series.git(root,"rev-list","--parents","-n","1",head).split()!=[head,base]:
-            raise ValueError("Scanner proposal is not one linear commit")
-        check_pr(scope,base,head,root)
-        entries=[{"commit":head,"parent":base}]
-    else:
-        entries=check_series(base,head,scope,root)
-    from .audit import delta
-    with TemporaryDirectory(prefix="ffbuild-refresh-") as temp:
-        env=dict(os.environ,GIT_INDEX_FILE=str(Path(temp)/"index"))
-        def git(*args, data=None):
-            return subprocess.check_output(["git","--no-replace-objects","-c","core.hooksPath=/dev/null",*args],
-                    cwd=root,env=env,input=data).decode("utf-8").strip()
-        git("read-tree",main)
-        parent=main
-        for entry in entries:
-            patch=delta(root,entry["parent"],entry["commit"])
-            git("apply","--cached","--binary","--check","-",data=patch)
-            git("apply","--cached","--binary","-",data=patch)
-            tree=git("write-tree")
-            rebased=project_commit(root,entry["commit"],parent,tree)
-            if delta(root,parent,rebased)!=patch:
-                raise ValueError("Rebased commit delta differs from approved bytes")
-            parent=rebased
-    check_pr(scope,main,parent,root)
-    if not scanner:
-        fresh=check_series(main,parent,scope,root)
-        if [(e["target"],e["delta_sha256"]) for e in fresh]!=[
-                (e["target"],e["delta_sha256"]) for e in entries]:
-            raise ValueError("Rebased commit sequence differs from approved deltas")
-    changed=[v for v in sorted(scope) if version_recipe_changed(v,head,parent,root)]
-    return {"head":parent,"control":control,"recipes":changed}
-
-
-def rebase_exact(root: Path, base: str, head: str, main: str, scope: dict,
-                 *, scanner: bool=False) -> str:
-    projected=project_rebase(root,base,head,main,scope,scanner=scanner)
-    if projected["control"]:
-        raise ValueError("Trusted build or review contract changed; fresh audit required")
-    if projected["recipes"]:
-        raise ValueError("Rebased effective recipe differs; fresh audit required")
-    return projected["head"]
-
 
 def _candidate(root: Path, main: str, pr: dict) -> dict | None:
     scope=automatic_pr(pr,github.repository())
     if not scope or pr.get("state")!="open" or pr["base"]["sha"]!=main:
         return None
     head=commit_sha(pr["head"]["sha"])
-    series.git(root,"fetch","--no-tags","origin",head)
-    base=series.git(root,"merge-base",main,head)
+    git_text(root,"fetch","--no-tags","origin",head)
+    base=git_text(root,"merge-base",main,head)
     if base==main:
         return None
     approval=delivery.approved_for_pr(pr,root)
@@ -135,7 +74,7 @@ def _candidate(root: Path, main: str, pr: dict) -> dict | None:
            "origins":{e["target"]:e["commit"] for e in original}}
     snapshots={v:old_record["binding"]["source_snapshots"].get(v,{}) for v in scope}
     if "master" in scope:
-        from ..release_trigger import snapshot
+        from ..master import snapshot
         snapshot({k:snapshots["master"][k] for k in ("ref","commit","sha512")})
     return {"identity":identity,"delivery":group,"snapshots":snapshots,
             "previous_reviews":old_group["reviews"]}
@@ -143,7 +82,7 @@ def _candidate(root: Path, main: str, pr: dict) -> dict | None:
 
 def candidates(root: Path, main: str) -> tuple[list[dict],list[dict]]:
     from .collect import discover
-    if series.git(root,"rev-parse","HEAD")!=main or delivery.main_head()!=main:
+    if git_text(root,"rev-parse","HEAD")!=main or delivery.main_head()!=main:
         raise ValueError("Refresh requires the exact current main checkout")
     _,_,proposals=discover()
     result=[]
@@ -163,7 +102,7 @@ def _review(root: Path, candidate: dict, config) -> list[dict]:
     identity=candidate["identity"]
     control_diff=b""
     if identity["control"]:
-        old_base=series.git(root,"merge-base",group["base"],identity["old"])
+        old_base=git_text(root,"merge-base",group["base"],identity["old"])
         control_diff=subprocess.check_output(
             ["git","--no-replace-objects","diff","--no-ext-diff","--no-color",
              old_base,group["base"],"--",*CONTROL_PATHS],cwd=root)
@@ -233,7 +172,7 @@ def verify_current(root: Path, output: Path, digest: str) -> dict:
     file=output/"audit.json"
     if file_sha256(file,audit.MAX_RECORD)!=digest:
         raise ValueError("Refresh audit differs from trusted digest")
-    record=json.loads(audit.bounded(file,audit.MAX_RECORD))
+    record=json.loads(bounded(file,audit.MAX_RECORD))
     if record.get("schema")!=1 or record.get("kind")!="refresh":
         raise ValueError("Invalid refresh audit contract")
     if os.environ.get("GITHUB_ACTIONS")=="true" and (
@@ -284,7 +223,7 @@ def deliver_current(root: Path, output: Path, digest: str) -> None:
                 or delivery._remote_head(root,item["branch"])!=item["old"]):
             raise ValueError("PR or main moved before refresh")
         ref="refs/heads/"+item["branch"]
-        series.git(root,"check-ref-format",ref)
+        git_text(root,"check-ref-format",ref)
         delivery.run("git","-c","core.hooksPath=/dev/null","push",
                      f"--force-with-lease={ref}:{item['old']}","origin",f"{item['head']}:{ref}",
                      cwd=root,env=env)

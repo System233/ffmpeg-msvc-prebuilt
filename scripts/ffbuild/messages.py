@@ -11,7 +11,7 @@ from .native_platform import PE_MACHINE
 def release_message(tag: str, version: str, *, snapshot: bool = False,
                     records: list[dict] | None = None, asset_urls: dict[str, str] | None = None,
                     repo: str = "", run_id: str = "", attempt: str = "") -> tuple[str, str]:
-    from .release_trigger import parse_tag
+    from .identity import parse_tag
     version = normalize_version(version)
     title = f"FFmpeg {version} (MSVC Prebuilt)"
     if snapshot:

@@ -15,7 +15,8 @@ import yaml
 from ffbuild.versions import ROOT
 from native_fixture import scan_fixture, install_abi
 from ffbuild.state import PublishedState
-from ffbuild.versions import generate_ports, validate_variant
+from ffbuild.versions import validate_variant
+from ffbuild.generation import generate_ports
 from ffvcpkg import command
 from ffbuild.spec import FeatureSet, _platform_applies
 from ffbuild.port import _policy_script
@@ -137,9 +138,10 @@ class HashAndStateTests(unittest.TestCase):
         self.assertEqual(2, len(jobs))
         for job in jobs:
             if job["yaml"] == "master":
-                self.assertEqual("a"*40, job["source_ref"])
+                self.assertEqual("a"*40, job["source_pin"]["ref"])
             else:
-                self.assertEqual(("", "", ""), (job["ref"], job["sha512"], job["source_ref"]))
+                self.assertEqual("n8.1.3",job["source_pin"]["ref"])
+            self.assertFalse({"source_version","source_ref","ref","sha512","requested_features"} & job.keys())
 
     def test_master_port_uses_pinned_full_commit(self):
         with tempfile.TemporaryDirectory() as tmp:
