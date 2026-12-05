@@ -2,14 +2,14 @@
 import json
 import os
 from pathlib import Path
-import subprocess
+from ffbuild.process import git_text
 import sys
 import tempfile
 import unittest
 from unittest import mock
 
 from test_autoheal_native import consumer_evidence
-from ffbuild.autoheal import runner, build as native, series
+from ffbuild.autoheal import runner, build as native
 
 SPEC = "ffmpeg[all-gpl]:x64-windows"
 CHECK = {"spec": SPEC, "jobs": [1], "reason": "reproduces failure"}
@@ -93,10 +93,10 @@ class Supervisor(unittest.TestCase):
         old = Path.cwd()
         self.addCleanup(os.chdir, old)
         os.chdir(self.tmp.name)
-        runner.git("init", "-q")
-        runner.git("config", "user.name", "Test")
-        runner.git("config", "user.email", "test@example.invalid")
-        runner.git("config", "commit.gpgsign", "false")
+        git_text(None,"init", "-q")
+        git_text(None,"config", "user.name", "Test")
+        git_text(None,"config", "user.email", "test@example.invalid")
+        git_text(None,"config", "commit.gpgsign", "false")
         self.target = Path("ffmpeg/8.1.1.yaml")
         self.target.parent.mkdir()
         self.target.write_text("extends: base\nsource:\n  method: git\n  repo: ffmpeg/ffmpeg\n  ref: n8.1.1\n  sha512: '"+ "a"*128 +"'\n",encoding="utf-8")
@@ -107,9 +107,9 @@ class Supervisor(unittest.TestCase):
         prompt = Path("scripts/ffbuild/autoheal/prompts/repair.md")
         prompt.parent.mkdir(parents=True)
         prompt.write_text("repair")
-        runner.git("add", ".")
-        runner.git("commit", "-qm", "baseline")
-        self.base = runner.git("rev-parse", "HEAD")
+        git_text(None,"add", ".")
+        git_text(None,"commit", "-qm", "baseline")
+        self.base = git_text(None,"rev-parse", "HEAD")
         self.data = {"base_sha": self.base, "targets":{"8.1.1":{"base_sha":self.base,"target_yaml":"8.1.1","allow_new":False,
                      "diagnostics":[{"job_id":1,"build_plan":{"triplet":"x64-windows","license":"gpl","linkage":"shared"}}]}}}
         self.runtime = tempfile.TemporaryDirectory()
@@ -128,23 +128,23 @@ class Supervisor(unittest.TestCase):
             item.start()
             self.addCleanup(item.stop)
     def candidate(self, *args, **kwargs):
-        self.target.write_text(runner.git("show",self.base+":ffmpeg/8.1.1.yaml")+"\n# fixed\n")
+        self.target.write_text(git_text(None,"show",self.base+":ffmpeg/8.1.1.yaml")+"\n# fixed\n")
         Path("fix_report.md").write_text("Observed compile error; restore macro; local build passed.\n")
-        runner.git("add", str(self.target))
-        if runner.git("diff","--cached","--name-only"):
-            runner.git("commit","-qm","fix(8.1.1): correct test declaration")
+        git_text(None,"add", str(self.target))
+        if git_text(None,"diff","--cached","--name-only"):
+            git_text(None,"commit","-qm","fix(8.1.1): correct test declaration")
         self.result_path = native.target_dir("8.1.1", SPEC)/"last-result.json"
         self.result_path.parent.mkdir(parents=True, exist_ok=True)
-        self.result_path.write_text(json.dumps(dict(RESULT, yaml="8.1.1", tree=runner.git("write-tree"), recipe_identity=self.target.read_text())))
+        self.result_path.write_text(json.dumps(dict(RESULT, yaml="8.1.1", tree=git_text(None,"write-tree"), recipe_identity=self.target.read_text())))
         return 0
 
     def test_agent_local_feedback_does_not_trigger_a_second_build(self):
         with mock.patch.object(self.session, "prompt", side_effect=self.candidate), \
-             mock.patch.object(native, "candidate_tree", side_effect=lambda data:runner.git("write-tree")), \
+             mock.patch.object(native, "candidate_tree", side_effect=lambda data:git_text(None,"write-tree")), \
              mock.patch.object(native, "build") as worker:
             self.assertEqual(0, runner.supervise(self.session))
         worker.assert_not_called()
-        self.assertNotEqual(self.base, runner.git("rev-parse", "HEAD"))
+        self.assertNotEqual(self.base, git_text(None,"rev-parse", "HEAD"))
         self.assertFalse(Path("validation-plan.json").exists())
 
     def test_missing_local_feedback_resumes_and_is_bounded(self):
@@ -156,15 +156,15 @@ class Supervisor(unittest.TestCase):
             self.assertEqual(6, runner.supervise(self.session))
         self.assertEqual(3, pi.call_count)
         worker.assert_not_called()
-        self.assertNotEqual(self.base, runner.git("rev-parse", "HEAD"))
+        self.assertNotEqual(self.base, git_text(None,"rev-parse", "HEAD"))
 
     def test_changed_candidate_cannot_claim_old_local_feedback(self):
         def changed(*args, **kwargs):
             self.candidate()
             self.target.write_text("different\n")
-            runner.git("add", str(self.target))
+            git_text(None,"add", str(self.target))
             return 0
-        with mock.patch.object(self.session, "prompt", side_effect=changed), mock.patch.object(native,"candidate_tree",side_effect=lambda data:runner.git("write-tree")):
+        with mock.patch.object(self.session, "prompt", side_effect=changed), mock.patch.object(native,"candidate_tree",side_effect=lambda data:git_text(None,"write-tree")):
             self.assertEqual(6, runner.supervise(self.session))
 
     def test_decline_no_build_or_commit(self):
@@ -172,15 +172,15 @@ class Supervisor(unittest.TestCase):
         with mock.patch.object(self.session, "prompt", return_value=0), mock.patch.object(native, "build") as worker:
             self.assertEqual(3, runner.supervise(self.session))
         worker.assert_not_called()
-        self.assertEqual(self.base, runner.git("rev-parse", "HEAD"))
+        self.assertEqual(self.base, git_text(None,"rev-parse", "HEAD"))
 
     def test_progressing_agent_is_not_limited_to_three_turns(self):
         turns = []
         def progress(*args,**kwargs):
             turns.append(len(turns)+1)
             if len(turns) < 5:
-                self.target.write_text(runner.git("show",self.base+":ffmpeg/8.1.1.yaml")+"\n# attempt "+str(len(turns))+"\n")
-                runner.git("add",str(self.target))
+                self.target.write_text(git_text(None,"show",self.base+":ffmpeg/8.1.1.yaml")+"\n# attempt "+str(len(turns))+"\n")
+                git_text(None,"add",str(self.target))
                 return 0
             return self.candidate()
         with mock.patch.object(self.session,"prompt",side_effect=progress):

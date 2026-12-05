@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import hashlib
 import json
 import shutil
 import subprocess
@@ -20,7 +19,7 @@ from ffbuild.identity import variant_name, archive_name
 from ffbuild.package import package_job
 from ffbuild.port import generate_port
 from ffbuild.process import run_bounded
-from ffbuild.spec import FeatureSet, read_spec, resolve_features
+from ffbuild.spec import read_spec, resolve_features
 from ffbuild.state import PublishedState
 from ffbuild.catalog import register_release
 from ffbuild.targets import Target
@@ -34,7 +33,7 @@ class NoLegacyImplementation(unittest.TestCase):
                    Target("ffmpeg[base,static]", "x64-windows", ("base","static")))
         with tempfile.TemporaryDirectory() as temp:
             db = Path(temp)
-            jobs = plan(version="8.1.3", targets=targets, state=PublishedState(directory=db))["jobs"]
+            jobs = plan(version="8.1.3", targets=targets, state=PublishedState(directory=db))["required"]
             self.assertEqual(2, len({j["recipe_hash"] for j in jobs}))
             self.assertEqual(2, len({j["id"] for j in jobs}))
             with self.assertRaisesRegex(ValueError, "Duplicate|duplicate"):
@@ -187,7 +186,7 @@ class PackageRoundTrip(unittest.TestCase):
             (package / "debug" / "lib").mkdir(parents=True)
             target = Target("ffmpeg[license-gpl]", "x64-windows", ("license-gpl",))
             planned = plan(version="8.1.3", targets=(target,),
-                           state=PublishedState(directory=root / "empty"))["jobs"][0]
+                           state=PublishedState(directory=root / "empty"))["required"][0]
             (package / "CONTROL").write_text(
                 "Package: ffmpeg\nVersion: 8.1.3\nPort-Version: 0\n\n" +
                 "\n\n".join(f"Feature: {name}" for name in planned["features"]),
@@ -243,8 +242,8 @@ class PackageRoundTrip(unittest.TestCase):
                 self.assertEqual({"share/ffmpeg/copyright", "share/ffmpeg/sbom.spdx.json"},
                                  {name for name in archive.namelist() if name.startswith("share/")})
                 self.assertNotIn("bin/ffmpeg.exe", archive.namelist())
-            from ffbuild.publication import _verify_distribution
-            _verify_distribution(record, root / "release")
+            from ffbuild.distribution import verify_distribution
+            verify_distribution(record, root / "release")
             db = root / "data"
             register_release(db, [dict(record,expected_variants=1)])
             self.assertEqual(1, len(list(db.glob("releases/*.json"))))

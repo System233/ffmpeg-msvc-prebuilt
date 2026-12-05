@@ -7,7 +7,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
+from ffbuild import github
 from unittest import mock
 
 import yaml
@@ -39,7 +39,7 @@ class MatrixAndPolicyTests(unittest.TestCase):
                  "package": target.package} for i, target in enumerate(load_targets())]
         with tempfile.TemporaryDirectory() as tmp:
             destination = Path(tmp) / "output"
-            write_github_output({"jobs": jobs}, destination)
+            write_github_output({"jobs":[row["id"] for row in jobs],"required":jobs}, destination)
             lines = dict(line.split("=", 1) for line in destination.read_text(encoding="utf-8").splitlines())
         self.assertEqual(jobs, json.loads(lines["matrix"]))
         self.assertEqual({"matrix","publication_required"},set(lines))
@@ -48,16 +48,16 @@ class MatrixAndPolicyTests(unittest.TestCase):
     def test_matrix_limit_is_platform_not_current_configuration(self):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "output"
-            rows = [{"yaml":"8.1.3","triplet":"x64-windows","package":f"ffmpeg[feature-{i}]"}
+            rows = [{"id":str(i),"yaml":"8.1.3","triplet":"x64-windows","package":f"ffmpeg[feature-{i}]"}
                     for i in range(17)]
-            write_github_output({"jobs": rows}, dest)
+            write_github_output({"jobs":[row["id"] for row in rows],"required":rows}, dest)
             self.assertEqual(rows, json.loads(dest.read_text().splitlines()[0].split("=",1)[1]))
             dest.unlink()
             for invalid in ([dict(rows[0])]*2,
                             [dict(rows[0], yaml="9.1"), rows[1]],
-                            [dict(rows[0], package=f"ffmpeg[feature-{i}]") for i in range(257)]):
+                            [dict(rows[0],id=str(i),package=f"ffmpeg[feature-{i}]") for i in range(257)]):
                 with self.assertRaises(ValueError):
-                    write_github_output({"jobs": invalid}, dest)
+                    write_github_output({"jobs":[row["id"] for row in invalid],"required":invalid}, dest)
                 self.assertFalse(dest.exists())
 
     def test_blocked_targets_fail_planning(self):
@@ -67,7 +67,7 @@ class MatrixAndPolicyTests(unittest.TestCase):
             scan.write_text('{"schema":3,"jobs":[]}', encoding="utf-8")
             with mock.patch("ffbuild.planner.plan_builds", return_value={
                 "jobs": [{"id": "works"}], "matrix": [{"id": "works"}],
-                "versions": [], "blocked": [{"yaml": "bad", "errors": ["license"]}]
+                "blocked": [{"yaml": "bad", "errors": ["license"]}]
             }):
                 with self.assertRaisesRegex(ValueError, "Unsupported FFmpeg target"):
                     main(["plan", "--recipe-file", str(scan),
@@ -142,68 +142,53 @@ class ReleaseRecoveryTests(unittest.TestCase):
         return {"name": path.name, "size": path.stat().st_size,
                 "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()}
 
-    def test_partial_asset_upload_is_recovered_without_overwriting(self):
+    def test_interrupted_owned_draft_resumes_without_overwriting(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            a = root / "a.zip"
-            b = root / "b.zip"
+            root=Path(tmp)
+            a,b=root/"a.zip",root/"b.zip"
             a.write_bytes(b"a")
             b.write_bytes(b"b")
-            storage: dict[str, dict] = {}
-            state = {"created": False, "lost_once": False}
-            calls: list[tuple[str, ...]] = []
+            tag,commit,batch="ffmpeg-8.1.3-261205","a"*40,"b"*64
+            draft={"id":42,"tag_name":tag,"draft":True,"prerelease":False,
+                   "target_commitish":commit,"body":publication._staging_marker(batch)}
+            storage={a.name:dict(self._asset(a),browser_download_url="https://example.com/a.zip")}
+            def upload(_,file):
+                self.assertNotIn(file.name,storage)
+                storage[file.name]=dict(self._asset(file),browser_download_url="https://example.com/"+file.name)
+            public=dict(draft,draft=False)
+            with mock.patch.object(github,"release_by_tag",return_value=draft), \
+                 mock.patch.object(github,"release_by_id",side_effect=[draft,public]), \
+                 mock.patch.object(github,"release_asset_list",side_effect=lambda _:dict(storage)), \
+                 mock.patch.object(publication,"_create_draft") as create, \
+                 mock.patch.object(github,"upload_release_asset",side_effect=upload) as put, \
+                 mock.patch.object(publication,"_publish_draft") as finish:
+                urls=publication._release_assets(tag,[a,b],upstream_version="8.1.3",
+                                                target_commitish=commit,batch=batch)
+                self.assertEqual({a.name,b.name},set(urls))
+                put.assert_called_once_with(42,b)
+                finish.assert_called_once()
+                create.assert_not_called()
 
-            def run(*args, **kwargs):
-                calls.append(args)
-                if args[:3] == ("gh", "release", "create"):
-                    state["created"] = True
-                elif args[:3] == ("gh", "release", "upload"):
-                    file = Path(args[4])
-                    if file.name in storage:
-                        raise AssertionError("Attempted to overwrite existing Release archive")
-                    storage[file.name] = self._asset(file)
-                    if not state["lost_once"]:
-                        state["lost_once"] = True
-                        raise RuntimeError("network response lost after successful upload")
-                return SimpleNamespace(returncode=0)
-
-            def read_release(tag):
-                return {"id": 42} if state["created"] else None
-
-            with mock.patch.object(publication, "_run", side_effect=run), \
-                 mock.patch.object(publication, "_release_api",
-                                   side_effect=read_release), \
-                 mock.patch.object(publication, "_release_asset_list",
-                                   side_effect=lambda _: dict(storage)):
-                with self.assertRaisesRegex(RuntimeError, "network response lost"):
-                    publication._release_assets("ffmpeg-8.1.3", [a, b],
-                                                upstream_version="8.1.3")
-                publication._release_assets("ffmpeg-8.1.3", [a, b],
-                                            upstream_version="8.1.3")
-                publication._release_assets("ffmpeg-8.1.3", [a, b],
-                                            upstream_version="8.1.3")
-            self.assertEqual({"a.zip", "b.zip"}, set(storage))
-            self.assertEqual(1, sum(c[:3] == ("gh", "release", "create")
-                                    for c in calls))
-            self.assertEqual(2, sum(c[:3] == ("gh", "release", "upload")
-                                    for c in calls))
-
-    def test_existing_different_asset_is_never_clobbered(self):
+    def test_public_release_never_accepts_missing_or_different_assets(self):
         with tempfile.TemporaryDirectory() as tmp:
-            file = Path(tmp) / "a.zip"
+            file=Path(tmp)/"a.zip"
             file.write_bytes(b"local")
-            with mock.patch.object(publication, "_release_api",
-                                   return_value={"id": 42}), \
-                 mock.patch.object(publication, "_release_asset_list",
-                                   return_value={
-                                       "a.zip": {"name": "a.zip", "size": 5,
-                                                 "digest": "sha256:" + "0" * 64}
-                                   }), mock.patch.object(publication, "_run") as run:
-                with self.assertRaisesRegex(ValueError, "content differs"):
-                    publication._release_assets("ffmpeg-8.1.3", [file],
-                                                upstream_version="8.1.3")
-                run.assert_not_called()
-
+            tag="ffmpeg-8.1.3-261205"
+            public={"id":42,"tag_name":tag,"draft":False,"prerelease":False}
+            for listing,error in (({},"different assets"),
+                                  ({file.name:dict(self._asset(file),digest="sha256:"+"0"*64)},
+                                   "content differs")):
+                with self.subTest(error=error), \
+                     mock.patch.object(github,"release_by_tag",return_value=public), \
+                     mock.patch.object(github,"release_by_id",return_value=public), \
+                     mock.patch.object(github,"release_asset_list",return_value=listing), \
+                     mock.patch.object(github,"upload_release_asset") as upload, \
+                     mock.patch.object(publication,"_publish_draft") as finish, \
+                     mock.patch.object(publication,"_run") as run:
+                    with self.assertRaisesRegex(ValueError,error):
+                        publication._release_assets(tag,[file],upstream_version="8.1.3")
+                    for action in (upload,finish,run):
+                        action.assert_not_called()
 
 
 class CurrentAssetContract(unittest.TestCase):
@@ -216,16 +201,16 @@ class CurrentAssetContract(unittest.TestCase):
                                          "digest":"sha256:"+hashlib.sha256(b"fixture").hexdigest()}}}
             remote = {file.name: {"size":7, "digest":record["assets"]["binary"]["digest"]}}
             draft = {"id":42, "draft":True, "tag_name":"ffmpeg-8.1.3-261202", "prerelease":False}
-            with mock.patch.object(publication,"_release_api",return_value=None), \
+            with mock.patch.object(github,"release_by_tag",return_value=None), \
                  mock.patch.object(publication,"_create_draft",return_value=draft), \
-                 mock.patch.object(publication,"_release_asset_list",side_effect=[{},remote]), \
-                 mock.patch.object(publication,"_upload_release_asset"), \
+                 mock.patch.object(github,"release_asset_list",side_effect=[{},remote]), \
+                 mock.patch.object(github,"upload_release_asset"), \
                  mock.patch.object(publication,"_discard_staging") as discard, \
                  mock.patch.object(publication,"_publish_draft") as publish:
                 write_tag = mock.Mock()
                 with self.assertRaisesRegex(ValueError,"Invalid asset download URL"):
                     publication._release_assets(draft["tag_name"],[file],upstream_version="8.1.3",
-                        strict_batch=True,records=[record],target_commitish="a"*40,batch="b"*64,
+                        records=[record],target_commitish="a"*40,batch="b"*64,
                         write_tag=write_tag)
                 write_tag.assert_not_called()
                 publish.assert_not_called()
@@ -245,25 +230,25 @@ class CurrentAssetContract(unittest.TestCase):
                     "assets":{"binary":{"file":file.name,"size":7,"digest":digest}}}
             draft={"id":1,"draft":True,"tag_name":"test","prerelease":False}
             public=dict(draft,draft=False)
-            with mock.patch.object(publication,"_release_api",return_value=draft), \
-                 mock.patch.object(publication,"_release_by_id",side_effect=[draft,public]), \
-                 mock.patch.object(publication,"_release_asset_list",side_effect=[item,item,item]), \
+            with mock.patch.object(github,"release_by_tag",return_value=draft), \
+                 mock.patch.object(github,"release_by_id",side_effect=[draft,public]), \
+                 mock.patch.object(github,"release_asset_list",side_effect=[item,item,item]), \
                  mock.patch.object(publication,"_publish_draft") as publish, \
                  mock.patch.object(publication,"_reconcile_latest_release") as latest, \
                  mock.patch.object(publication,"file_sha256",side_effect=AssertionError("repeated local hash")):
                 self.assertEqual({file.name:item[file.name]["browser_download_url"]},
-                    publication._release_assets("test",[file],upstream_version="8.1.3",strict_batch=True,records=[record]))
+                    publication._release_assets("test",[file],upstream_version="8.1.3",records=[record]))
                 latest.assert_called_once_with("test", snapshot=False)
                 self.assertIn("[Download (7 B)](https://example.com/fixture.zip)", publish.call_args.kwargs["notes"])
             changed={file.name:dict(item[file.name],digest="sha256:"+"b"*64)}
-            with mock.patch.object(publication,"_release_api",return_value=draft), \
-                 mock.patch.object(publication,"_release_by_id",side_effect=[draft,public]), \
-                 mock.patch.object(publication,"_release_asset_list",side_effect=[item,item,changed]), \
+            with mock.patch.object(github,"release_by_tag",return_value=draft), \
+                 mock.patch.object(github,"release_by_id",side_effect=[draft,public]), \
+                 mock.patch.object(github,"release_asset_list",side_effect=[item,item,changed]), \
                  mock.patch.object(publication,"_publish_draft"), \
                  mock.patch.object(publication,"_reconcile_latest_release") as latest, \
                  mock.patch.object(publication,"file_sha256",side_effect=AssertionError("repeated local hash")):
                 with self.assertRaisesRegex(ValueError,"content differs"):
-                    publication._release_assets("test",[file],upstream_version="8.1.3",strict_batch=True,records=[record])
+                    publication._release_assets("test",[file],upstream_version="8.1.3",records=[record])
                 latest.assert_not_called()
 
     def test_missing_or_malformed_remote_digest_never_downloads(self):

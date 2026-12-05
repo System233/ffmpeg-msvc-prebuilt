@@ -2,11 +2,9 @@
 from __future__ import annotations
 
 import unittest
-from pathlib import Path
 
 import yaml
 
-from ffbuild.targets import build_requests
 from ffbuild.versions import ROOT
 
 

@@ -7,9 +7,11 @@ from the verified plan, and the resulting YAML is written for the data branch.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 import hashlib
 import json
-import re
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,7 +21,8 @@ import yaml
 from .symbols import verify_symbols, verify_debug_layout
 from .targets import require_recipe_target
 from .identity import is_lts, variant_name, archive_names, planned_metadata, file_sha256, audit_name, metadata_name
-from .compliance import PACKAGE_FORMAT_VERSION, compliance_files, PUBLIC_COPYRIGHT, PUBLIC_SPDX, verify_system_archive_members
+from .identity import PACKAGE_FORMAT_VERSION
+from .compliance import compliance_files, PUBLIC_COPYRIGHT, PUBLIC_SPDX, verify_system_archive_members
 
 
 def _read_control(package: Path) -> tuple[str, int, set[str], set[str]]:
@@ -63,6 +66,7 @@ def _files(package: Path, linkage: str, *, kind: str = "binary",
     paths: dict[str, Path] = {}
     if kind not in ("binary", "debug") or (kind == "debug" and linkage != "shared"):
         raise ValueError("Invalid new distribution asset kind")
+    folders: tuple[str,...]
     if kind == "binary":
         for name in ("ffmpeg.exe", "ffprobe.exe", "ffplay.exe"):
             for folder in (f"tools/{port}", "bin"):
@@ -124,7 +128,7 @@ def _archive(target: Path, paths: dict[str, Path], copyright_file: Path,
     return {"file": target.name, "size": target.stat().st_size, "digest": "sha256:" + digest}
 
 
-def package_job(package: Path, job: dict, output: Path,
+def package_job(package: Path, job: Mapping[str, Any], output: Path,
                 *, installed_root: Path | None = None,
                 source_tree: Path | None = None) -> Path:
     """Validate an already-built vcpkg package against its planned feature set."""

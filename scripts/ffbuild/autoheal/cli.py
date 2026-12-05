@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 from pathlib import Path
 from ..identity import file_sha256
@@ -112,7 +111,7 @@ def main(argv: list[str] | None = None) -> None:
         from ..versions import ROOT
         print("Verified PR files:", check_pr({args.yaml:False}, args.base, args.head, ROOT))
     elif args.action in ("merge","refresh-audit","refresh"):
-        from . import delivery, refresh, series, audit
+        from . import delivery, refresh, audit
         if args.action=="merge":
             if not args.check and not args.expected:
                 raise ValueError("Remote update requires a read-only gate identity")
@@ -134,7 +133,7 @@ def main(argv: list[str] | None = None) -> None:
     else:
         from ..versions import ROOT
         from .. import github
-        from . import audit, series
+        from . import audit
         from .workspace import bind_collection, prepare_collected
         if args.action=="prepare":
             outputs=prepare_collected(args.collection,args.collection_sha256)

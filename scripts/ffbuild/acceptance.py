@@ -1,6 +1,9 @@
 """Compact evidence of a completed native worker, separate from its ZIP payload."""
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 import json
 import os
 import re
@@ -11,7 +14,6 @@ from .identity import commit_sha, file_sha256, distribution_names, METADATA_SUFF
 from .targets import require_recipe_target
 from .planner import planned_row
 from .recipe import digest
-from .targets import BuildTarget
 
 
 class ArtifactBinding(TypedDict):
@@ -19,7 +21,7 @@ class ArtifactBinding(TypedDict):
     digest: str
 
 
-class WorkerAcceptance(TypedDict):
+class WorkerBinding(TypedDict):
     schema: int
     run_id: int
     attempt: int
@@ -29,6 +31,9 @@ class WorkerAcceptance(TypedDict):
     target: str
     variant: str
     artifact: ArtifactBinding
+
+
+class WorkerAcceptance(WorkerBinding):
     files: dict[str, str]
     reports: dict[str, dict]
 
@@ -56,14 +61,14 @@ def artifact_identity(artifact: dict) -> ArtifactBinding:
     return {"id": identifier, "digest": value}
 
 
-def target_identity(row: BuildTarget) -> str:
+def target_identity(row: Mapping[str, Any]) -> str:
     """Full recipe, source and target identity, independent of run/date."""
     require_recipe_target(row)
     # ID is derived from the target; date describes this particular build.
     return digest({field: value for field,value in row.items() if field not in ("id","release_date")})
 
 
-def payload_hashes(folder: Path) -> dict:
+def payload_hashes(folder: Path) -> dict[str,str]:
     result = {}
     for path in folder.iterdir():
         if (not path.is_file() or path.is_symlink() or
@@ -75,7 +80,7 @@ def payload_hashes(folder: Path) -> dict:
     return result
 
 
-def read_report(path: Path, suite: str, row: dict) -> dict:
+def read_report(path: Path, suite: str, row: Mapping[str, Any]) -> dict:
     from .sdk_validation import assert_report
     if not path.is_file() or path.is_symlink() or path.stat().st_size > 128 * 1024:
         raise ValueError("Missing or oversized SDK validation report: " + suite)
@@ -90,7 +95,7 @@ SDK_REPORT_FILES = {
 }
 
 
-def required_reports(row: BuildTarget) -> tuple[str, ...]:
+def required_reports(row: Mapping[str, Any]) -> tuple[str, ...]:
     """Published targets require public SDK evidence; static also needs installed SDK."""
     if row["linkage"] == "shared":
         return ("verify-sdk",)
@@ -99,9 +104,9 @@ def required_reports(row: BuildTarget) -> tuple[str, ...]:
     raise ValueError("Invalid SDK linkage")
 
 
-def worker_binding(plan_file: Path, row: BuildTarget, *,
+def worker_binding(plan_file: Path, row: Mapping[str, Any], *,
                    run_id: int, attempt: int, plan_attempt: int,
-                   repository_commit: str, artifact: dict) -> dict:
+                   repository_commit: str, artifact: dict) -> WorkerBinding:
     """One canonical record binding for both producers and verifiers."""
     if (any(type(v) is not int for v in (run_id,attempt,plan_attempt))
             or not 1 <= plan_attempt <= attempt or run_id <= 0):
@@ -112,7 +117,7 @@ def worker_binding(plan_file: Path, row: BuildTarget, *,
             "variant": row["id"], "artifact": artifact_identity(artifact)}
 
 
-def record_worker(plan_file: Path, row: dict, folder: Path, *,
+def record_worker(plan_file: Path, row: Mapping[str, Any], folder: Path, *,
                   run_id: int, attempt: int, repository_commit: str,
                   plan_attempt: int, artifact: dict, reports: dict[str, Path]) -> WorkerAcceptance:
     plan = json.loads(plan_file.read_text(encoding="utf-8"))
@@ -135,7 +140,7 @@ def record_worker(plan_file: Path, row: dict, folder: Path, *,
             "reports": {suite: read_report(path, suite, planned) for suite,path in reports.items()}}
 
 
-def verify_record(record: dict, *, row: dict, plan_file: Path,
+def verify_record(record: dict, *, row: Mapping[str, Any], plan_file: Path,
                   run_id: int, attempt: int, plan_attempt: int,
                   repository_commit: str, artifact: dict) -> None:
     expected = worker_binding(plan_file,row,run_id=run_id,attempt=attempt,
@@ -158,7 +163,7 @@ def verify_record(record: dict, *, row: dict, plan_file: Path,
         raise ValueError("Worker evidence lacks distribution integrity")
 
 
-def verify_payload(record: dict, folder: Path) -> None:
+def verify_payload(record: Mapping[str, Any], folder: Path) -> None:
     if payload_hashes(folder) != record["files"]:
         raise ValueError("Distribution payload differs from completed worker evidence")
 

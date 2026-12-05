@@ -5,20 +5,18 @@ import hashlib
 import json
 import os
 import subprocess
-import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch, Mock
+from ffbuild import github
+from unittest.mock import patch
 
 import yaml
 
 from ffbuild import catalog, publication, updates, run_artifacts
-from ffbuild import github
-from ffbuild.autoheal import collect
 from ffbuild.autoheal.scope import check_pr
-from ffbuild.identity import archive_name, variant_name, record_release_tag
+from ffbuild.identity import archive_name, record_release_tag
 from ffbuild.targets import build_requests
 from ffbuild.planner import plan_builds, plan_file
 from ffbuild.state import PublishedState
@@ -104,18 +102,15 @@ class CatalogLifecycle(unittest.TestCase):
         before=(self.root/"master/2026.json").read_bytes()
         remote={"ffmpeg-master-261120"+s:{"id":i,"tag_name":"ffmpeg-master-261120"+s,"draft":False,"prerelease":True} for i,s in enumerate(("","R2","R9","R10"),1)}
         deleted=[]
-        def delete(*args,**kwargs):
-            self.assertEqual(("gh","api"),args[:2])
-            self.assertEqual(("--method","DELETE"),args[-2:])
-            self.assertIn("/releases/",args[2])
-            tag=next(t for t,r in remote.items() if str(r["id"]) == args[2].rsplit("/",1)[1])
+        def delete(release_id):
+            tag=next(t for t,r in remote.items() if r["id"] == release_id)
             deleted.append(tag)
             remote.pop(tag)
-        with patch.dict(os.environ,{"GITHUB_REPOSITORY":REPO}),patch.object(retention_policy,"datetime",clock),patch.object(publication,"_release_api",side_effect=lambda t:remote.get(t)),patch.object(publication,"_run",side_effect=RuntimeError("HTTP 403")):
+        with patch.dict(os.environ,{"GITHUB_REPOSITORY":REPO}),patch.object(retention_policy,"datetime",clock),patch.object(github,"release_by_tag",side_effect=lambda t:remote.get(t)),patch.object(github,"delete_release",side_effect=RuntimeError("HTTP 403")):
             with self.assertRaisesRegex(RuntimeError,"403"):
                 retention_policy.apply_remote_retention(self.root)
         self.assertEqual(before,(self.root/"master/2026.json").read_bytes())
-        with patch.dict(os.environ,{"GITHUB_REPOSITORY":REPO}),patch.object(retention_policy,"datetime",clock),patch.object(publication,"_release_api",side_effect=lambda t:remote.get(t)),patch.object(publication,"_run",side_effect=delete):
+        with patch.dict(os.environ,{"GITHUB_REPOSITORY":REPO}),patch.object(retention_policy,"datetime",clock),patch.object(github,"release_by_tag",side_effect=lambda t:remote.get(t)),patch.object(github,"delete_release",side_effect=delete):
             self.assertEqual((1,3),retention_policy.apply_remote_retention(self.root))
             self.assertEqual((1,0),retention_policy.apply_remote_retention(self.root))
         self.assertEqual({"ffmpeg-master-261120","ffmpeg-master-261120R2","ffmpeg-master-261120R9"},set(deleted))
@@ -141,7 +136,7 @@ class CatalogLifecycle(unittest.TestCase):
         # Current CI may be narrowed after the original release. Recovery
         # still needs the original matrix in the verified source commit.
         with patch.dict(os.environ,{"GITHUB_REF":"refs/heads/main","GITHUB_REPOSITORY":REPO,
-                                    "TRIPLETS":"x64-windows","LICENSES":"lgpl","LINKAGES":"shared"}),patch("ffbuild.release_trigger.git",side_effect=fake_git),patch("ffbuild.publication.subprocess.run"),patch.object(publication,"_release_api",return_value={"id":1,"tag_name":tag,"draft":False,"prerelease":False}),patch.object(publication,"_release_asset_list",return_value=assets),patch.object(publication,"_push_data") as push,patch.object(publication,"_release_assets") as publish:
+                                    "TRIPLETS":"x64-windows","LICENSES":"lgpl","LINKAGES":"shared"}),patch("ffbuild.publication.git_text",side_effect=lambda _,*args:fake_git(*args)),patch("ffbuild.publication.subprocess.run"),patch.object(github,"release_by_tag",return_value={"id":1,"tag_name":tag,"draft":False,"prerelease":False}),patch.object(github,"release_asset_list",return_value=assets),patch.object(publication,"_push_data") as push,patch.object(publication,"_release_assets") as publish:
             key=next(iter(assets))
             saved=assets[key]["digest"]
             assets[key]["digest"]="sha256:"+"0"*64
@@ -287,7 +282,7 @@ class RetryLifecycle(unittest.TestCase):
                     destination=artifact, overlays=overlay_identity())
                 requests[version] = plan
                 write_json(artifact / "versions" / version / "ffbuild-plan.json", plan)
-                for index, row in enumerate(plan["jobs"]):
+                for index, row in enumerate(plan["required"]):
                     # Retry one worker, keeping earlier successful siblings.
                     attempt = 2 if index == 0 and version == "8.1.3" else 1
                     from native_fixture import successful_worker, sdk_report_fixture, distribution_names
@@ -335,7 +330,7 @@ class RetryLifecycle(unittest.TestCase):
                 from ffbuild.worker_reuse import collect_release
                 collect_release(1, root/"collected", root/"plan.json", "8.1.3")
                 self.assertEqual(requests["8.1.3"],json.loads((root/"plan.json").read_text()))
-                self.assertEqual({name for r in plan["jobs"] for name in distribution_names(r)},
+                self.assertEqual({name for r in plan["required"] for name in distribution_names(r)},
                                  {f.name for f in (root/"collected").iterdir()})
                 # New global Plan invalidates the previous generation.
                 history.append((3,{},[{"name":"plan","conclusion":"success","started_at":started}]))
@@ -398,7 +393,7 @@ class ScannerLifecycle(unittest.TestCase):
             def fake_git(*args):
                 return subprocess.CompletedProcess([],0,SHA if args[0]=="rev-parse" else SHA+"\t"+args[-1],"")
             result=subprocess.CompletedProcess([],0,"exists","")
-            with patch.dict(os.environ,{"GH_TOKEN":"mock","GITHUB_REPOSITORY":REPO}),patch.object(updates,"ROOT",root),patch.object(updates,"_git",side_effect=fake_git),patch.object(updates.subprocess,"run",return_value=result),patch.object(github,"api",return_value=[]),patch.object(updates,"_recover_proposal",side_effect=[ValueError("untrusted orphan"),{"9.1.1":{"extends":"9.1"}}]) as recover,patch.object(updates,"_create_proposal") as create,patch("ffbuild.github.ensure_label",return_value="version:9.1.1"):
+            with patch.dict(os.environ,{"GH_TOKEN":"mock","GITHUB_REPOSITORY":REPO}),patch.object(updates,"ROOT",root),patch.object(updates,"git_text",side_effect=lambda _,*args:fake_git(*args).stdout),patch.object(updates.subprocess,"run",return_value=result),patch.object(github,"api",return_value=[]),patch.object(updates,"_recover_proposal",side_effect=[ValueError("untrusted orphan"),{"9.1.1":{"extends":"9.1"}}]) as recover,patch.object(updates,"_create_proposal") as create,patch("ffbuild.github.ensure_label",return_value="version:9.1.1"):
                 from contextlib import redirect_stdout
                 from io import StringIO
                 with redirect_stdout(StringIO()) as stdout, self.assertRaisesRegex(ValueError,"untrusted orphan"):

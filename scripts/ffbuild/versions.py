@@ -56,7 +56,7 @@ def latest_per_family(items: list[str]) -> list[str]:
 def maintained_versions(items: list[str]) -> list[str]:
     """Latest release in every major, plus latest release of every LTS line."""
     from .identity import is_lts
-    latest = {}
+    latest: dict[int,tuple[tuple[int,...],str]] = {}
     for version in items:
         if not RELEASE_VERSION.fullmatch(version):
             continue

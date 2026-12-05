@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -36,7 +35,6 @@ class PlannerTests(unittest.TestCase):
     def test_custom_vcpkg_targets_are_not_collapsed_by_license(self):
         from ffbuild.cli import main
         from ffbuild.targets import build_requests
-        from ffbuild.identity import variant_name
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -51,7 +49,7 @@ class PlannerTests(unittest.TestCase):
             output = root / "plan.json"
             main(["plan", "--recipe-file", str(abi_file),
                   "--state-dir", str(root / "data"), "--output", str(output)])
-            jobs = json.loads(output.read_text(encoding="utf-8"))["jobs"]
+            jobs = json.loads(output.read_text(encoding="utf-8"))["required"]
             self.assertEqual(2, len(jobs))
             self.assertEqual({("lgpl", "static")},
                              {(j["license"], j["linkage"]) for j in jobs})
@@ -59,7 +57,7 @@ class PlannerTests(unittest.TestCase):
             self.assertEqual(2, len({j["id"] for j in jobs}))
 
     def test_native_identity_kept(self):
-        job = plan(version="8.1.3", targets=LGPL_STATIC, state=EmptyState())["jobs"][0]
+        job = plan(version="8.1.3", targets=LGPL_STATIC, state=EmptyState())["required"][0]
         self.assertNotIn("revision", job)
         self.assertEqual(f"ffmpeg-8.1.3_x64-windows-static-lgpl-r{job['recipe_hash'][:12]}", job["id"])
         self.assertEqual("ffmpeg[all-lgpl,static]", job["package"])
@@ -77,8 +75,8 @@ class PlannerTests(unittest.TestCase):
     def test_full_matrix_is_16_distinct_variants(self):
         result = plan(version="8.1.3", state=EmptyState())
         self.assertEqual(16, len(result["jobs"]))
-        self.assertEqual(16, len({job["id"] for job in result["jobs"]}))
-        self.assertTrue(all(job["package"].startswith("ffmpeg[") for job in result["jobs"]))
+        self.assertEqual(16, len(set(result["jobs"])))
+        self.assertTrue(all(job["package"].startswith("ffmpeg[") for job in result["required"]))
 
     def test_config_inheritance(self):
         self.assertIn("ffmpeg/8.1.yaml", spec_files("8.1.3"))
@@ -94,8 +92,8 @@ class PlannerTests(unittest.TestCase):
         result = plan(version="master", snapshot=snapshot, state=EmptyState(),
                       targets=LGPL_STATIC, force=True)
         self.assertEqual(1, len(result["jobs"]))
-        self.assertEqual(snapshot["ref"].removeprefix("n"), result["jobs"][0]["version"])
-        self.assertEqual(snapshot["commit"], result["jobs"][0]["source_pin"]["ref"])
+        self.assertEqual(snapshot["ref"].removeprefix("n"), result["required"][0]["version"])
+        self.assertEqual(snapshot["commit"], result["required"][0]["source_pin"]["ref"])
 
     def test_github_output_is_single_line_json(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -107,7 +105,7 @@ class PlannerTests(unittest.TestCase):
             lines = dest.read_text(encoding="utf-8").splitlines()
             self.assertEqual(2, len(lines))
             self.assertEqual("publication_required=true", lines[1])
-            self.assertEqual(result["jobs"], json.loads(lines[0][len("matrix="):]))
+            self.assertEqual(result["required"], json.loads(lines[0][len("matrix="):]))
             self.assertFalse(any(line.startswith("auto_heal_") for line in lines))
 
 
@@ -118,7 +116,7 @@ class LocalPlanTests(unittest.TestCase):
             root = Path(temp)
             scan_file = root / "scan.json"
             scan_file.write_text('{"schema":3,"jobs":[]}', encoding="utf-8")
-            data = {"jobs": [], "matrix": [], "blocked": [], "versions": []}
+            data = {"jobs": [], "required": [], "reuse": [], "blocked": []}
             with mock.patch("ffbuild.planner.plan_builds", return_value=data) as planned:
                 main(["plan", "--force", "--recipe-file", str(scan_file),
                       "--output", str(root / "plan.json")])
@@ -134,7 +132,7 @@ class UpdateTests(unittest.TestCase):
             with mock.patch.object(updates.subprocess, "run") as execute:
                 execute.side_effect = [
                     mock.Mock(returncode=0),  # gh auth setup-git
-                    mock.Mock(returncode=0, stdout="main\n"),  # current branch
+                    mock.Mock(returncode=0, stdout=b"main\n"),  # current branch
                     mock.Mock(returncode=2, stdout=""),  # absent upstream tag
                 ]
                 from contextlib import redirect_stdout
@@ -338,7 +336,7 @@ class PackageCliTests(unittest.TestCase):
     def test_package_cli_rejects_unplanned_feature_changes(self):
         from ffbuild.package import package_job
 
-        job = plan(version="8.1.3", targets=LGPL_STATIC, state=EmptyState())["jobs"][0]
+        job = plan(version="8.1.3", targets=LGPL_STATIC, state=EmptyState())["required"][0]
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "CONTROL").write_text(

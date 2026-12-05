@@ -1,6 +1,5 @@
 """Independent batch audit is bound to exact projected commits and real Git objects."""
 import json
-import os
 import subprocess
 import unittest
 from pathlib import Path
@@ -8,7 +7,7 @@ from ffbuild.process import git_text
 from ffbuild.identity import file_sha256
 from unittest.mock import patch, Mock
 
-from ffbuild.autoheal import audit, build, delivery, projection, series
+from ffbuild.autoheal import audit, build, delivery, series
 import test_autoheal_projection as fixture
 from test_autoheal_projection import REPO
 

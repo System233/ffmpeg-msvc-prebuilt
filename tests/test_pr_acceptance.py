@@ -1,14 +1,13 @@
 """The complete PR matrix is verified independently of the scheduled subset."""
 import json
-import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch, Mock
+from unittest.mock import patch
 
 from ffbuild import acceptance, pr_acceptance, worker_reuse
-from ffbuild.planner import plan_builds
+from ffbuild.planner import plan_builds, scheduled_rows, reuse_rows
 from ffbuild.recipe import overlay_identity, rows_for
 from ffbuild.recipe_plan import workflow_plan
 from ffbuild.state import PublishedState
@@ -82,9 +81,6 @@ class IncrementalPR(unittest.TestCase):
             forged=copy.deepcopy(plan)
             original=forged["required"][0]
             original[field]=value
-            for entry in forged["reuse"]:
-                if entry["job"]["id"]==original["id"]:
-                    entry["job"][field]=value
             with self.subTest(field=field), self.assertRaisesRegex(ValueError,"independently derived"):
                 self.verify(forged)
 
@@ -309,14 +305,14 @@ class IncrementalPR(unittest.TestCase):
 
     def test_only_missing_target_is_executed_and_others_are_rechecked(self):
         plan=plan_builds({"schema":3,"jobs":self.rows},state=self.state,validation=True)
-        missing=plan["jobs"][0]
+        missing=scheduled_rows(plan)[0]
         evidence={}
-        for row in plan["jobs"][1:]:
+        for row in scheduled_rows(plan)[1:]:
             key=acceptance.target_identity(row)
             evidence[key]={"record":{"target":key,"variant":row["id"],"run_id":50},
                            "release_date":row["release_date"]}
         worker_reuse.apply_reuse(plan,evidence)
-        self.assertEqual([missing],plan["jobs"])
+        self.assertEqual([missing["id"]],plan["jobs"])
         self.assertEqual(15,len(plan["reuse"]))
         job=successful_worker(missing)
         listing=[{"name":missing["id"]+"-a1","created_at":"2026-12-04T02:00:00Z"}]
@@ -324,7 +320,7 @@ class IncrementalPR(unittest.TestCase):
              patch.object(pr_acceptance,"verify_reuse") as reused:
             self.verify(plan,[(1,{},[job])],listing)
             proof.assert_called_once()
-            reused.assert_called_once_with(plan["reuse"],pr_number=42)
+            reused.assert_called_once_with(reuse_rows(plan),pr_number=42)
             with self.assertRaisesRegex(ValueError,"not successful"):
                 self.verify(plan,[(1,{},[dict(job,conclusion="failure")])],listing)
 
@@ -341,7 +337,7 @@ class IncrementalPR(unittest.TestCase):
                 row["recipe_hash"]="f"*64
         register_release(self.root/"data",published)
         plan=plan_builds({"schema":3,"jobs":self.rows},state=self.state,validation=True)
-        self.assertEqual([fresh],plan["jobs"])
+        self.assertEqual([fresh["id"]],plan["jobs"])
         self.assertEqual(15,len(plan["reuse"]))
         plan["request"]={"repository_commit":SHA,"plan_attempt":1}
         self.path.write_text(json.dumps(plan),encoding="utf-8")

@@ -15,7 +15,7 @@ def release_message(tag: str, version: str, *, snapshot: bool = False,
     version = normalize_version(version)
     title = f"FFmpeg {version} (MSVC Prebuilt)"
     if snapshot:
-        title = f"FFmpeg Master (MSVC Prebuilt)"
+        title = "FFmpeg Master (MSVC Prebuilt)"
     try:
         _, day = parse_tag(tag)
     except ValueError:

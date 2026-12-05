@@ -1,9 +1,6 @@
 """Real Git projections preserve the Agent's commits and PR ownership."""
-import json
 import subprocess
-import tempfile
 import unittest
-from pathlib import Path
 from ffbuild.autoheal.scope import authorization
 
 import yaml

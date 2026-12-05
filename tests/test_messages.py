@@ -1,8 +1,5 @@
 """Presentation contracts; no remote writes or compiler needed."""
-import os
-import re
 import unittest
-from unittest.mock import patch
 
 from ffbuild.markdown import render_template, TEMPLATE_DIR
 from ffbuild.messages import release_message, proposal_message, repair_title

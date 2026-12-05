@@ -1,5 +1,4 @@
 """Differential archives, native PDB identity, and consumer SDK layout."""
-import hashlib
 import shutil
 from cmake_blackbox_fixture import run as run_command
 import tempfile
@@ -7,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from ffbuild import catalog
-from ffbuild.identity import archive_name, variant_name
+from ffbuild.identity import archive_name
 from ffbuild.state import PublishedState
 from ffbuild.symbols import pe_identity, pdb_identity, verify_symbols, verify_debug_layout
 from ffbuild.sdk_validation import (_assert_selection, _CORE_MODULES, _sdk_modules,

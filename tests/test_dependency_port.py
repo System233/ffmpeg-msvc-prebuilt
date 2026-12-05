@@ -6,7 +6,6 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from ffbuild.deps import dependency_profile, generate_dependency_port, maximal_profiles
 from ffbuild.targets import Target, load_targets

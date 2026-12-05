@@ -1,7 +1,6 @@
 """Historical vcpkg ABI and selective validation regression contracts."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import tempfile
@@ -165,7 +164,7 @@ class DynamicCIConfiguration(unittest.TestCase):
             state.find_build.side_effect=AssertionError("No catalog read during force")
             state.latest_release.side_effect=AssertionError("No catalog read during force")
             plan=plan_builds({"schema":3,"jobs":rows},state=state,force=True)
-            self.assertEqual(rows,plan["jobs"])
+            self.assertEqual([row["id"] for row in rows],plan["jobs"])
             state.find_build.assert_not_called()
             state.latest_release.assert_not_called()
 
@@ -218,7 +217,7 @@ class ManualValidationScope(unittest.TestCase):
         env.update(GITHUB_REPOSITORY="test/repo",GITHUB_WORKFLOW_REF="test/repo/.github/workflows/build-release.yml@refs/heads/main")
         payload = {"inputs": {"yaml": "8.1.3", "dry_run": "true",
                               "target_arch": "arm-windows", "target_license": "gpl"}}
-        with patch.object(release_trigger, "git", return_value=sha), \
+        with patch.object(release_trigger, "git_text", return_value=sha), \
                 patch.object(release_trigger.subprocess, "run"):
             self.assertEqual("false", release_trigger.build_gate(payload, env)["production"])
             # Explicit branch dispatch validation was enabled independently of cache changes.

@@ -20,7 +20,7 @@ def generate_ports(names: list[str] | None = None, *, output: Path | None = None
     """
     full = names is None
     selected = ([name for name in versions() if has_source(name)]
-                if full else list(dict.fromkeys(names)))
+                if names is None else list(dict.fromkeys(names)))
     if full and master is not None:
         selected.append("master")
     want_deps = include_deps or "deps" in selected
@@ -54,8 +54,11 @@ def generate_ports(names: list[str] | None = None, *, output: Path | None = None
         stage = Path(temporary)
         results = []
         for name in selected:
-            pin = (dict(source_version=master["ref"], ref=master["commit"], sha512=master["sha512"])
-                   if name == "master" else {})
+            pin = {}
+            if name == "master":
+                if master is None:
+                    raise ValueError("Master generation requires a pinned source snapshot")
+                pin = dict(source_version=master["ref"],ref=master["commit"],sha512=master["sha512"])
             results.append(generate_port(name, destination=stage, source_root=source_root(), **pin))
         if want_deps:
             dependency_port = stage / DEPENDENCY_PORT

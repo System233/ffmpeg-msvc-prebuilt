@@ -1,13 +1,16 @@
 """Collect current repair incidents without creating a task ledger or invoking an Agent."""
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 import argparse
-import json
 import shutil
 import subprocess
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from ..process import git_text
 from tempfile import TemporaryDirectory
 
 from .. import github
@@ -15,7 +18,7 @@ from ..identity import commit_sha, version_name, file_sha256
 from .policy import classify
 from .scope import verify_pr_merge
 from ..acceptance import target_identity
-from ..planner import plan_file, plan_files, read_version_plan, require_request_targets
+from ..planner import VersionPlan, plan_file, plan_files, read_version_plan, require_request_targets, scheduled_rows, reuse_rows, require_coverage
 from ..github import automatic_pr
 from ..master import snapshot
 from ..run_artifacts import current_workers, plan_artifact, worker_evidence
@@ -27,7 +30,7 @@ LOOKBACK_DAYS = 7
 LOG_LIMIT = 128 * 1024 * 1024
 
 
-def production_request(run: dict, plan: dict | None) -> dict | None:
+def production_request(run: dict, plan: Mapping[str, Any] | None) -> dict | None:
     """Bind a main-branch production run to its exact plan and source pin."""
     if run.get("head_branch") != "main" or not production_workflow(run) or not plan:
         return None
@@ -40,7 +43,8 @@ def production_request(run: dict, plan: dict | None) -> dict | None:
             return None
         if commit_sha(request["repository_commit"]) != commit_sha(run["head_sha"]):
             return None
-        rows = [*plan["jobs"], *(r["job"] for r in plan.get("reuse", []))]
+        require_coverage(plan)
+        rows = plan["required"]
         if not rows:
             return None
         require_request_targets(request,rows)
@@ -49,7 +53,7 @@ def production_request(run: dict, plan: dict | None) -> dict | None:
         return None
 
 
-def retry_plan_bound_to_run(request: dict, run: dict, generation: int) -> bool:
+def retry_plan_bound_to_run(request: Mapping[str, Any], run: dict, generation: int) -> bool:
     """PR CI checks a merge commit; API run head identifies the PR branch."""
     if request.get("plan_attempt") != generation:
         return False
@@ -63,14 +67,10 @@ def retry_plan_bound_to_run(request: dict, run: dict, generation: int) -> bool:
         return False
 
 
-def _git(*args: str) -> str:
-    return subprocess.check_output(["git", *args], text=True).strip()
-
-
 def discover() -> tuple[list[dict], dict[str, list[dict]], list[tuple[dict, dict]]]:
     """Read recent production runs and the latest CI of every authorized open PR."""
     repo = github.repository()
-    opened = {}
+    opened: dict[str,list[dict]] = {}
     proposals = []
     prs = github.collection(f"repos/{repo}/pulls?state=open&base=main", "pulls")
     for pr in prs:
@@ -90,7 +90,7 @@ def discover() -> tuple[list[dict], dict[str, list[dict]], list[tuple[dict, dict
             proposals.append((matching[0], pr))
     # Do not choose one arbitrarily if multiple open proposals own a version.
     proposals = [(run,pr) for run,pr in proposals
-                 if all(len(opened[v]) == 1 for v in automatic_pr(pr,repo))]
+                 if (scope := automatic_pr(pr,repo)) is not None and all(len(opened[v]) == 1 for v in scope)]
     since = (datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)).date().isoformat()
     runs = []
     for workflow in PRODUCTION_WORKFLOWS:
@@ -113,19 +113,19 @@ def pr_authorized(run: dict, pr: dict, main: str) -> dict[str,bool] | None:
     return automatic_pr(pr, repo)
 
 
-def authorize_pr_plan(run: dict, pr: dict, plan: dict, main: str, authorized: dict[str,bool]) -> bool:
+def authorize_pr_plan(run: dict, pr: dict, plan: Mapping[str, Any], main: str, authorized: dict[str,bool]) -> bool:
     request = plan.get("request") or {}
     if (request.get("pr_base") != main or request.get("production") is not False
             or request.get("pr_head") != pr["head"]["sha"] or request.get("yaml") not in authorized):
         return False
     head = commit_sha(pr["head"]["sha"])
     merge = commit_sha(request["repository_commit"])
-    _git("fetch","--no-tags","origin",head,merge)
+    git_text(None,"fetch","--no-tags","origin",head,merge)
     verify_pr_merge(Path.cwd(),main,head,merge,authorized)
     return True
 
 
-def read_plans(run: dict, *, directory: Path | None = None) -> tuple[int, dict, list, dict[str, dict], list[dict], list[dict]] | None:
+def read_plans(run: dict, *, directory: Path | None = None) -> tuple[int, dict, list, dict[str, VersionPlan], list[dict], list[dict]] | None:
     """Read one root Plan artifact and one attempt history for the entire run."""
     run_id, attempt = int(run["id"]), int(run["run_attempt"])
     repo = github.repository()
@@ -140,7 +140,7 @@ def read_plans(run: dict, *, directory: Path | None = None) -> tuple[int, dict, 
         folder = Path(tmp)
         github.download_artifact(run_id, artifact["name"], folder)
         plans = {}
-        diagnostics = []
+        diagnostics: list[dict] = []
         for file in plan_files(folder):
             try:
                 version = version_name(file.parent.name)
@@ -157,7 +157,7 @@ def read_plans(run: dict, *, directory: Path | None = None) -> tuple[int, dict, 
     return generation, artifact, history, plans, listing, diagnostics
 
 
-def current_targets(version: str, request: dict, scratch: Path) -> dict:
+def current_targets(version: str, request: Mapping[str, Any], scratch: Path) -> dict:
     """Compile the current target matrix without planning or querying state."""
     from ..recipe import VersionRecipe
     from ..versions import has_source, versions
@@ -277,11 +277,11 @@ def observations(run: dict, pr: dict | None, main: str, opened: dict,
                 if set(current) != {target_identity(row) for row in plan["required"]}:
                     continue
             else:
-                if version not in selected or not authorize_pr_plan(run, pr, plan, main, selected):
+                if selected is None or version not in selected or not authorize_pr_plan(run, pr, plan, main, selected):
                     continue
-            workers = current_workers(history, generation, plan["jobs"])
-            reused = {e["job"]["id"]: e for e in plan["reuse"]}
-            reusable_workers = [e for e in plan["reuse"] if "worker" in e]
+            workers = current_workers(history, generation, scheduled_rows(plan))
+            reused = {e["job"]["id"]: e for e in reuse_rows(plan)}
+            reusable_workers = [e for e in reused.values() if "worker" in e]
             reuse_verified = True
             try:
                 verify_reuse(reusable_workers, pr_number=pr["number"] if pr else None)
@@ -327,7 +327,7 @@ def observations(run: dict, pr: dict | None, main: str, opened: dict,
 
 def active_scope(runs: list[dict], main: str, diagnostics: list) -> tuple[bool, set[str]]:
     """Defer only active versions when the current production Plan is known."""
-    blocked = set()
+    blocked: set[str] = set()
     unknown = False
     for run in runs:
         if (run.get("status") == "completed" or run.get("head_branch") != "main"
@@ -351,7 +351,7 @@ def collect(destination: Path, *, state=None) -> dict:
     from ..state import PublishedState
     from ..catalog import write_json
     main = commit_sha(github.api(f"repos/{github.repository()}/git/ref/heads/main")["object"]["sha"])
-    if _git("rev-parse", "HEAD") != main or _git("status", "--porcelain", "--untracked-files=no"):
+    if git_text(None,"rev-parse", "HEAD") != main or git_text(None,"status", "--porcelain", "--untracked-files=no"):
         raise ValueError("Collect requires the exact clean current main checkout")
     if destination.exists() and any(destination.iterdir()):
         raise ValueError("Collect destination must be empty")
@@ -360,12 +360,12 @@ def collect(destination: Path, *, state=None) -> dict:
     runs, opened, proposals = discover()
     seen = set()
     newest_master_pin = None
-    incidents = {}
-    diagnostics = []
+    incidents: dict[tuple[int,str],dict] = {}
+    diagnostics: list[dict] = []
     main_deferred, blocked_versions = active_scope(runs, main, diagnostics)
     sources = ([] if main_deferred else [(run, None) for run in runs if run.get("status") == "completed"]) + proposals
-    accepted = {}
-    recipe_cache = {}
+    accepted: dict[tuple[int,str],list[dict]] = {}
+    recipe_cache: dict[tuple,dict] = {}
     plan_digests = {}
     with TemporaryDirectory(prefix="ffbuild-collect-recipes-") as tmp:
         scratch = Path(tmp)

@@ -8,6 +8,7 @@ cache, dependency graph and install/build lifecycle.
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 import json
 import re
 import shutil
@@ -17,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def executable(env: dict[str, str] | None = None) -> Path:
+def executable(env: Mapping[str, str] | None = None) -> Path:
     env = os.environ if env is None else env
     configured = env.get("FFVCPKG_BIN")
     if configured:
@@ -43,7 +44,7 @@ def executable(env: dict[str, str] | None = None) -> Path:
 EXACT_ABI_TOOLS = "--x-abi-tools-use-exact-versions"
 
 
-def environment(env: dict[str, str] | None = None) -> dict[str, str]:
+def environment(env: Mapping[str, str] | None = None) -> dict[str, str]:
     """Use vcpkg-managed tools consistently in every native build subprocess."""
     result = dict(os.environ if env is None else env)
     from ffbuild.targets import workflow_defaults
@@ -62,7 +63,7 @@ def install_options(value: str) -> list[str]:
     return options
 
 
-def command(arguments: list[str], *, binary: Path | None = None, env: dict[str, str] | None = None) -> list[str]:
+def command(arguments: list[str], *, binary: Path | None = None, env: Mapping[str, str] | None = None) -> list[str]:
     """Forward native arguments with project overlays and historical ABI tool policy."""
     if not arguments:
         raise ValueError("A native vcpkg command is required")

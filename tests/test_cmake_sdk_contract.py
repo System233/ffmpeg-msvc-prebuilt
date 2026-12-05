@@ -1,11 +1,10 @@
 """Additional black-box package discovery, historical module and search tests."""
-import os
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
 
-from cmake_blackbox_fixture import CONFIGS, ROOT, SDKFixture, TOOLS, output, run
+from cmake_blackbox_fixture import CONFIGS, SDKFixture, TOOLS, output, run
 
 
 @unittest.skipUnless(TOOLS, "CMake, Ninja and pkgconf required")

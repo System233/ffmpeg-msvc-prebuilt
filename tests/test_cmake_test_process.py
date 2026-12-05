@@ -1,5 +1,4 @@
 """Regression for bounded execution and non-interactive native test processes."""
-import os
 import subprocess
 import sys
 import time

@@ -51,7 +51,7 @@ def project_commit(root: Path, original: str, parent: str, tree: str) -> str:
 
 
 def groups(workspace: dict, manifest: dict, repo: str) -> list[dict]:
-    result = {}
+    result: dict[str,dict] = {}
     for entry in manifest["commits"]:
         version = entry["target"]
         target = workspace["targets"][version]
@@ -93,7 +93,7 @@ def _order(preferred: list[str], dependencies: dict[str,set[str]], completed: li
     for before,after in zip(completed,completed[1:]):
         dependencies[after].add(before)
     pending = list(preferred)
-    result = []
+    result: list[str] = []
     while pending:
         ready = next((v for v in pending if dependencies[v] <= set(result)),None)
         if ready is None:
@@ -112,7 +112,7 @@ def _project(root: Path, main: str, final: str, group: dict, entries: dict[str,d
     sources = {v:entries[v] if v in completed else originals[v] for v in scope}
     # Only additions belonging to this destination may satisfy a reference.
     # Other open PRs or an unapproved group cannot be implicit dependencies.
-    owners = {}
+    owners: dict[str,str] = {}
     for entry in [*original,*(entries[v] for v in completed)]:
         for path in entry["paths"]:
             if path.startswith("patches/") and not (before/path).exists():
@@ -120,7 +120,7 @@ def _project(root: Path, main: str, final: str, group: dict, entries: dict[str,d
                     raise ValueError("Ambiguous new patch ownership: "+path)
                 owners[path] = entry["target"]
     references = {}
-    dependencies = {v:set() for v in scope}
+    dependencies: dict[str,set[str]] = {v:set() for v in scope}
     paths = {v:{f"ffmpeg/{v}.yaml"} for v in scope}
     for version in scope:
         cfg,files = read_spec(version,directory=after/"ffmpeg")
@@ -139,7 +139,7 @@ def _project(root: Path, main: str, final: str, group: dict, entries: dict[str,d
                     raise ValueError("Published patch changed: "+path)
                 continue
             owner = owners.get(path)
-            if owner not in scope:
+            if owner is None or owner not in scope:
                 raise ValueError("Cross-destination patch dependency: "+path)
             if owner != version:
                 dependencies[version].add(owner)
@@ -156,7 +156,7 @@ def _project(root: Path, main: str, final: str, group: dict, entries: dict[str,d
                                            env=env,text=True,encoding="utf-8").strip()
         index("read-tree",main)
         parent = main
-        introduced = set()
+        introduced: set[str] = set()
         for version in ordered:
             for path in sorted(paths[version]-introduced):
                 index("update-index","--add","--cacheinfo",f"100644,{blob(root,final,path)},{path}")
@@ -217,7 +217,7 @@ def closed_stable_subset(root: Path, delivery: dict, accepted: set[str]) -> set[
     """Remove only versions depending on rejected patch owners in a new batch."""
     if delivery["destination"] != "stable" or not accepted <= set(delivery["completed"]):
         raise ValueError("Subset must belong to the new stable delivery")
-    owners = {}
+    owners: dict[str,str] = {}
     for entry in delivery["commits"]:
         for path in entry["paths"]:
             if path.startswith("patches/"):

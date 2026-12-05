@@ -5,16 +5,17 @@ import json
 import os
 import shutil
 from pathlib import Path
+from typing import Any, cast
 
 from .identity import utc_release_date
 from .catalog import write_json
 from . import github
 from .recipe import VersionRecipe, overlay_identity
-from .targets import ci_setting, select_targets, load_targets
+from .targets import ci_setting, select_targets
 from .versions import ROOT
 from .port import ffmpeg_port_name
 from .state import PublishedState
-from .planner import plan_builds, plan_file
+from .planner import PlanRequest, VersionPlan, plan_builds, plan_file, scheduled_rows
 from .deps import global_dependency_plan
 
 PLAN_DIR = Path("build-plan")
@@ -22,7 +23,7 @@ PLAN_DIR = Path("build-plan")
 
 def make_version_plan(name: str, *, request: dict, targets, state, force: bool,
                       destination: Path, overlays: str, automatic: bool = False,
-                      master_resolver=None, promotion_resolver=None) -> tuple[dict, Path]:
+                      master_resolver=None, promotion_resolver=None) -> tuple[VersionPlan, Path]:
     """Generate each selected version once and decide whether it has work."""
     from .master import master_metadata
     from .master import snapshot
@@ -36,7 +37,7 @@ def make_version_plan(name: str, *, request: dict, targets, state, force: bool,
             if state.master_recipes_match({
                     (r["triplet"], r["linkage"], r["license"]): r["recipe_hash"] for r in normalized_rows}):
                 return {"schema": 3, "jobs": [], "required": [], "reuse": [], "blocked": [],
-                        "publication_required": False, "versions": [], "request": dict(request, **pin)}, recipe.port
+                        "publication_required": False, "request": cast(PlanRequest,dict(request, **pin))}, recipe.port
         if not all(pin.values()) and automatic and promotion_resolver is not None:
             promoted = promotion_resolver(request["repository_commit"])
             if promoted is not None:
@@ -46,8 +47,7 @@ def make_version_plan(name: str, *, request: dict, targets, state, force: bool,
                                     snapshot=pin if name == "master" else None)
     result = plan_builds({"schema": 3, "jobs": rows, "blocked": []}, state=state, force=force,
                          validation=bool(request.get("pr_head")))
-    result["request"] = dict(request, **pin)
-    return result, port
+    return {**result,"request":cast(PlanRequest,dict(request, **pin))}, port
 
 
 def workflow_plan(environ=None, payload=None, *, destination: Path = PLAN_DIR) -> dict:
@@ -90,7 +90,7 @@ def workflow_plan(environ=None, payload=None, *, destination: Path = PLAN_DIR) -
     force = env.get("REQUESTED_FORCE") == "true" or (
         env.get("VALIDATION_ONLY") == "true" and not pr_validation)
     result = []
-    pending = []
+    pending: list[tuple[str,VersionPlan]] = []
     ports = {}
     attempt = int(env["GITHUB_RUN_ATTEMPT"])
     prior = prior_source_pins(env) if all_versions and production and selected else {}
@@ -120,25 +120,25 @@ def workflow_plan(environ=None, payload=None, *, destination: Path = PLAN_DIR) -
         pending.append((name, plan))
     if (production or pr_validation) and (not force or attempt > 1) and env.get("GITHUB_ACTIONS") == "true" and pending:
         from .worker_reuse import discover, apply_reuse
-        options = {"current_run":int(env["GITHUB_RUN_ID"])}
+        options: dict[str,Any] = {"current_run":int(env["GITHUB_RUN_ID"])}
         if attempt > 1:
             options["current_attempt"] = attempt
         if force:
             options["same_run_only"] = True
         if pr_validation:
             options["pr_number"] = int(payload["pull_request"]["number"])
-        evidence = discover([row for _, plan in pending for row in plan["jobs"]], **options)
+        evidence = discover([row for _, plan in pending for row in scheduled_rows(plan)], **options)
         for _, plan in pending:
             apply_reuse(plan, evidence)
-    dependencies = {"seeds": [], "download_key": "", "download_prefix": ""}
-    triplets = {row["triplet"] for _, plan in pending for row in plan["jobs"]}
+    dependencies: dict[str,Any] = {"seeds": [], "download_key": "", "download_prefix": ""}
+    triplets = {row["triplet"] for _, plan in pending for row in scheduled_rows(plan)}
     if triplets:
         dependencies = global_dependency_plan(ports, destination/"dependencies", overlays=overlays)
         write_json(destination / "dependencies" / "seed.json", dependencies)
         dependencies["seeds"] = [s for s in dependencies["seeds"] if s["triplet"] in triplets]
     for name, plan in pending:
         write_json(plan_file(destination, name), plan)
-        jobs = [{"id":row["id"]} for row in plan["jobs"]]
+        jobs = [{"id":identifier} for identifier in plan["jobs"]]
         result.append({"version": name, "jobs": jobs, "has_jobs": bool(jobs), "publication_required": plan["publication_required"],
                        "production": plan["request"]["production"], "date": plan["request"]["date"]})
     # No unused generated history is uploaded. Dependency Port is self-contained.

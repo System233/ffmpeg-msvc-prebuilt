@@ -15,7 +15,6 @@ from ffbuild import release_trigger as trigger, github
 from ffbuild.identity import parse_tag
 from ffbuild.autoheal.scope import check_pr, check_worktree
 from ffbuild.identity import record_release_tag
-from ffbuild.targets import build_requests
 from ffbuild import catalog
 
 REPO = "example/ffmpeg"
@@ -108,7 +107,7 @@ class TriggerTests(unittest.TestCase):
                "TARGET_VERSION": "8.1.3", "GITHUB_SHA": SHA, "GITHUB_RUN_ATTEMPT": "1",
                "GITHUB_REPOSITORY":REPO,"GITHUB_WORKFLOW_REF":REPO+"/.github/workflows/build-release.yml@refs/heads/main"}
         payload = {"inputs": {"yaml": "8.1.3"}}
-        with patch.object(trigger, "git", return_value=SHA), patch.object(subprocess, "run"), patch.object(trigger, "write_publication_tag") as write:
+        with patch.object(trigger, "git_text", return_value=SHA), patch.object(subprocess, "run"), patch.object(trigger, "write_publication_tag") as write:
             selected = trigger.build_gate(payload, env)
             self.assertEqual("true", selected["production"])
             self.assertEqual("8.1.3", selected["version"])
@@ -146,7 +145,7 @@ class TriggerTests(unittest.TestCase):
         env = {"GITHUB_EVENT_NAME":"push","GITHUB_REF":"refs/heads/main",
                "GITHUB_SHA":SHA,"GITHUB_REPOSITORY":REPO}
         payload = {"before":"b"*40,"after":SHA}
-        with (patch.object(trigger,"git",return_value=SHA),
+        with (patch.object(trigger,"git_text",return_value=SHA),
               patch.object(trigger,"main_head",return_value=SHA),
               patch("ffbuild.versions.versions", return_value=inventory),
               patch("ffbuild.versions.has_source", side_effect=lambda v, *, directory=None: v != "9.2"),
@@ -161,7 +160,7 @@ class TriggerTests(unittest.TestCase):
         env = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
                "GITHUB_SHA": SHA, "GITHUB_REPOSITORY": REPO}
         payload = {"ref": "main", "inputs": {}}
-        with (patch.object(trigger, "git", return_value=SHA),
+        with (patch.object(trigger, "git_text", return_value=SHA),
               patch.object(trigger, "main_head", return_value=SHA),
               patch.object(subprocess, "run") as dispatch):
             versions = trigger.maintained_targets(payload, env)
@@ -214,7 +213,7 @@ class TriggerTests(unittest.TestCase):
                            "GITHUB_SHA": SHA, "GITHUB_EVENT_PATH": str(event_file),
                            "GITHUB_OUTPUT": str(output_file)}
                     with (patch.dict(os.environ, env),
-                          patch.object(trigger, "git", return_value=SHA),
+                          patch.object(trigger, "git_text", return_value=SHA),
                           patch.object(trigger, "main_head", return_value=head),
                           patch.object(trigger, "maintained_stable_versions", return_value=versions[:-1])):
                         trigger.main(["maintained", "--github-output"])
@@ -226,7 +225,7 @@ class TriggerTests(unittest.TestCase):
     def test_build_all_dispatch_rejects_wrong_event_or_checkout_and_skips_stale_main(self):
         env = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
                "GITHUB_SHA": SHA}
-        with (patch.object(trigger, "git", return_value=SHA) as checkout,
+        with (patch.object(trigger, "git_text", return_value=SHA) as checkout,
               patch.object(trigger, "main_head", return_value="b"*40),
               patch.object(subprocess, "run") as dispatch):
             self.assertEqual([], trigger.maintained_targets({}, env))
@@ -248,7 +247,7 @@ class TriggerTests(unittest.TestCase):
                "VALIDATION_ONLY": "true", "SKIP_PUBLISH": "true"}
         payload = {"ref": "ci/test", "inputs": {"parallel": "2"}}
         pin = {"ref": "n9.2-dev-1-gabcdef0", "commit": "b"*40, "sha512": "c"*128}
-        with (patch.object(trigger, "git", return_value=SHA) as checkout,
+        with (patch.object(trigger, "git_text", return_value=SHA) as checkout,
               patch.object(trigger, "main_head", side_effect=AssertionError("not main")),
               patch.object(trigger, "maintained_stable_versions", return_value=["8.1.3"]),
               patch.object(trigger, "prior_source_pin") as prior,
@@ -282,7 +281,7 @@ class TriggerTests(unittest.TestCase):
                "GITHUB_WORKFLOW_REF":REPO+"/.github/workflows/build-release.yml@refs/heads/main","GITHUB_REPOSITORY":REPO, "GITHUB_SHA": SHA, "TARGET_VERSION": "4.4.8",
                "VALIDATION_ONLY": "true", "SKIP_PUBLISH": "true"}
         payload = {"inputs": {"yaml": "4.4.8", "dry_run": "true"}}
-        with (patch.object(trigger, "git", return_value=SHA) as checkout,
+        with (patch.object(trigger, "git_text", return_value=SHA) as checkout,
               patch.object(subprocess, "run") as run,
               patch.object(trigger, "prior_source_pin") as prior,
               patch.object(trigger, "write_publication_tag") as write):
@@ -310,7 +309,7 @@ class TriggerTests(unittest.TestCase):
         payload={"inputs":{"yaml":"master","automatic":SHA}}
         pin={"version":"master","date":"2026-11-25","production":"true",
              "ref":"n9.1-123-gabcdef0","commit":"b"*40,"sha512":"c"*128}
-        with (patch.object(trigger,"git",return_value=SHA),patch.object(subprocess,"run"),
+        with (patch.object(trigger,"git_text",return_value=SHA),patch.object(subprocess,"run"),
               patch.object(trigger,"main_head",return_value=SHA),
               patch("ffbuild.master.master_metadata") as upstream,
               patch.object(trigger,"prior_source_pin",return_value=None) as prior):
@@ -328,7 +327,7 @@ class TriggerTests(unittest.TestCase):
 
     def test_automatic_publication_skips_superseded_only(self):
         with (patch.object(trigger,"main_head",return_value=SHA),
-              patch.object(trigger,"git") as git,
+              patch.object(trigger,"git_text") as git,
               patch.object(trigger,"maintained_stable_versions",return_value=["8.1.3"])):
             self.assertFalse(trigger.automatic_publication_allowed("8.0.1",SHA))
             self.assertTrue(trigger.automatic_publication_allowed("8.1.3",SHA))
@@ -339,14 +338,14 @@ class TriggerTests(unittest.TestCase):
     def test_queued_superseded_automatic_target_skips_only_automatic_build(self):
         env={"GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch",
              "TARGET_VERSION":"8.0.1","GITHUB_SHA":SHA,"GITHUB_RUN_ATTEMPT":"1","GITHUB_WORKFLOW_REF":REPO+"/.github/workflows/build-all.yml@refs/heads/main","GITHUB_REPOSITORY":REPO}
-        with (patch.object(trigger,"git",return_value=SHA),patch.object(subprocess,"run"),
+        with (patch.object(trigger,"git_text",return_value=SHA),patch.object(subprocess,"run"),
              patch.object(trigger,"main_head",return_value=SHA),
              patch.object(trigger,"maintained_stable_versions",return_value=["8.1.3"]),
              patch("ffbuild.master.master_metadata") as upstream):
             self.assertEqual("",trigger.build_gate({"inputs":{"yaml":"8.0.1","automatic":SHA}},env)["version"])
             self.assertEqual("8.0.1",trigger.build_gate({"inputs":{"yaml":"8.0.1"}},dict(env,GITHUB_WORKFLOW_REF=REPO+"/.github/workflows/build-release.yml@refs/heads/main"))["version"])
             upstream.assert_not_called()
-        with (patch.object(trigger,"git",return_value=SHA), patch.object(subprocess,"run"),
+        with (patch.object(trigger,"git_text",return_value=SHA), patch.object(subprocess,"run"),
               patch.object(trigger,"main_head",return_value="b"*40),
               patch.object(trigger,"maintained_stable_versions",return_value=["8.1.3"])):
             self.assertEqual("",trigger.build_gate({"inputs":{"yaml":"8.1.3","automatic":SHA}},
@@ -356,7 +355,7 @@ class TriggerTests(unittest.TestCase):
         env = {"GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"schedule","GITHUB_WORKFLOW_REF":REPO+"/.github/workflows/build-master.yml@refs/heads/main","GITHUB_REPOSITORY":REPO,
                "TARGET_VERSION":"master","GITHUB_SHA":SHA,"GITHUB_RUN_ATTEMPT":"1"}
         pin = {"ref":"n9.1-123-gabcdef0","commit":"b"*40,"sha512":"c"*128}
-        with patch.object(trigger,"git",return_value=SHA), patch.object(subprocess,"run"), patch("ffbuild.master.master_metadata",return_value=pin), patch.object(trigger,"write_publication_tag") as write:
+        with patch.object(trigger,"git_text",return_value=SHA), patch.object(subprocess,"run"), patch("ffbuild.master.master_metadata",return_value=pin), patch.object(trigger,"write_publication_tag") as write:
             result=trigger.build_gate({},env)
             self.assertEqual("true",result["production"])
             self.assertEqual(pin["commit"],result["commit"])
@@ -367,7 +366,7 @@ class TriggerTests(unittest.TestCase):
              "TARGET_VERSION":"master","GITHUB_SHA":SHA,"GITHUB_RUN_ATTEMPT":"2"}
         prior={"version":"master","date":"2026-11-25","production":"true",
                "ref":"n9.1-123-gabcdef0","commit":"b"*40,"sha512":"c"*128}
-        with patch.object(trigger,"git",return_value=SHA), patch.object(subprocess,"run"), patch.object(trigger,"prior_source_pin",return_value=prior), patch("ffbuild.master.master_metadata") as upstream:
+        with patch.object(trigger,"git_text",return_value=SHA), patch.object(subprocess,"run"), patch.object(trigger,"prior_source_pin",return_value=prior), patch("ffbuild.master.master_metadata") as upstream:
             self.assertEqual(prior,trigger.build_gate({},env))
             upstream.assert_not_called()
 
@@ -375,41 +374,41 @@ class TriggerTests(unittest.TestCase):
         from ffbuild.autoheal.collect import production_request
         request={"yaml":"master","date":"2026-11-25","production":True,
                  "repository_commit":SHA,"ref":"n9.1-123-gabcdef0","commit":"b"*40,"sha512":"c"*128}
-        rows=[{"yaml":"master","version":request["ref"].removeprefix("n"),"release_date":request["date"],
+        rows=[{"id":"fixture","yaml":"master","version":request["ref"].removeprefix("n"),"release_date":request["date"],
                "source_pin":{"repository":"ffmpeg/ffmpeg","ref":request["commit"],"sha512":request["sha512"]}}]
         run={"path":".github/workflows/build-master.yml","name":"Build Master","event":"schedule","head_branch":"main","head_sha":SHA}
-        plan={"jobs":rows,"request":request}
+        plan={"jobs":["fixture"],"required":rows,"reuse":[],"request":request}
         self.assertEqual(request,production_request(run,plan))
         self.assertIsNone(production_request(dict(run,event="push"),plan))
         self.assertEqual(request,production_request(dict(run,event="push",path=".github/workflows/build-all.yml",name="Build All"),plan))
         self.assertEqual(request,production_request(dict(run,name="Renamed workflow"),plan))
         self.assertIsNone(production_request(dict(run,path=".github/workflows/unknown.yml"),plan))
         self.assertIsNone(production_request(run,
-            dict(plan,request=dict(request,yaml="9.1"),jobs=[dict(rows[0],yaml="9.1")])))
+            dict(plan,request=dict(request,yaml="9.1"),required=[dict(rows[0],yaml="9.1")])))
         self.assertIsNone(production_request(dict(run,head_sha="d"*40),plan))
-        self.assertIsNone(production_request(run,dict(plan,jobs=[dict(rows[0],source_pin=dict(rows[0]["source_pin"],ref="e"*40))])))
+        self.assertIsNone(production_request(run,dict(plan,required=[dict(rows[0],source_pin=dict(rows[0]["source_pin"],ref="e"*40))])))
 
 
     def test_same_day_publication_tag_allocates_read_only_and_resumes_exact_batch(self):
         calls = []
         batch = "d"*64
-        def fake_git(*args, **kwargs):
+        def fake_git(_, *args, **kwargs):
             calls.append(args)
             if args[:2] == ("ls-remote", "origin") and args[2].endswith("261125"):
                 return "b"*40+"\t"+args[2]
             return ""
-        with patch.object(trigger,"git",side_effect=fake_git):
+        with patch.object(trigger,"git_text",side_effect=fake_git):
             self.assertEqual(("ffmpeg-8.1.3-261125R2",False),
                 trigger.publication_tag_candidate("8.1.3","2026-11-25",SHA,batch))
         self.assertTrue(all(call[0] == "ls-remote" for call in calls))
         ref="refs/tags/ffmpeg-8.1.3-261125"
-        def existing(*args,**kwargs):
+        def existing(_, *args,**kwargs):
             if args[0]=="ls-remote":
                 return "b"*40+"\t"+ref+"\n"+SHA+"\t"+ref+"^{}"
             if args[0]=="for-each-ref":
                 return json.dumps({"batch":batch,"repository_commit":SHA})
             return ""
-        with patch.object(trigger,"git",side_effect=existing):
+        with patch.object(trigger,"git_text",side_effect=existing):
             self.assertEqual(("ffmpeg-8.1.3-261125",True),
                 trigger.publication_tag_candidate("8.1.3","2026-11-25",SHA,batch))
 

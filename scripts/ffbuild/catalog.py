@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
+from typing import Any
 import os
 import re
 import subprocess
@@ -33,7 +35,7 @@ def read_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
 
 
-def write_json(path: Path, value: dict) -> None:
+def write_json(path: Path, value: Mapping[str, Any]) -> None:
     # Keep one complete release per line for readable, small Git diffs.
     if "releases" in value and "schema" not in value:
         fields = [json.dumps(k) + ": " + json.dumps(v, ensure_ascii=False)
@@ -134,12 +136,13 @@ def _asset(value: dict) -> dict:
     return {"file": name, "size": size, "sha256": digest[7:]}
 
 
-def validate_asset_url(url: str) -> None:
+def validate_asset_url(url: object) -> str:
     if (not isinstance(url, str) or not re.fullmatch(r"https://[^/\s?#@]+/[^\s#]+", url)):
         raise ValueError("Invalid asset download URL")
     parsed = urlsplit(url)
     if not parsed.hostname or parsed.username or parsed.password or "\\" in url:
         raise ValueError("Invalid asset download URL")
+    return url
 
 
 def github_asset_url(tag: str, file: str, *, repository: str = "System233/ffmpeg-msvc-prebuilt") -> str:
@@ -183,7 +186,7 @@ def _variant(record: dict, release_date: str) -> dict:
     fmt = record["package_format"]
     if type(fmt) is not int or fmt != PACKAGE_FORMAT_VERSION:
         raise ValueError("Invalid catalog archive format")
-    result = {"format": fmt}
+    result: dict = {"format": fmt}
     if "recipe_hash" in record:
         result["recipe_hash"] = record["recipe_hash"]
     if "source_pin" in record:
@@ -231,7 +234,7 @@ def release_from_records(records: list[dict], *, require_complete: bool = True) 
         raise ValueError("Invalid stable version")
     if require_complete and any(r.get("expected_variants") != len(records) for r in records):
         raise ValueError("Incomplete dated release matrix")
-    release = {"tag": tag, "date": when, "variants": {}}
+    release: dict = {"tag": tag, "date": when, "variants": {}}
     if kind == "master":
         commit = first.get("source_commit")
         if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
@@ -291,7 +294,7 @@ def load_shard(root: Path, kind: str, key: str | int) -> dict:
                 if r.get("commit") and v["source_pin"]["ref"] != r["commit"]:
                     raise ValueError("Catalog Master pin differs from source commit")
             if modern:
-                expected_tag = "ffmpeg-" + ("master" if kind == "master" else key) + "-" + date_suffix(r["date"])
+                expected_tag = "ffmpeg-" + ("master" if kind == "master" else str(key)) + "-" + date_suffix(r["date"])
                 if not re.fullmatch(re.escape(expected_tag) + r"(?:R(?:[2-9]|[1-9][0-9]))?", r["tag"]):
                     raise ValueError("Invalid native release tag")
                 if kind == "master" and not re.fullmatch(r"[0-9a-f]{40}", r.get("commit", "")):
@@ -324,7 +327,7 @@ def load_shard(root: Path, kind: str, key: str | int) -> dict:
 def expanded(kind: str, key: str | int, release: dict) -> list[dict]:
     """Reconstruct only the identity required by the CI native-ABI path."""
     result = []
-    version = release["version"] if kind == "master" else key
+    version = release["version"] if kind == "master" else str(key)
     for slot, v in release["variants"].items():
         arch, _, linkage, license_ = slot.split("-")
         triplet = arch + "-windows"
@@ -334,7 +337,7 @@ def expanded(kind: str, key: str | int, release: dict) -> list[dict]:
                "license": license_, "channel": "master" if kind == "master" else "release",
                "release_date": v.get("date", release["date"]), "assets": assets,
                "publication_date": release["date"]}
-        expected_tag = "ffmpeg-" + ("master" if kind == "master" else key) + "-" + date_suffix(release["date"])
+        expected_tag = "ffmpeg-" + ("master" if kind == "master" else str(key)) + "-" + date_suffix(release["date"])
         if ("abi" in v or "recipe_hash" in v) and release["tag"] != expected_tag:
             row["publication_tag"] = release["tag"]
         if "commit" in release:

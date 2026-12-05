@@ -23,7 +23,7 @@ class AcceptanceEvidence(unittest.TestCase):
             license="lgpl",linkage="shared",recipe_hash="a"*64,
             release_date="2026-12-04",source_pin=dict(repository="ffmpeg/ffmpeg",ref="n8.1.3",sha512="c"*128))
         self.plan = root / "plan.json"
-        self.plan.write_text(json.dumps(dict(schema=3,jobs=[self.row],required=[self.row],
+        self.plan.write_text(json.dumps(dict(schema=3,jobs=[self.row['id']],required=[self.row],
             reuse=[],request=dict(repository_commit="d"*40,plan_attempt=1))))
         for name in distribution_names(self.row):
             (self.folder/name).write_bytes(b"fixture")
@@ -145,7 +145,7 @@ class AcceptanceEvidence(unittest.TestCase):
                                 assert_report(report,suite,row)
 
     def test_exact_worker_artifacts_reject_duplicates_stale_and_missing_start(self):
-        record=self.record()
+        self.record()
         compact=dict(name="acceptance-a2-"+self.row["id"],created_at="2026-12-04T01:02:00Z")
         job=successful_worker(self.row,started="2026-12-04T01:00:00Z")
         with patch.object(run_artifacts.github,"download_artifact") as download:

@@ -7,10 +7,11 @@ from pathlib import Path
 from .builder import patch_arm_sdk, submit_dependencies
 from .github import write_outputs
 from .native_platform import MSVC_GENERATOR
+from .targets import BuildTarget
 
 
 def worker_context(directory: Path, version: str, identifier: str, generation: int,
-                   repository_commit: str) -> tuple[dict,dict]:
+                   repository_commit: str) -> tuple[BuildTarget,dict[str,str]]:
     from .planner import read_version_plan, planned_row
     from .identity import commit_sha
     from .targets import ci_setting, require_target_recipe
@@ -50,12 +51,12 @@ def worker_package() -> None:
     from .native_build import load_job
     from .package import package_job
     from .compliance import find_ffmpeg_source
-    from .publication import publish
+    from .distribution import prepare_batch
     root = Path(os.environ["VCPKG_ROOT"])
     job = load_job("FFBUILD_JOB")
     package_job(root / "packages" / f"{job['port']}_{job['triplet']}", job, Path("Release"),
                 installed_root=root / "installed", source_tree=find_ffmpeg_source(root / "buildtrees"))
-    publish(artifacts_dir=Path("Release"), data_dir=Path("data"), dry_run=True)
+    prepare_batch(Path("Release"))
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="python -m ffbuild.ci")
@@ -145,6 +146,8 @@ def main(argv: list[str] | None = None) -> None:
                     from .identity import METADATA_SUFFIX
                     metadata, = args.artifacts_dir.glob("*"+METADATA_SUFFIX)
                     job = yaml.safe_load(metadata.read_text(encoding="utf-8"))
+            if job is None:
+                raise ValueError("Missing SDK validation target")
             assert_report(record, args.command, job)
         except Exception as exc:
             if args.report:

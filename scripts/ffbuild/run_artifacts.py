@@ -1,6 +1,9 @@
 """Recover only artifacts produced by successful jobs of one immutable plan."""
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from typing import Any
+
 import json
 import shutil
 import subprocess
@@ -11,11 +14,9 @@ from tempfile import TemporaryDirectory
 
 from . import github
 from .identity import commit_sha
-from .planner import plan_file, read_version_plan
 
 if TYPE_CHECKING:
     from .acceptance import WorkerAcceptance
-    from .targets import BuildTarget
 
 
 def attempts(run_id: int, current: int, first: int = 1):
@@ -121,7 +122,7 @@ def effective_workers(history: list, variants: set[str], generations) -> dict:
     return result
 
 
-def current_workers(history: list, generation: int, rows: list[dict]) -> dict:
+def current_workers(history: list, generation: int, rows: Sequence[Mapping[str, Any]]) -> dict:
     generations = {generation}
     for number,_,jobs in history:
         if number > generation and plan_producer(jobs) is not None:
@@ -145,11 +146,11 @@ def step_names(workflow: str, job: str, keys: tuple[str, ...], *, commit: str | 
         # Callers have already authenticated the producer commit (trusted
         # main history or a scoped PR merge). Never execute historical code.
         producer = commit_sha(commit)
-        result = subprocess.run(["git","show",f"{producer}:{workflow}"],cwd=ROOT,
+        process = subprocess.run(["git","show",f"{producer}:{workflow}"],cwd=ROOT,
                                 capture_output=True,check=False)
-        if result.returncode:
+        if process.returncode:
             raise ValueError("Producer workflow definition unavailable")
-        document = result.stdout.decode("utf-8")
+        document = process.stdout.decode("utf-8")
     steps = yaml.safe_load(document)["jobs"][job]["steps"]
     result = {}
     for key in keys:
@@ -181,7 +182,7 @@ def has_matrix_acceptance(jobs: list[dict], *, commit: str) -> bool:
     return len(steps) == 1 and steps[0].get("conclusion") == "success"
 
 
-def require_worker_success(row: BuildTarget, job: dict, *, commit: str | None = None) -> None:
+def require_worker_success(row: Mapping[str, Any], job: dict, *, commit: str | None = None) -> None:
     """The producer must have executed every required acceptance step."""
     names = worker_step_names(commit)
     from .acceptance import required_reports
@@ -196,7 +197,7 @@ def require_worker_success(row: BuildTarget, job: dict, *, commit: str | None = 
             raise ValueError("Missing successful acceptance step: " + name)
 
 
-def worker_evidence(run_id: int, row: BuildTarget, *, plan_file_path: Path,
+def worker_evidence(run_id: int, row: Mapping[str, Any], *, plan_file_path: Path,
                     plan_attempt: int, attempt: int, repository_commit: str,
                     job: dict, artifacts: list[dict]) -> WorkerAcceptance:
     """Read only the compact record from the exact successful worker attempt."""
@@ -224,7 +225,7 @@ def worker_evidence(run_id: int, row: BuildTarget, *, plan_file_path: Path,
         return record
 
 
-def verify_workers(rows: list[dict], history: list, generation: int,
+def verify_workers(rows: Sequence[Mapping[str, Any]], history: list, generation: int,
                    artifacts: list[dict], *, run_id: int, plan_file_path: Path,
                    repository_commit: str) -> dict[str, WorkerAcceptance]:
     """Verify the complete scheduled matrix, without opening distribution ZIPs."""

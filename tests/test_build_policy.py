@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 import json
-import hashlib
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-import yaml
 
-from ffbuild.versions import ROOT
 from native_fixture import scan_fixture, install_abi
 from ffbuild.state import PublishedState
 from ffbuild.versions import validate_variant
@@ -93,15 +90,14 @@ class PolicyTests(unittest.TestCase):
                     self.assertNotIn("POLICY_PROBE_ACCEPTED", result.stdout)
 
     def test_generated_arbitrary_feature_package_guards(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            graph = FeatureSet(
-                {"core": {"requires": ["feature:base", "package:opus"],
-                          "conflicts": ["feature:other"]},
-                 "base": {}, "other": {}}, (), {"core": ("opus",)}, {}, ())
-            cmake = _policy_script(graph)
-            self.assertIn('NOT "base" IN_LIST FEATURES', cmake)
-            self.assertIn('NOT "opus" IN_LIST _FFBUILD_REQUIRED_PACKAGES', cmake)
-            self.assertIn('"other" IN_LIST FEATURES', cmake)
+        graph = FeatureSet(
+            {"core": {"requires": ["feature:base", "package:opus"],
+                      "conflicts": ["feature:other"]},
+             "base": {}, "other": {}}, (), {"core": ("opus",)}, {}, ())
+        cmake = _policy_script(graph)
+        self.assertIn('NOT "base" IN_LIST FEATURES', cmake)
+        self.assertIn('NOT "opus" IN_LIST _FFBUILD_REQUIRED_PACKAGES', cmake)
+        self.assertIn('"other" IN_LIST FEATURES', cmake)
 
 
 class HashAndStateTests(unittest.TestCase):

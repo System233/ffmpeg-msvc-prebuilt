@@ -9,16 +9,18 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from ffbuild import github
 from unittest.mock import patch
 
 import yaml
 
 from compliance_fixture import make_compliance_fixture
-from ffbuild.identity import archive_name, record_release_tag, dated_variant_path, variant_name, audit_name
+from ffbuild.identity import archive_name, record_release_tag, variant_name, audit_name
 from ffbuild.package import package_job
 from ffbuild.compliance import PUBLIC_COPYRIGHT, PUBLIC_SPDX, _source_provenance
 from ffbuild.planner import plan_builds
-from ffbuild.publication import publish, _release_assets, _release_api
+from ffbuild.publication import publish, _release_assets
+from ffbuild.github import release_by_tag
 from ffbuild.state import PublishedState
 from ffbuild import catalog
 from ffbuild.catalog import register_release
@@ -57,6 +59,21 @@ def package_variant(variant, output):
 
 
 class DatedPublication(unittest.TestCase):
+    def test_offline_batch_rejects_mixed_source_pins(self):
+        from ffbuild.distribution import prepare_batch
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            out=root/"out"
+            package_variant(make_variant(root/"one","2026-12-04","x64-windows","static",b"one"),out)
+            two=package_variant(make_variant(root/"two","2026-12-04","arm64-windows","static",b"two"),out)
+            two["source_pin"]["sha512"]="c"*128
+            (out/(two["variant_id"]+".var.yaml")).write_text(yaml.safe_dump(two),encoding="utf-8")
+            # Exercise batch validation separately from byte/provenance checks.
+            with patch("ffbuild.distribution.verify_distribution"):
+                with self.assertRaisesRegex(ValueError,"Mixed release identities"):
+                    prepare_batch(out)
+
     def test_distribution_metadata_name_binds_exact_variant(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
@@ -86,7 +103,7 @@ class DatedPublication(unittest.TestCase):
             evidence = {"target":target_identity(current),"variant":job["id"],"files":payload_hashes(out),
                         "repository_commit":producer}
             plan = {"schema":3,"required":[current],"jobs":[],"reuse":[
-                {"job":current,"worker":{"release_date":job["release_date"],"record":evidence}}]}
+                {"id":current["id"],"worker":{"release_date":job["release_date"],"record":evidence}}]}
             path = root/"plan.json"
             path.write_text(json.dumps(plan),encoding="utf-8")
             self.assertEqual(["ffmpeg-9.1-261204"],publish(artifacts_dir=out,data_dir=root/"data",
@@ -94,15 +111,15 @@ class DatedPublication(unittest.TestCase):
             self.assertEqual("2026-12-03",yaml.safe_load(next(out.glob("*.var.yaml")).read_text())["release_date"])
             # Real compliance archive verification in production context:
             # its original PR merge commit must remain unchanged.
-            from ffbuild.publication import _verify_distribution
+            from ffbuild.distribution import verify_distribution
             with patch.dict(os.environ,{"FFBUILD_PUBLISH":"true","GITHUB_SHA":"e"*40,"GITHUB_REPOSITORY":"test/repo"}):
                 self.assertEqual(["ffmpeg-9.1-261204"],publish(artifacts_dir=out,data_dir=root/"data",
                                  expected_plan=path,dry_run=True))
-                _verify_distribution(record,out,producer_commit=producer)
+                verify_distribution(record,out,producer_commit=producer)
                 with self.assertRaisesRegex(ValueError,"source recipes differ"):
-                    _verify_distribution(record,out)
+                    verify_distribution(record,out)
                 with self.assertRaisesRegex(ValueError,"source recipes differ"):
-                    _verify_distribution(record,out,producer_commit="f"*40)
+                    verify_distribution(record,out,producer_commit="f"*40)
             evidence["files"][job["id"]+".var.yaml"] = "0"*64
             path.write_text(json.dumps(plan),encoding="utf-8")
             with self.assertRaisesRegex(ValueError,"payload"):
@@ -128,7 +145,7 @@ class DatedPublication(unittest.TestCase):
             plan=plan_builds({"schema":3,"jobs":[current,new[0]]},
                              state=PublishedState(directory=root/"data"),force=True)
             apply_reuse(plan,{identity:{"release_date":"2026-12-03","record":evidence}})
-            self.assertEqual([new[0]],plan["jobs"])
+            self.assertEqual([new[0]["id"]],plan["jobs"])
             self.assertEqual(1,len(plan["reuse"]))
             package_variant(new,out)
             file=root/"plan.json"
@@ -177,7 +194,7 @@ class DatedPublication(unittest.TestCase):
                     record["assets"][kind] = {"file":name,"size":len(payload),"digest":"sha256:"+hashlib.sha256(payload).hexdigest()}
                 (out/(row["id"]+".var.yaml")).write_text(yaml.safe_dump(record),encoding="utf-8")
             plan = root/"plan.json"
-            plan.write_text(json.dumps({"schema":3,"required":rows,"jobs":rows,"reuse":[],"request":request}),encoding="utf-8")
+            plan.write_text(json.dumps({"schema":3,"required":rows,"jobs":[row["id"] for row in rows],"reuse":[],"request":request}),encoding="utf-8")
             env = {"FFBUILD_PUBLISH":"true","FFBUILD_PUBLISH_VERSION":"9.1",
                    "FFBUILD_PUBLISH_DATE":day,"GITHUB_REF":"refs/heads/main",
                    "GITHUB_EVENT_NAME":event_name,"GITHUB_WORKFLOW":workflow,"GITHUB_SHA":commit,
@@ -201,11 +218,11 @@ class DatedPublication(unittest.TestCase):
                 actions.append("release")
                 return {f.name: catalog.github_asset_url(args[0], f.name, repository="test/repo") for f in args[1]}
             with (patch.dict(os.environ,env),
-                  patch("ffbuild.publication._verify_distribution",side_effect=verified),
-                  patch.object(release_trigger,"git",return_value=commit),
+                  patch("ffbuild.distribution.verify_distribution",side_effect=verified),
+                  patch("ffbuild.publication.git_text",return_value=commit),
                   patch.object(release_trigger,"publication_tag_candidate",side_effect=allocate) as alloc,
                   patch.object(release_trigger,"write_publication_tag",side_effect=write) as create,
-                  patch("ffbuild.publication._release_api",return_value=None),
+                  patch("ffbuild.github.release_by_tag",return_value=None),
                   patch("ffbuild.publication._release_assets",side_effect=release) as upload,
                   patch("ffbuild.publication._push_data") as push_data):
                 file = next(out.glob("*.var.yaml"))
@@ -216,6 +233,27 @@ class DatedPublication(unittest.TestCase):
                 alloc.assert_not_called()
                 create.assert_not_called()
                 file.write_bytes(text)
+                original_plan=plan.read_bytes()
+                target=rows[0]
+                metadata=out/(target["id"]+".var.yaml")
+                original_metadata=metadata.read_bytes()
+                altered=json.loads(original_plan)
+                for item in altered["required"]:
+                    if item["id"]==target["id"]:
+                        item["features"].append("unplanned-feature")
+                        item["features"].sort()
+                altered_record=yaml.safe_load(original_metadata)
+                altered_record["features"]=altered["required"][0]["features"]
+                metadata.write_text(yaml.safe_dump(altered_record),encoding="utf-8")
+                plan.write_text(json.dumps(altered),encoding="utf-8")
+                with self.assertRaisesRegex(ValueError,"Production target recipe"):
+                    publish(artifacts_dir=out,data_dir=data,expected_plan=plan)
+                alloc.assert_not_called()
+                create.assert_not_called()
+                upload.assert_not_called()
+                push_data.assert_not_called()
+                metadata.write_bytes(original_metadata)
+                plan.write_bytes(original_plan)
                 if workflow == "Build All":
                     if event_name == "push":
                         for change in (
@@ -283,7 +321,7 @@ class DatedPublication(unittest.TestCase):
             new = make_variant(root / "new", "2026-11-25", "arm64-windows", "static", b"new static")
             result = plan_builds({"schema": 3, "jobs": [unchanged, new[0]]},
                                  state=PublishedState(directory=data))
-            self.assertEqual([new[0]], result["jobs"])
+            self.assertEqual([new[0]["id"]], result["jobs"])
             self.assertEqual(1, len(result["reuse"]))
             output = root / "new_assets"
             fresh = package_variant(new, output)
@@ -292,13 +330,12 @@ class DatedPublication(unittest.TestCase):
             plan.write_text(json.dumps(result), encoding="utf-8")
             uploads = []
             def fetch(source, directory):
-                from ffbuild.publication import _verify_distribution
+                from ffbuild.distribution import verify_distribution
                 self.assertEqual(prior["assets"], source["assets"])
                 for asset in source["assets"].values():
                     shutil.copyfile(old_dir / asset["file"], directory / asset["file"])
-                _verify_distribution(source, directory, reused=True)
+                verify_distribution(source, directory, reused=True)
             def upload(tag, files, **kwargs):
-                self.assertTrue(kwargs["strict_batch"])
                 uploads.append((tag, {file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in files}))
                 return {f.name: catalog.github_asset_url(tag, f.name, repository="test/repo") for f in files}
             with patch.dict(os.environ, {"GH_TOKEN": "mock", "GITHUB_REPOSITORY": "test/repo"}), \
@@ -310,7 +347,6 @@ class DatedPublication(unittest.TestCase):
             self.assertEqual(3, len(uploads[0][1]))
             for asset in prior["assets"].values():
                 self.assertEqual(asset["digest"].removeprefix("sha256:"), uploads[0][1][asset["file"]])
-            copied = dict(prior, publication_date="2026-11-25")
             shard = catalog.load_shard(data, "releases", "9.1")
             rows = catalog.expanded("releases", "9.1", shard["releases"][0])
             stored = next(row for row in rows if row["triplet"] == prior["triplet"])
@@ -400,7 +436,7 @@ class DatedPublication(unittest.TestCase):
             with (patch.dict(os.environ, {"GITHUB_REPOSITORY": repo}),
                   patch("ffbuild.publication.subprocess.run", side_effect=run)):
                 self.assertEqual({file.name: "https://example.com/artifact.zip"},
-                    _release_assets(tag, [file], upstream_version="9.1", strict_batch=True))
+                    _release_assets(tag, [file], upstream_version="9.1"))
                 self.assertFalse(state["draft"])
                 self.assertEqual(1, state["tag_reads"])
 
@@ -490,7 +526,7 @@ class DatedPublication(unittest.TestCase):
                       patch.object(publication.subprocess, "run", side_effect=run)):
                     def publish_batch():
                         return publication._release_assets(tag, files, upstream_version="9.1",
-                            strict_batch=True, target_commitish=commit, batch=batch, write_tag=write_tag)
+                            target_commitish=commit, batch=batch, write_tag=write_tag)
                     if failure is None:
                         self.assertEqual({f.name:f"https://example.com/{f.name}" for f in files}, publish_batch())
                         self.assertEqual(["stage","upload","upload","tag","publish"], events)
@@ -518,14 +554,14 @@ class DatedPublication(unittest.TestCase):
             remote = {file.name: {"size": 5, "digest": "sha256:" + hashlib.sha256(b"asset").hexdigest(),
                                   "browser_download_url": "https://example.com/asset.zip"}}
             events = []
-            with (patch.object(publication, "_release_api", return_value=stage),
-                  patch.object(publication, "_release_by_id", side_effect=[stage, public]),
-                  patch.object(publication, "_release_asset_list", return_value=remote),
+            with (patch.object(github, "release_by_tag", return_value=stage),
+                  patch.object(github, "release_by_id", side_effect=[stage, public]),
+                  patch.object(github, "release_asset_list", return_value=remote),
                   patch.object(publication, "_create_draft") as create,
-                  patch.object(publication, "_upload_release_asset") as upload,
+                  patch.object(github, "upload_release_asset") as upload,
                   patch.object(publication, "_publish_draft", side_effect=lambda *a, **kw: events.append("publish"))):
                 self.assertEqual({file.name: remote[file.name]["browser_download_url"]},
-                    publication._release_assets(tag, [file], upstream_version="9.1", strict_batch=True,
+                    publication._release_assets(tag, [file], upstream_version="9.1",
                         target_commitish=commit, batch=batch, write_tag=lambda: events.append("tag")))
                 self.assertEqual(["tag", "publish"], events)
                 create.assert_not_called()
@@ -539,15 +575,18 @@ class DatedPublication(unittest.TestCase):
             tag = "ffmpeg-9.1-261125"
             foreign = {"id": 42, "tag_name": tag, "draft": True, "prerelease": False,
                        "target_commitish": "a"*40, "body": "maintainer draft"}
-            with (patch.object(publication, "_release_api", return_value=foreign),
-                  patch.object(publication, "_release_by_id", return_value=foreign),
+            with (patch.object(github, "release_by_tag", return_value=foreign),
+                  patch.object(github, "release_by_id", return_value=foreign),
                   patch.object(publication, "_create_draft") as create,
-                  patch.object(publication, "_upload_release_asset") as upload,
+                  patch.object(github, "upload_release_asset") as upload,
                   patch.object(publication, "_discard_staging") as delete,
                   patch.object(publication, "_publish_draft") as finish):
                 with self.assertRaisesRegex(ValueError, "without the expected verified tag"):
-                    publication._release_assets(tag, [file], upstream_version="9.1", strict_batch=True,
+                    publication._release_assets(tag, [file], upstream_version="9.1",
                         target_commitish="a"*40, batch="b"*64, write_tag=lambda: self.fail("tag written"))
+                with self.assertRaisesRegex(ValueError,"different publication batch"):
+                    publication._release_assets(tag,[file],upstream_version="9.1",
+                                                target_commitish="a"*40,batch="b"*64)
                 for action in (create, upload, delete, finish):
                     action.assert_not_called()
 
@@ -555,10 +594,10 @@ class DatedPublication(unittest.TestCase):
         from ffbuild import publication
         with tempfile.TemporaryDirectory() as tmp:
             file = Path(tmp) / "missing.zip"
-            with patch.object(publication, "_release_api") as lookup:
+            with patch.object(github, "release_by_tag") as lookup:
                 with self.assertRaisesRegex(ValueError, "Invalid Release asset"):
                     publication._release_assets("ffmpeg-9.1-261125", [file], upstream_version="9.1",
-                        strict_batch=True, target_commitish="a"*40, batch="b"*64,
+                        target_commitish="a"*40, batch="b"*64,
                         write_tag=lambda: self.fail("tag written"))
                 lookup.assert_not_called()
 
@@ -572,14 +611,14 @@ class DatedPublication(unittest.TestCase):
             public = dict(draft, draft=False)
             asset = {"size": 7, "digest": "sha256:" + hashlib.sha256(b"fixture").hexdigest(),
                      "browser_download_url": "https://example.com/fixture.zip"}
-            with (patch.object(publication, "_release_api", return_value=draft),
-                  patch.object(publication, "_release_by_id", side_effect=[draft, public]) as lookup,
-                  patch.object(publication, "_release_asset_list", return_value={file.name: asset}),
+            with (patch.object(github, "release_by_tag", return_value=draft),
+                  patch.object(github, "release_by_id", side_effect=[draft, public]) as lookup,
+                  patch.object(github, "release_asset_list", return_value={file.name: asset}),
                   patch.object(publication, "_create_draft") as create,
-                  patch.object(publication, "_upload_release_asset") as upload,
+                  patch.object(github, "upload_release_asset") as upload,
                   patch.object(publication, "_publish_draft") as finish):
                 self.assertEqual({file.name: asset["browser_download_url"]},
-                    publication._release_assets(tag, [file], upstream_version="9.1", strict_batch=True))
+                    publication._release_assets(tag, [file], upstream_version="9.1"))
                 create.assert_not_called()
                 upload.assert_not_called()
                 finish.assert_called_once()
@@ -590,7 +629,6 @@ class DatedPublication(unittest.TestCase):
                 self.assertEqual((42, tag), lookup.call_args.args)
 
     def test_verified_release_publishes_real_download_matrix_then_updates_latest(self):
-        from types import SimpleNamespace
         from ffbuild import publication
         with tempfile.TemporaryDirectory() as tmp:
             file = Path(tmp) / "ffmpeg-9.1_x64-windows-static-lgpl-261203.zip"
@@ -613,16 +651,16 @@ class DatedPublication(unittest.TestCase):
             with (
                 patch.dict(os.environ, {"GITHUB_REPOSITORY": "test/repo", "GITHUB_RUN_ID": "123",
                                         "GITHUB_RUN_ATTEMPT": "1"}),
-                patch.object(publication, "_release_api", return_value=None),
+                patch.object(github, "release_by_tag", return_value=None),
                 patch.object(publication, "_create_draft", return_value=draft),
-                patch.object(publication, "_release_asset_list", side_effect=[{}, remote, remote]),
-                patch.object(publication, "_upload_release_asset") as upload,
+                patch.object(github, "release_asset_list", side_effect=[{}, remote, remote]),
+                patch.object(github, "upload_release_asset") as upload,
                 patch.object(publication, "_publish_draft") as publish_draft,
-                patch.object(publication, "_release_by_id", return_value=public),
+                patch.object(github, "release_by_id", return_value=public),
                 patch.object(publication, "_reconcile_latest_release", return_value=tag) as latest,
             ):
                 result = publication._release_assets(
-                    tag, [file], upstream_version="9.1", strict_batch=True,
+                    tag, [file], upstream_version="9.1",
                     records=[record], target_commitish=commit, batch=batch,
                     write_tag=lambda: None,
                 )
@@ -712,7 +750,7 @@ class DatedPublication(unittest.TestCase):
         ]))
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": "test/repo"}), \
              patch("ffbuild.publication.subprocess.run", side_effect=[missing, found]) as call:
-            self.assertEqual(2, _release_api("ffmpeg-9.1-261125")["id"])
+            self.assertEqual(2, release_by_tag("ffmpeg-9.1-261125")["id"])
             self.assertIn("--paginate", call.call_args.args[0])
 
     def test_master_pin_is_packaged_and_validated(self):
@@ -730,11 +768,11 @@ class DatedPublication(unittest.TestCase):
             self.assertEqual(["ffmpeg-master-261125"], publish(
                 artifacts_dir=output, data_dir=root / "unused", dry_run=True))
             plan=root/"plan.json"
-            plan.write_text(json.dumps({"schema":3,"required":[master[0]],"jobs":[master[0]],"reuse":[]}),encoding="utf-8")
+            plan.write_text(json.dumps({"schema":3,"required":[master[0]],"jobs":[master[0]["id"]],"reuse":[]}),encoding="utf-8")
             self.assertEqual(["ffmpeg-master-261125"],publish(
                 artifacts_dir=output,data_dir=root/"unused",expected_plan=plan,dry_run=True))
             master[0]["recipe_hash"]="e"*64
-            plan.write_text(json.dumps({"schema":3,"required":[master[0]],"jobs":[master[0]],"reuse":[]}),encoding="utf-8")
+            plan.write_text(json.dumps({"schema":3,"required":[master[0]],"jobs":[master[0]["id"]],"reuse":[]}),encoding="utf-8")
             with self.assertRaisesRegex(ValueError,"variant identity"):
                 publish(artifacts_dir=output,data_dir=root/"unused",expected_plan=plan,dry_run=True)
             data=root/"data"
@@ -743,10 +781,9 @@ class DatedPublication(unittest.TestCase):
             newer=dict(master[0],release_date="2026-11-26")
             recipe_fixture(newer,"e"*64)
             changed=plan_builds({"schema":3,"jobs":[newer]},state=state)
-            self.assertEqual([newer],changed["jobs"])
+            self.assertEqual([newer["id"]],changed["jobs"])
             self.assertTrue(changed["publication_required"])
             self.assertEqual([],changed["reuse"])
-            path = output / record["assets"]["binary"]["file"]
             with zipfile.ZipFile(output / audit_name(record)) as archive:
                 self.assertEqual("a" * 40, json.loads(
                     archive.read("metadata/BUILD_PROVENANCE.json"))["source"]["upstream_ref"])
@@ -792,15 +829,15 @@ class DatedPublication(unittest.TestCase):
             self.assertTrue(all(p.suffix == ".json" for p in data.rglob("*") if p.is_file()))
             audit.unlink()
             self.assertEqual([], plan_builds(scan, state=PublishedState(directory=data))["jobs"])
-            from ffbuild.publication import _verify_distribution
-            _verify_distribution(stored, output, reused=True)
+            from ffbuild.distribution import verify_distribution
+            verify_distribution(stored, output, reused=True)
             with self.assertRaisesRegex(ValueError, "Missing or invalid internal license audit"):
                 publish(artifacts_dir=output, data_dir=root / "unused", dry_run=True)
             # The published archive digest is still mandatory on the reuse path.
             public = output / stored["assets"]["binary"]["file"]
             public.write_bytes(b"tampered")
             with self.assertRaisesRegex(ValueError, "digest or size mismatch"):
-                _verify_distribution(stored, output, reused=True)
+                verify_distribution(stored, output, reused=True)
             shard["releases"][0]["variants"]["x64-windows-static-lgpl"]["format"] = 99
             catalog.write_json(location, shard)
             with self.assertRaisesRegex(ValueError, "Invalid catalog ABI or format"):
@@ -838,20 +875,20 @@ class DatedPublication(unittest.TestCase):
 
     def test_distribution_hashes_and_audit_are_verified_once_per_variant(self):
         from collections import Counter
-        from ffbuild import publication
+        from ffbuild import distribution
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             for linkage in ("static","shared"):
                 output=root/linkage/"assets"
                 record=package_variant(make_variant(root/linkage/"build","2026-11-25",
                     "x64-windows",linkage,b"license fixture"),output)
-                actual=publication.file_sha256
+                actual=distribution.file_sha256
                 calls=Counter()
                 def counted(path):
                     calls[path.name]+=1
                     return actual(path)
-                with patch.object(publication,"file_sha256",side_effect=counted), \
-                     patch.object(publication,"distribution_evidence",wraps=publication.distribution_evidence) as evidence:
+                with patch.object(distribution,"file_sha256",side_effect=counted), \
+                     patch.object(distribution,"distribution_evidence",wraps=distribution.distribution_evidence) as evidence:
                     self.assertEqual(["ffmpeg-9.1-261125"],publish(artifacts_dir=output,data_dir=root/"unused",dry_run=True))
                 self.assertEqual({name:1 for name in [audit_name(record),*(asset["file"] for asset in record["assets"].values())]},dict(calls))
                 evidence.assert_called_once()

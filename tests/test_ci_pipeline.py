@@ -1,5 +1,4 @@
 """Project recipe planning and native cache integration."""
-import contextlib
 import json
 import os
 import tempfile
@@ -14,7 +13,7 @@ from ffbuild.versions import ROOT
 from ffbuild.generation import generate_ports
 from ffbuild.targets import select_targets, load_targets
 from ffbuild.state import PublishedState
-from ffbuild.planner import plan_builds
+from ffbuild.planner import plan_builds, scheduled_rows
 from ffbuild.dependency_cache import prepare_profiles
 from ffbuild.master import recipe_snapshot
 
@@ -55,9 +54,9 @@ class RecipePlanning(unittest.TestCase):
                 self.assertTrue(seed["key"].startswith(seed["prefix"]))
                 self.assertTrue(result["download_key"].startswith(result["download_prefix"]))
                 plan = json.loads((root/"versions"/row["version"]/"ffbuild-plan.json").read_text())
-                self.assertEqual([{"id":job["id"]} for job in plan["jobs"]],row["jobs"])
+                self.assertEqual([{"id":identifier} for identifier in plan["jobs"]],row["jobs"])
                 self.assertFalse({"seed_keys","download_key","download_deps"} & plan["request"].keys())
-                for job in plan["jobs"]:
+                for job in scheduled_rows(plan):
                     loaded,cache = ci.worker_context(root,row["version"],job["id"],1,"a"*40)
                     self.assertEqual(job,loaded)
                     self.assertTrue("recipe_hash" in loaded and "abi_hash" not in loaded)
@@ -83,15 +82,13 @@ class RecipePlanning(unittest.TestCase):
             self.assertEqual({"FFBUILD_JOB":job},{k:json.loads(v) for k,v in emitted.items()})
             outputs = dict(line.split("=",1) for line in (root/"outputs").read_text().splitlines())
             self.assertEqual({"triplet":job["triplet"],"linkage":job["linkage"],**cache},outputs)
-            # Both duplicate plan entries can agree on a changed request;
-            # the Worker must still reject it against the actual recipe.
+            # Even the single authoritative target cannot override the recipe.
             planfile=root/"versions"/first["version"]/"ffbuild-plan.json"
             saved=planfile.read_text()
             altered=json.loads(saved)
-            for key in ("required","jobs"):
-                for target in altered[key]:
-                    if target["id"] == identifier:
-                        target["package"]="ffmpeg[base]"
+            for target in altered["required"]:
+                if target["id"] == identifier:
+                    target["package"]="ffmpeg[base]"
             planfile.write_text(json.dumps(altered))
             with self.assertRaisesRegex(ValueError,"recipe Feature closure"):
                 original(root,first["version"],identifier,1,"a"*40)
@@ -157,7 +154,6 @@ class RecipePlanning(unittest.TestCase):
             self.assertEqual(4,len(plan_builds({"schema":3,"jobs":actual},state=state)["jobs"]))
 
     def test_master_symbolic_recipe_is_independent_of_real_source_version(self):
-        from ffbuild.master import recipe_snapshot
         from ffbuild.acceptance import target_identity
         from ffbuild.spec import resolve_features
         from ffbuild.versions import config
@@ -255,7 +251,6 @@ class RecipePlanning(unittest.TestCase):
         from ffbuild.targets import require_recipe_target
         from ffbuild.recipe import VersionRecipe
         from ffbuild.planner import plan_file, read_version_plan
-        import copy
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             rows,_=VersionRecipe("8.1.3",root).materialize(
@@ -328,11 +323,11 @@ class RecipePlanning(unittest.TestCase):
         import copy
         from ffbuild.planner import require_coverage
         rows = [{"id":"a","recipe_hash":"a"*64},{"id":"b","recipe_hash":"b"*64}]
-        plan = {"required":rows, "jobs":[rows[0]], "reuse":[{"job":rows[1],"record":{}}]}
+        plan = {"required":rows, "jobs":["a"], "reuse":[{"id":"b","record":{}}]}
         require_coverage(plan)
         for mutate in (lambda p:p["jobs"].clear(),
-                       lambda p:p["jobs"].append(p["required"][1]),
-                       lambda p:p["jobs"].__setitem__(0,dict(rows[0],recipe_hash="c"*64)),
+                       lambda p:p["jobs"].append("b"),
+                       lambda p:p["jobs"].__setitem__(0,"unknown"),
                        lambda p:p.pop("required"),
                        lambda p:p["reuse"][0].update(worker={}),
                        lambda p:p["reuse"][0].pop("record")):
@@ -340,6 +335,40 @@ class RecipePlanning(unittest.TestCase):
             mutate(broken)
             with self.assertRaises(ValueError):
                 require_coverage(broken)
+
+    def test_plan_serializes_each_target_once_and_rejects_old_object_references(self):
+        from ffbuild.planner import require_coverage, reuse_rows
+        from ffbuild.worker_reuse import apply_reuse
+        from ffbuild.acceptance import target_identity
+        from ffbuild.recipe import VersionRecipe
+        import copy
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            rows,_=VersionRecipe("8.1.3",root).materialize(
+                targets=select_targets(arch="x64-windows"),date="2026-12-05")
+            plan=plan_builds({"schema":3,"jobs":rows},force=True,
+                             state=PublishedState(directory=root/"data"))
+            row=rows[0]
+            identity=target_identity(row)
+            apply_reuse(plan,{identity:{"record":{"target":identity,"variant":row["id"]},
+                                       "release_date":row["release_date"]}})
+            self.assertEqual(rows,plan["required"])
+            self.assertEqual([r["id"] for r in rows[1:]],plan["jobs"])
+            self.assertEqual({"id","worker"},set(plan["reuse"][0]))
+            serialized=json.dumps(plan,separators=(",",":"))
+            restored=json.loads(serialized)
+            require_coverage(restored)
+            self.assertEqual(rows[1:],scheduled_rows(restored))
+            self.assertEqual(row,reuse_rows(restored)[0]["job"])
+            old=copy.deepcopy(restored)
+            old["jobs"]=rows[1:]
+            old["reuse"]=reuse_rows(restored)
+            self.assertLess(len(serialized),len(json.dumps(old,separators=(",",":")))*0.65)
+            with self.assertRaises(ValueError):
+                require_coverage(old)
+            with self.assertRaisesRegex(ValueError,"Duplicate required"):
+                plan_builds({"schema":3,"jobs":[row,row]},force=True,
+                            state=PublishedState(directory=root/"data"))
 
     def test_recipe_tree_hash_is_portable_across_checkout_platforms(self):
         from ffbuild.recipe import digest, file_hash
@@ -389,13 +418,13 @@ class RecipePlanning(unittest.TestCase):
         with patch.dict(os.environ,{"VCPKG_ROOT":"root","FFBUILD_JOB":json.dumps(job)}), \
              patch("ffbuild.compliance.find_ffmpeg_source",return_value=Path("source")), \
              patch("ffbuild.package.package_job") as package, \
-             patch("ffbuild.publication.publish") as publish:
+             patch("ffbuild.distribution.prepare_batch") as prepare:
             ci.worker_package()
             package.assert_called_once_with(Path("root/packages/ffmpeg_x64-windows"),job,Path("Release"),
                                          installed_root=Path("root/installed"),source_tree=Path("source"))
-            publish.assert_called_once_with(artifacts_dir=Path("Release"),data_dir=Path("data"),dry_run=True)
+            prepare.assert_called_once_with(Path("Release"))
             package.side_effect=RuntimeError("license violation")
-            publish.reset_mock()
+            prepare.reset_mock()
             with self.assertRaisesRegex(RuntimeError,"license violation"):
                 ci.worker_package()
-            publish.assert_not_called()
+            prepare.assert_not_called()

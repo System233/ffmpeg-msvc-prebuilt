@@ -66,7 +66,7 @@ class Trace:
     """
     def __init__(self, directory: Path, *, resume: bool):
         self.directory=directory
-        self.active={}
+        self.active: dict[str,dict] = {}
         self.turn=1
         self.path=directory/"agent-trace.jsonl"
         if resume and self.path.is_file():
@@ -151,7 +151,7 @@ class Trace:
             tool=state["tool"]
             ended=kind=="tool_execution_end"
             result=event.get("result" if ended else "partialResult") or {}
-            fields={}
+            fields: dict = {}
             if tool in SHELL:
                 raw=text_result(result)
                 # Partial tool output can end in a fragment of a credential.

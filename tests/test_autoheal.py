@@ -1,16 +1,12 @@
 """Offline security and lifecycle tests for the independent multi-version Auto-Heal."""
 from __future__ import annotations
 
-import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 import yaml
 
-from ffbuild import github
 from ffbuild.autoheal import policy, scope
 from ffbuild.identity import version_name
 

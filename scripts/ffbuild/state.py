@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 from pathlib import Path
 
 
@@ -17,10 +20,10 @@ class PublishedState:
         # Local data is the authoritative build database.  Network sync is
         # an explicit CI/user responsibility; never fetch from a read query.
         self.directory = directory if directory is not None else ROOT / "data"
-        self._catalog = None
-        self._shards = {}
-        self._builds = {}
-        self._latest = {}
+        self._catalog: dict | None = None
+        self._shards: dict[tuple[str,str|int],dict] = {}
+        self._builds: dict[str,dict[tuple,dict]] = {}
+        self._latest: dict[str,dict|None] = {}
 
     def refresh(self) -> None:
         """Reload local DB after an external synchronization."""
@@ -45,7 +48,7 @@ class PublishedState:
     def _catalog_lookup(self, name: str):
         if name in self._builds:
             return
-        lookup = {}
+        lookup: dict[tuple,dict] = {}
         latest = None
         for kind, key, shard in self._catalog_shards(name):
             for release in shard["releases"]:
@@ -69,7 +72,7 @@ class PublishedState:
         self._builds[name] = lookup
         self._latest[name] = latest
 
-    def find_build(self, row: dict) -> dict | None:
+    def find_build(self, row: Mapping[str, Any]) -> dict | None:
         """Find a published build using the same row contract as the planner."""
         name = public_version(row)
         self._catalog_lookup(name)
@@ -87,14 +90,14 @@ class PublishedState:
         return {(r["triplet"], r["linkage"], r["license"]): r["recipe_hash"]
                 for r in rows} == current
 
-    def latest_release(self, job: dict) -> dict | None:
+    def latest_release(self, job: Mapping[str, Any]) -> dict | None:
         """Find the latest complete dated batch for the public version/channel."""
         name = public_version(job)
         self._catalog_lookup(name)
         return self._latest[name]
 
 
-def check_reuse(job: dict, record: dict) -> None:
+def check_reuse(job: Mapping[str, Any], record: dict) -> None:
     """Validate published reuse without importing publication or GitHub APIs."""
     validate_dated_record(record)
     if (build_key(job) != build_key(record)

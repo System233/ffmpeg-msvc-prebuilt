@@ -1,5 +1,8 @@
 """Native target invocation; vcpkg owns dependency resolution and cache reuse."""
 from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
 import json
 import os
 import subprocess
@@ -19,7 +22,7 @@ def load_job(job_env: str) -> BuildTarget:
     return job
 
 
-def install_target(job: dict, *, port: Path, paths: list[str], env: dict, run=None) -> None:
+def install_target(job: Mapping[str, Any], *, port: Path, paths: list[str], env: dict, run=None) -> None:
     """Compile stable FFmpeg and Tester using the same native command in CI and Repair."""
     if job["port"] != "ffmpeg" or job["tester_port"] != "ffmpeg-tester":
         raise ValueError("Invalid native target identity")

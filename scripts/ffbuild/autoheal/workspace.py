@@ -18,7 +18,7 @@ from ..identity import commit_sha, version_name, file_sha256
 from .scope import check_pr, version_recipe_changed, verify_pr_merge
 from ..process import git_text
 from ..acceptance import artifact_identity, target_identity
-from ..planner import require_coverage
+from ..planner import require_coverage, scheduled_rows
 from ..run_artifacts import plan_artifact_name, worker_variant
 from ..github import automatic_pr
 from ..master import snapshot
@@ -97,7 +97,7 @@ def read_collection(directory: Path, expected: str) -> dict:
                 if (src.get("plan_sha256") != digest or src.get("request") != req
                         or req["yaml"] != version or req["plan_attempt"] != generation
                         or row.get("yaml") != version or row.get("release_date") != req["date"]
-                        or row not in plan["jobs" if failed else "required"]):
+                        or row not in (scheduled_rows(plan) if failed else plan["required"])):
                     raise ValueError("Collected worker is not bound to its exact Plan")
                 identity = target_identity(row)
                 if identity in seen:
@@ -155,7 +155,7 @@ def assemble_base(root: Path, main: str, proposals: dict[str,dict],
     main = commit_sha(main)
     blobs = {}
     deferred = {}
-    owners = {}
+    owners: dict[str,dict[str,set[str]]] = {}
     for version,proposal in sorted(proposals.items()):
         try:
             blobs[version] = proposal_blobs(root,main,version,proposal)
@@ -214,7 +214,7 @@ def bind_collection(directory: Path, expected: str, *, root: Path = ROOT) -> dic
         raise ValueError("Collection must be bound on its exact trusted main checkout")
     if commit_sha(github.api(f"repos/{repo}/git/ref/heads/main")["object"]["sha"]) != main:
         raise ValueError("Main moved after collection")
-    opened = {}
+    opened: dict[str,list[int]] = {}
     for pr in github.collection(f"repos/{repo}/pulls?state=open&base=main","pulls"):
         try:
             authority = automatic_pr(pr,repo)
@@ -237,7 +237,7 @@ def bind_collection(directory: Path, expected: str, *, root: Path = ROOT) -> dic
         eligible.pop(version,None)
         deferred[version] = "Multiple authorized incidents for version"
     proposals = {}
-    production = set()
+    production: set[str] = set()
     targets = {}
     for version,incident in sorted(eligible.items()):
         pr = incident.get("pr")

@@ -4,17 +4,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import subprocess
 from pathlib import Path
+from ..process import git_text
 
 from .scope import check_worktree
 from ..github import step_summary
 from .trace import redact
-
-
-def _git(*args: str, cwd: Path | None = None) -> str:
-    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", check=True)
-    return result.stdout.strip()
 
 
 def prepare_workspace(workspace: dict) -> dict:
@@ -26,7 +21,7 @@ def prepare_workspace(workspace: dict) -> dict:
     from ..targets import ci_setting
     from ..deps import global_dependency_plan
     base = commit_sha(workspace["base_sha"])
-    if not workspace["targets"] or _git("rev-parse","HEAD") != base:
+    if not workspace["targets"] or git_text(None,"rev-parse","HEAD") != base:
         raise ValueError("Repair workspace requires its exact nonempty baseline")
     runtime = native.runtime_dir()
     runtime.mkdir(parents=True,exist_ok=True)
@@ -64,7 +59,7 @@ def require_ready(workspace: dict) -> None:
     from . import build as native
     if native.context() != workspace:
         raise ValueError("Prepared context differs from authenticated incident")
-    if _git("rev-parse", "HEAD") != workspace["base_sha"] or _git("status", "--porcelain", "--untracked-files=no"):
+    if git_text(None,"rev-parse", "HEAD") != workspace["base_sha"] or git_text(None,"status", "--porcelain", "--untracked-files=no"):
         raise ValueError("Prepared repair checkout is not the exact clean source")
     ready = json.loads((native.runtime_dir() / "ready.json").read_text(encoding="utf-8"))
     if ready != native.bindings():
@@ -97,7 +92,7 @@ def repair(output: Path) -> bool:
         logs.mkdir(parents=True,exist_ok=True)
         (logs/"repair-report.md").write_text(redact(report.read_text(encoding="utf-8")),encoding="utf-8")
     if code == 3:
-        if _git("rev-parse","HEAD") != base or check_worktree(authorization(workspace),base,Path.cwd(),allow_empty=True):
+        if git_text(None,"rev-parse","HEAD") != base or check_worktree(authorization(workspace),base,Path.cwd(),allow_empty=True):
             raise ValueError("Declined repair must leave the source unchanged")
         step_summary("## Repair\nNo safe fix proposed. See repair logs.")
         return False

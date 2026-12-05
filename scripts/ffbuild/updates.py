@@ -11,6 +11,7 @@ from pathlib import Path
 
 import yaml
 
+from .process import git_text
 from .versions import ROOT, versions, has_source, maintained_versions
 from .identity import UPSTREAM_URL, UPSTREAM_REPOSITORY
 
@@ -19,18 +20,13 @@ UPSTREAM = UPSTREAM_URL + ".git"
 _TAG = re.compile(r"refs/tags/n(\d+)\.(\d+)(?:\.(\d+))?(?:\^\{\})?$")
 
 
-def _git(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True,
-                          text=True, check=True)
-
-
 def select_new_versions(tags: set[tuple[int, int, int]], local: list[str]) -> list[str]:
     """Advance maintained release lines, never backfill missing historical tags."""
     def format_tag(version):
         a, b, c = version
         return f"{a}.{b}.{c}" if c else f"{a}.{b}"
 
-    known = {}
+    known: dict[tuple[int,...],tuple[int,...]] = {}
     for name in local:
         number = tuple(map(int, name.split(".")))
         number += (0,) * (3 - len(number))
@@ -52,14 +48,14 @@ def select_new_versions(tags: set[tuple[int, int, int]], local: list[str]) -> li
 
 def discover() -> list[str]:
     """Discover only new stable releases, never historical gaps."""
-    output = _git("ls-remote", "--tags", UPSTREAM).stdout
+    output = git_text(ROOT,"ls-remote", "--tags", UPSTREAM)
     tags: set[tuple[int, int, int]] = set()
     for line in output.splitlines():
         if "\t" not in line:
             continue
         match = _TAG.fullmatch(line.split("\t", 1)[1])
         if match:
-            number = tuple(int(x or 0) for x in match.groups())
+            number = (int(match[1]),int(match[2]),int(match[3] or 0))
             if number[0] >= 3:
                 tags.add(number)
     return select_new_versions(tags, [v for v in versions() if has_source(v)])
@@ -113,7 +109,7 @@ def published_predecessor(version: str, *, data: Path) -> tuple[str,str] | None:
 
 def _recipe_delta(base: dict, desired: dict) -> dict:
     """Materialize a snapshot delta, never an extends chain to an older patch."""
-    result = {}
+    result: dict = {}
     for key in sorted(base.keys()-desired.keys()):
         result[key] = None
     for key,value in desired.items():
@@ -145,8 +141,8 @@ def inherited_recipe(version: str, predecessor: tuple[str,str], base: str,
             r["tag"] == tag for r in _eligible_publications(name,data)):
         raise ValueError("Inherited recipe is not an eligible published release")
     base = commit_sha(base)
-    commit = commit_sha(_git("rev-parse",f"refs/tags/{tag}^{{commit}}").stdout.strip())
-    _git("merge-base","--is-ancestor",commit,base)
+    commit = commit_sha(git_text(ROOT,"rev-parse",f"refs/tags/{tag}^{{commit}}"))
+    git_text(ROOT,"merge-base","--is-ancestor",commit,base)
     with tempfile.TemporaryDirectory(prefix="ffbuild-inherit-") as temp:
         published=Path(temp)/"published"
         _tree(ROOT,commit,published)
@@ -250,8 +246,8 @@ def _recover_proposal(version: str, branch: str, remote: str, original: str, che
     if len(parents) != 1:
         raise ValueError("Orphan proposal must be one commit")
     parent = commit_sha(parents[0]["sha"])
-    _git("fetch", "origin", sha)
-    _git("merge-base", "--is-ancestor", parent, original)
+    git_text(ROOT,"fetch", "origin", sha)
+    git_text(ROOT,"merge-base", "--is-ancestor", parent, original)
     import tempfile
     from .autoheal.scope import _tree
     with tempfile.TemporaryDirectory(prefix="ffbuild-proposal-") as temp:
@@ -263,7 +259,7 @@ def _recover_proposal(version: str, branch: str, remote: str, original: str, che
     if set(paths) != {f"ffmpeg/{v}.yaml" for v in docs}:
         raise ValueError("Orphan proposal changed unexpected files")
     for name, expected in docs.items():
-        if yaml.safe_load(_git("show", f"{sha}:ffmpeg/{name}.yaml").stdout) != expected:
+        if yaml.safe_load(git_text(ROOT,"show", f"{sha}:ffmpeg/{name}.yaml")) != expected:
             raise ValueError("Orphan proposal content differs from expected source")
     return docs
 
@@ -273,7 +269,7 @@ def apply_versions(new: list[str], *, sha512: str = "") -> None:
     if not os.environ.get("GH_TOKEN"):
         raise RuntimeError("GH_TOKEN is required to create upstream version pull requests")
     subprocess.run(["gh", "auth", "setup-git"], cwd=ROOT, check=True)
-    original = _git("rev-parse", "HEAD").stdout.strip()
+    original = git_text(ROOT,"rev-parse", "HEAD")
     from .github import ensure_label
     from . import github
     from .spec import read_spec
@@ -302,7 +298,7 @@ def apply_versions(new: list[str], *, sha512: str = "") -> None:
                 # to create it again every day. Never overwrite its branch.
                 print(f"Already proposed: {version}")
                 continue
-            remote = _git("ls-remote", "origin", f"refs/heads/{branch}").stdout.strip()
+            remote = git_text(ROOT,"ls-remote", "origin", f"refs/heads/{branch}")
             checksum = sha512 or _source_sha512(version)
             if not re.fullmatch(r"[0-9a-f]{128}", checksum):
                 raise ValueError("Invalid source checksum")
@@ -314,21 +310,21 @@ def apply_versions(new: list[str], *, sha512: str = "") -> None:
             recipe = inherited_recipe(version,predecessor,original,source_root=ROOT,data=ROOT/"data") if predecessor else None
             docs = _proposal_documents(version, checksum, inherited=recipe)
             label = ensure_label(version)
-            _git("switch", "-c", branch)
+            git_text(ROOT,"switch", "-c", branch)
             try:
                 for name, declaration in docs.items():
                     path = ROOT / "ffmpeg" / f"{name}.yaml"
                     path.write_text(yaml.safe_dump(declaration, sort_keys=False), encoding="utf-8")
-                    _git("add", f"ffmpeg/{name}.yaml")
+                    git_text(ROOT,"add", f"ffmpeg/{name}.yaml")
                 message = ["-m", f"feat(ffmpeg): propose {version} build spec"]
                 if predecessor:
                     message.extend(["-m","Recipe-Source: "+predecessor[1]])
-                _git("commit", *message)
-                check_pr({version:True}, original, _git("rev-parse", "HEAD").stdout.strip(), ROOT)
-                _git("push", "-u", "origin", branch)
+                git_text(ROOT,"commit", *message)
+                check_pr({version:True}, original, git_text(ROOT,"rev-parse", "HEAD"), ROOT)
+                git_text(ROOT,"push", "-u", "origin", branch)
                 _create_proposal(version, branch, label, docs)
             finally:
-                _git("switch", "--detach", original)
+                git_text(ROOT,"switch", "--detach", original)
         except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as exc:
             errors.append(f"{version}: {exc}")
             print(f"::error::{version}: {exc}")

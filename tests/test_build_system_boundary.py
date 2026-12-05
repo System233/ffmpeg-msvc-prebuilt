@@ -6,12 +6,8 @@ vcpkg package identity and authored Consumer must remain ffmpeg/ffmpeg-tester.
 """
 from __future__ import annotations
 
-import contextlib
-import io
 import json
-import re
 import shutil
-import sys
 import tempfile
 import unittest
 from pathlib import Path

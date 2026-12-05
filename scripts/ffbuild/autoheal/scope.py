@@ -6,7 +6,6 @@ from pathlib import Path
 import subprocess
 from ..process import bounded, git_bytes
 
-import yaml as pyyaml
 
 from ..identity import version_name, commit_sha, UPSTREAM_REPOSITORY
 
@@ -243,7 +242,7 @@ def check_worktree(authorized: dict[str,bool], base: str, root: Path, *,
         if path not in delta:
             raise ValueError(f"Staged change hidden by worktree: {path}")
     runtime_files = {"agent_context.json", "fix_report.md"}
-    runtime_dirs = set()
+    runtime_dirs: set[str] = set()
     for path in git_bytes(root, "ls-files", "--others", "--exclude-standard", "-z").decode("utf-8").split("\0"):
         if not path or path in runtime_files or path.split("/")[0] in runtime_dirs:
             continue

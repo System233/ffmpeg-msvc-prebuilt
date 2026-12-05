@@ -1,7 +1,6 @@
 """Real Git refresh and promotion checks; network and native workers are fixtures."""
 import json
 import os
-import shutil
 import subprocess
 import unittest
 from pathlib import Path
@@ -283,7 +282,7 @@ class PromotionTests(unittest.TestCase):
         self.assertEqual(PIN,{k:plan["request"][k] for k in PIN})
         self.assertEqual(16,len(plan["jobs"]))
         evidence={target_identity(row):{"record":{"target":target_identity(row),"variant":row["id"]},
-                    "release_date":"2026-12-03"} for row in plan["jobs"]}
+                    "release_date":"2026-12-03"} for row in plan["required"]}
         apply_reuse(plan,evidence)
         self.assertEqual(16,len(plan["required"]))
         self.assertEqual([],plan["jobs"])

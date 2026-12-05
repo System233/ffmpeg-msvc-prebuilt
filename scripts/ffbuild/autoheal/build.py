@@ -10,13 +10,13 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from ..identity import UPSTREAM_URL
+from ..identity import SourcePin, UPSTREAM_URL
 
 from ffvcpkg import command as vcpkg_command, environment
 from ..native_build import install_target
 from ..package import _layout, _read_control
-from ..targets import Target, compile_target, load_targets, parse_package
-from ..sdk_validation import (_sdk_modules, expected_modules, tester_targets,
+from ..targets import Target, compile_target, parse_package
+from ..sdk_validation import (_sdk_modules, tester_targets,
                               assert_installed_evidence, validate_installed)
 from ..native_platform import (PE_MACHINE as _MACHINE, NATIVE_RUNTIME_TRIPLETS as _NATIVE_RUNTIME,
                                pe_machine, coff_archive_machines, can_execute)
@@ -89,7 +89,7 @@ def spec_string(package: str, triplet: str) -> str:
     return package + ":" + triplet
 
 
-def source_for(data: dict, source: dict) -> dict:
+def source_for(data: dict, source: dict) -> SourcePin:
     from ..identity import resolve_source_pin
     return resolve_source_pin(source,data["target_yaml"],
                               snapshot=data["source_snapshot"] if data["target_yaml"] == "master" else None)
@@ -172,6 +172,8 @@ def _run(args: list[str], *, env: dict, log: Path, cwd: Path = ROOT) -> None:
     with log.open("w", encoding="utf-8") as stream:
         with subprocess.Popen(args, cwd=cwd, env=env, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") as proc:
+            if proc.stdout is None:
+                raise RuntimeError("Native build output pipe unavailable")
             for line in proc.stdout:
                 stream.write(line)
                 print(line, end="", flush=True)
@@ -270,7 +272,7 @@ def verify_outputs(job: dict) -> dict:
             binaries.extend(dlls)
     if any(pe_machine(path) != _MACHINE[triplet] for path in binaries):
         raise BuildFailure("Target PE architecture mismatch")
-    runtime = {"status": "skipped", "reason": "host_architecture_incompatible"}
+    runtime: dict = {"status": "skipped", "reason": "host_architecture_incompatible"}
     execute = can_execute(triplet)
     if triplet in _NATIVE_RUNTIME and not execute:
         raise EnvironmentFailure("Required native x64/x86 runtime execution is unavailable")

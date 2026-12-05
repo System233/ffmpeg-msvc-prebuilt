@@ -121,8 +121,8 @@ def generate_port(config_name: str, *, destination: Path, ref: str = "",
     recipe_only = (config_name == "master" and
                    dict(ref=source_version, commit=ref, sha512=sha512) == recipe_snapshot())
     if config_name == "master":
-        if not recipe_only and (not source_version or
-                not re.fullmatch(r"n?\d+\.\d+[A-Za-z0-9.+-]*", source_version)):
+        if not source_version or (not recipe_only and (
+                not re.fullmatch(r"n?\d+\.\d+[A-Za-z0-9.+-]*", source_version))):
             raise ValueError("Master requires an upstream describe version or the symbolic recipe placeholder")
         version = "master" if recipe_only else source_version.removeprefix("n")
         if not re.fullmatch(r"[0-9a-f]{40}", ref):

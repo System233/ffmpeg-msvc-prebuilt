@@ -9,7 +9,7 @@ import subprocess
 import tarfile
 from itertools import islice
 from pathlib import Path
-from ..identity import file_sha256, UPSTREAM_REPOSITORY, UPSTREAM_URL
+from ..identity import file_sha256, UPSTREAM_URL
 from tempfile import TemporaryDirectory
 from . import projection, series
 from urllib.request import Request, build_opener, HTTPRedirectHandler, urlopen
@@ -19,7 +19,7 @@ from .build import version_for, source_for
 from .trace import redact
 from ..github import step_summary
 from .scope import _tree, MAX_PATCH, source_delta
-from ..process import bounded, git_text
+from ..process import bounded, git_text, git_bytes, PRIVATE_RUNNER_ENV
 from ..spec import read_spec, resolve_features, load_recipe, validate_repair_declaration
 from ..port import manifest_for, _policy_script
 from ..versions import ROOT
@@ -28,11 +28,11 @@ MAX_FILE = 4 * 1024 * 1024
 MAX_RESPONSE = 8 * 1024 * 1024
 
 STRING = {"type": "string"}
-FINDING = {"type": "object", "additionalProperties": False,
+FINDING: dict = {"type": "object", "additionalProperties": False,
            "properties": {"severity": {"type": "string", "enum": ["critical", "high", "medium", "low"]},
                           "location": STRING, "description": STRING, "remediation": STRING},
            "required": ["severity", "location", "description", "remediation"]}
-VERDICT = {"type":"object","additionalProperties":False,
+VERDICT: dict = {"type":"object","additionalProperties":False,
            "properties":{"decision":{"type":"string","enum":["approve","reject","inconclusive"]},
                          "summary":STRING,"findings":{"type":"array","items":FINDING},
                          "limitations":{"type":"array","items":STRING}},
@@ -94,13 +94,6 @@ def responses(config: APIConfig, body: dict) -> dict:
     return value
 
 
-def git(root: Path, *args: str) -> str:
-    env = {k: os.environ[k] for k in os.environ.keys() if k.upper() not in
-           {"OPENAI_API_KEY", "GH_TOKEN", "GITHUB_TOKEN"}}
-    return subprocess.check_output(["git", "-c", "core.hooksPath=/dev/null", *args],
-                                   cwd=root, env=env, text=True, encoding="utf-8").strip()
-
-
 class Context:
     """Only named evidence is readable; no shell, arbitrary URL or candidate execution."""
     def __init__(self, before: Path, after: Path, source: dict, scratch: Path, base: str, root: Path, logs: Path | None = None, *, original_logs: Path | None = None):
@@ -128,14 +121,14 @@ class Context:
             if sha.hexdigest() != digest:
                 raise ValueError("Upstream source checksum mismatch")
             self.archive = archive
-        with tarfile.open(self.archive, "r:gz") as archive:
-            first = archive.next()
+        with tarfile.open(self.archive, "r:gz") as tar:
+            first = tar.next()
             if not first or not first.isdir() or "/" in first.name.rstrip("/"):
                 raise ValueError("Unexpected upstream archive layout")
-            member = archive.getmember(first.name.rstrip("/") + "/" + path)
+            member = tar.getmember(first.name.rstrip("/") + "/" + path)
             if not member.isfile() or member.size > MAX_FILE:
                 raise ValueError("Unsupported upstream file")
-            stream = archive.extractfile(member)
+            stream = tar.extractfile(member)
             if stream is None:
                 raise ValueError("Missing upstream file")
             return stream.read(MAX_FILE + 1)
@@ -178,9 +171,10 @@ class Context:
             elif path.startswith(("scripts/cmake/", "ports/", "triplets/")) or path == "vcpkg-configuration.json":
                 # These files cannot be modified by candidate scope. Read pinned Git blobs.
                 blob = self.base + ":" + path
-                if int(git(self.root, "cat-file", "-s", blob)) > MAX_FILE:
+                env = {k:os.environ[k] for k in os.environ.keys() if k.upper() not in PRIVATE_RUNNER_ENV}
+                if int(git_text(self.root, "cat-file", "-s", blob,env=env)) > MAX_FILE:
                     raise ValueError("Oversized context file")
-                raw = git(self.root, "show", blob).encode("utf-8")
+                raw = git_bytes(self.root,"show",blob,env=env)
             else:
                 raise ValueError("Path outside approved evidence roots")
         else:
@@ -292,7 +286,7 @@ def _review_group(root: Path, workspace: dict, delivery: dict, report: dict, tex
                 if not delivery["scope"][v]:
                     check_contract(v,main,after,data)
                 expected=source_for(data,original["source"])
-                source={key:expected[key] for key in ("ref","sha512")}
+                source={"ref":expected["ref"],"sha512":expected["sha512"]}
                 for failed in (target["diagnostics"] if target else []):
                     if failed["row"]["source_pin"]!=expected:
                         raise ValueError("Collected source pin differs from actual audited baseline")
@@ -435,7 +429,7 @@ def verify(root: Path, workspace: dict, candidate: Path, output: Path, *, repo: 
         if (record["audit_run"]!=int(os.environ["GITHUB_RUN_ID"])
                 or record["audit_attempt"]!=int(os.environ["FFBUILD_AUDIT_ATTEMPT"])):
             raise ValueError("Audit belongs to another workflow attempt")
-    selected=set()
+    selected: set[str] = set()
     destinations=set()
     for group in record["approved"]:
         delivery=group["delivery"]

@@ -7,6 +7,9 @@ effect. Missing evidence fails closed.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 import base64
 import hashlib
 import ipaddress
@@ -23,7 +26,7 @@ from .versions import ROOT, GENERATED_PORTS, config
 from .spec import resolve_features
 from .port import ffmpeg_port_name
 from .license_policy import POLICY_VERSION, scoped_compatibility, same_expression
-from .identity import PACKAGE_FORMAT_VERSION, resolve_source_pin
+from .identity import resolve_source_pin
 
 _NAME = re.compile(r"^[a-z0-9][a-z0-9+.-]*$")
 LICENSE_DECLARATIONS = ROOT / "licenses"
@@ -179,7 +182,7 @@ def reachable_ports(root: Path, triplet: str, primary: str = "ffmpeg") -> list[I
     return sorted(selected.values(), key=lambda x: (x.name, x.triplet))
 
 
-def declared_root_hosts(job: dict) -> set[str]:
+def declared_root_hosts(job: Mapping[str, Any]) -> set[str]:
     """Explicit root host flags from the version-specific generated recipe."""
     version = str(job["version"]).split("-", 1)[0]
     spec = resolve_features(config(job["yaml"]), version)
@@ -232,9 +235,9 @@ def verified_manifest_hosts(raw: bytes, spdx: dict, name: str,
 
 
 def verified_role_manifests(installed_root: Path, selected: list[InstalledPort],
-                            job: dict, documents: dict[tuple[str, str], dict]) -> dict[str, str]:
+                            job: Mapping[str, Any], documents: dict[tuple[str, str], dict]) -> dict[str, str]:
     """Find only exact recipe manifests; retain bytes only when needed for role proof."""
-    wanted = {}
+    wanted: dict[str,list[InstalledPort]] = {}
     for port in selected:
         key = (port.name, port.triplet)
         if digest := manifest_sha256(documents[key]):
@@ -279,9 +282,12 @@ def verified_role_manifests(installed_root: Path, selected: list[InstalledPort],
 
 def manifest_host_edges(encoded: dict[str, str], documents: dict[tuple[str, str], dict],
                         features: dict[tuple[str, str], set[str]]) -> dict[tuple[str, str], set[str]]:
-    result = {}
+    result: dict[tuple[str,str],set[str]] = {}
     for package, content in encoded.items():
-        key = tuple(package.split(":", 1))
+        name, sep, triplet = package.partition(":")
+        if not sep:
+            raise ValueError(f"Invalid recipe role evidence: {package}")
+        key = (name,triplet)
         if key not in documents or key not in features:
             raise ValueError(f"Unknown recipe role evidence: {package}")
         raw = base64.b64decode(content, validate=True)
@@ -527,7 +533,7 @@ def _json(data: dict) -> bytes:
     return (json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def _source_provenance(job: dict) -> dict:
+def _source_provenance(job: Mapping[str, Any]) -> dict:
     selected = config(job["yaml"]) if job.get("yaml") != "master" else config("master")
     source = selected.get("source", {})
     files = []
@@ -545,7 +551,7 @@ def _source_provenance(job: dict) -> dict:
             "source_sha512":pin["sha512"],"patches":files}
 
 
-def compliance_files(installed_root: Path, job: dict, *,
+def compliance_files(installed_root: Path, job: Mapping[str, Any], *,
                      ffmpeg_copyright: Path,
                      source_tree: Path | None = None) -> tuple[dict[str, bytes], dict[str, bytes], dict]:
     """Return public license files, internal raw evidence and compliance summary.
@@ -760,13 +766,13 @@ def distribution_evidence(read: Callable[[str], bytes], provenance: dict) -> dic
         if raw != main:
             append(f"FFmpeg upstream {name}", raw)
     packages = []
-    extracted = {}
+    extracted: dict[str,dict] = {}
     relationships = [{"spdxElementId": "SPDXRef-DOCUMENT", "relationshipType": "DESCRIBES",
                       "relatedSpdxElement": ids[root]}]
     for key, p in by_key.items():
         base = f"LICENSES/{p['name']}-{p['triplet']}/"
         native = json.loads(read(base + "vcpkg.spdx.json"))
-        binary = next((row for row in native.get("packages", []) if row.get("SPDXID") == "SPDXRef-binary"), {})
+        binary: dict = next((row for row in native.get("packages", []) if row.get("SPDXID") == "SPDXRef-binary"), {})
         if key != root and p["scope"] == "target-candidate":
             append(f"{p['name']} {p['version']}#{p['port_revision']} ({p['triplet']})", read(base + "copyright"))
         local = p.get("license_declaration")

@@ -1,8 +1,6 @@
 """Tests for ffbuild.data_git."""
 import subprocess
-import sys
 import unittest
-from pathlib import Path
 from unittest import mock
 
 from ffbuild.data_git import (

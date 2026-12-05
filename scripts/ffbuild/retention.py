@@ -36,7 +36,7 @@ def _retention_order(row: dict):
     return (created, release_order(created.date().isoformat(), row["release_tag"]))
 
 
-def retention_keep_tags(versions):
+def retention_keep_tags(versions: list[dict]) -> set[str]:
     keep_tags: set[str] = set()
 
     # < 7 days: keep everything
@@ -77,12 +77,12 @@ def retention_keep_tags(versions):
     return keep_tags
 
 
-def process_snapshots(data_dir: Path, *, dry_run: bool = False) -> tuple[int, int]:
-    # The script can be launched directly by the existing retention Workflow.
+def _retention_plan(data_dir: Path) -> tuple[dict, dict[int,dict], list[dict], set[str]]:
+    """Load the catalog once and derive one deletion set for local and remote use."""
     from ffbuild import catalog
     manifest = catalog.require_manifest(data_dir)
-    shards = {}
-    versions = []
+    shards: dict[int,dict] = {}
+    candidates: list[dict] = []
     now = datetime.now(timezone.utc)
     for year in manifest["master"]:
         path = catalog.shard_path(data_dir, "master", year)
@@ -92,63 +92,14 @@ def process_snapshots(data_dir: Path, *, dry_run: bool = False) -> tuple[int, in
         shards[year] = shard
         for release in shard["releases"]:
             created = datetime.fromisoformat(release["date"]).replace(tzinfo=timezone.utc)
-            versions.append({"created": created, "age_days": (now - created).days,
-                             "release_tag": release["tag"]})
-    keep = retention_keep_tags(versions)
-    deleted = [row["release_tag"] for row in versions if row["release_tag"] not in keep]
-    if not dry_run:
-        for year, shard in shards.items():
-            filtered = [r for r in shard["releases"] if r["tag"] in keep]
-            if filtered == shard["releases"]:
-                continue
-            path = catalog.shard_path(data_dir, "master", year)
-            if filtered:
-                catalog.write_json(path, dict(shard, releases=filtered))
-            else:
-                path.unlink()
-                manifest["master"].remove(year)
-        catalog.write_json(data_dir / "index.json", manifest)
-    for tag in deleted:
-        print(f"DELETE_RELEASE:{tag}")
-    return len(versions) - len(deleted), len(deleted)
-
-
-def apply_remote_retention(data_dir: Path) -> tuple[int, int]:
-    """Delete verified Master prereleases, never refs; commit later."""
-    from ffbuild import catalog
-    from ffbuild.publication import _release_api, _run
-    from ffbuild.github import repository
-    manifest = catalog.require_manifest(data_dir)
-    shards = {}
-    candidates = []
-    now = datetime.now(timezone.utc)
-    for year in manifest["master"]:
-        path = catalog.shard_path(data_dir, "master", year)
-        if not path.is_file():
-            raise ValueError("Missing Master catalog shard")
-        shard = catalog.load_shard(data_dir, "master", year)
-        shards[year] = shard
-        for item in shard["releases"]:
-            created = datetime.fromisoformat(item["date"]).replace(tzinfo=timezone.utc)
-            tag = item["tag"]
-            if not (re.fullmatch(r"ffmpeg-master-[0-9]{6}(?:R[2-9][0-9]*|R1[0-9]+)?", tag)
-                    or re.fullmatch(r"ffmpeg-n?[0-9]+\.[A-Za-z0-9.+-]*-[0-9]+-g[0-9a-f]+(?:-r[0-9]+)?", tag)):
-                raise ValueError(f"Refusing non-Master retention candidate: {tag}")
-            candidates.append({"created": created, "age_days": (now-created).days, "release_tag": tag})
+            candidates.append({"created": created, "age_days": (now-created).days,
+                               "release_tag": release["tag"]})
     keep = retention_keep_tags(candidates)
-    delete = {r["release_tag"] for r in candidates} - keep
-    # No local index mutation before all remote operations are confirmed.
-    for tag in sorted(delete):
-        release = _release_api(tag)
-        if release is not None:
-            if release.get("tag_name") != tag or release.get("draft") is not False or release.get("prerelease") is not True:
-                raise ValueError(f"Refusing to delete non-snapshot or draft Release: {tag}")
-            if type(release.get("id")) is not int or release["id"] <= 0:
-                raise ValueError("Invalid GitHub Release identity")
-            _run("gh", "api", f"repos/{repository()}/releases/{release['id']}", "--method", "DELETE")
-            if _release_api(tag) is not None:
-                raise RuntimeError(f"Release deletion not confirmed: {tag}")
-        print(f"CONFIRMED_RELEASE_REMOVED:{tag}")
+    return manifest, shards, candidates, {r["release_tag"] for r in candidates} - keep
+
+
+def _prune_catalog(data_dir: Path, manifest: dict, shards: dict[int,dict], delete: set[str]) -> None:
+    from ffbuild import catalog
     for year, shard in shards.items():
         filtered = [r for r in shard["releases"] if r["tag"] not in delete]
         if filtered == shard["releases"]:
@@ -160,6 +111,40 @@ def apply_remote_retention(data_dir: Path) -> tuple[int, int]:
             path.unlink()
             manifest["master"].remove(year)
     catalog.write_json(data_dir / "index.json", manifest)
+
+
+def process_snapshots(data_dir: Path, *, dry_run: bool = False) -> tuple[int, int]:
+    manifest, shards, candidates, delete = _retention_plan(data_dir)
+    if not dry_run:
+        _prune_catalog(data_dir, manifest, shards, delete)
+    for tag in sorted(delete):
+        print(f"DELETE_RELEASE:{tag}")
+    return len(candidates)-len(delete), len(delete)
+
+
+def apply_remote_retention(data_dir: Path) -> tuple[int, int]:
+    """Delete verified Master prereleases, never refs; commit later."""
+    from ffbuild.github import release_by_tag, delete_release
+    manifest, shards, candidates, delete = _retention_plan(data_dir)
+    # Validate the entire Master namespace before any remote operation.
+    for item in candidates:
+        tag = item["release_tag"]
+        if not (re.fullmatch(r"ffmpeg-master-[0-9]{6}(?:R[2-9][0-9]*|R1[0-9]+)?", tag)
+                or re.fullmatch(r"ffmpeg-n?[0-9]+\.[A-Za-z0-9.+-]*-[0-9]+-g[0-9a-f]+(?:-r[0-9]+)?", tag)):
+            raise ValueError(f"Refusing non-Master retention candidate: {tag}")
+    # No local index mutation before all remote operations are confirmed.
+    for tag in sorted(delete):
+        release = release_by_tag(tag)
+        if release is not None:
+            if release.get("tag_name") != tag or release.get("draft") is not False or release.get("prerelease") is not True:
+                raise ValueError(f"Refusing to delete non-snapshot or draft Release: {tag}")
+            if type(release.get("id")) is not int or release["id"] <= 0:
+                raise ValueError("Invalid GitHub Release identity")
+            delete_release(release["id"])
+            if release_by_tag(tag) is not None:
+                raise RuntimeError(f"Release deletion not confirmed: {tag}")
+        print(f"CONFIRMED_RELEASE_REMOVED:{tag}")
+    _prune_catalog(data_dir, manifest, shards, delete)
     return len(candidates)-len(delete), len(delete)
 
 

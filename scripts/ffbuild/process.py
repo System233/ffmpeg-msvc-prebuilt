@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -31,7 +32,7 @@ def run_bounded(args, *, env=None, cwd=None, check=False, timeout=None):
             p.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             expired = True
-            if os.name == "nt":
+            if sys.platform == "win32":
                 try:
                     subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"],
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -67,12 +68,12 @@ def bounded(path: Path, limit: int) -> bytes:
     return data
 
 
-def git_bytes(root: Path, *args: str) -> bytes:
+def git_bytes(root: Path | None, *args: str, env: dict | None = None) -> bytes:
     """Exact Git object data; disable replacement objects and repository hooks."""
     return subprocess.check_output(
         ["git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null", *args],
-        cwd=root)
+        cwd=root, env=env)
 
 
-def git_text(root: Path, *args: str) -> str:
-    return git_bytes(root,*args).decode("utf-8").replace("\r\n","\n").replace("\r","\n").strip()
+def git_text(root: Path | None, *args: str, env: dict | None = None) -> str:
+    return git_bytes(root,*args,env=env).decode("utf-8").replace("\r\n","\n").replace("\r","\n").strip()

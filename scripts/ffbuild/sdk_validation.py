@@ -1,6 +1,9 @@
 """Independent consumer acceptance of installed and public FFmpeg SDKs."""
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 import os
 import shlex
 import shutil
@@ -162,7 +165,7 @@ def public_case_ids(features, *, linkage):
     return sorted(cases)
 
 
-def assert_report(record, suite: str, row: dict) -> None:
+def assert_report(record, suite: str, row: Mapping[str, Any]) -> None:
     """Verify every required native case against the immutable planned target.
 
     This verifier also runs on Ubuntu: runtime eligibility is checked from
@@ -257,9 +260,9 @@ def _verify_pkgconfig(pkgconf: Path, prefix: Path, selected: Path):
             output = _run([pkgconf, *flags, "--cflags", "--libs", name], env=env)
             tokens = shlex.split(output)
             for flag, directory in (("-I", prefix / "include"), ("-L", selected / "lib")):
-                matches = [Path(token[len(flag):]).resolve() for token in tokens
-                           if token.startswith(flag) and len(token) > len(flag)]
-                if directory.resolve() not in matches:
+                matching_paths = [Path(token[len(flag):]).resolve() for token in tokens
+                                  if token.startswith(flag) and len(token) > len(flag)]
+                if directory.resolve() not in matching_paths:
                     raise ValueError(f"Invalid pkg-config {flag} path for {name}: {output}")
             if "-l" + module not in tokens:
                 raise ValueError(f"Missing pkg-config module library for {name}: {output}")
@@ -598,7 +601,7 @@ def validate_archives(binary: Path, debug: Path | None, *, triplet: str,
 
 
 def validate_directory(directory: Path, *, generator: str = MSVC_GENERATOR,
-                       pkgconf: Path | None = None, expected_job: dict | None = None):
+                       pkgconf: Path | None = None, expected_job: Mapping[str, Any] | None = None):
     from .identity import METADATA_SUFFIX, metadata_name
     records = sorted(directory.glob("*"+METADATA_SUFFIX))
     if len(records) != 1:

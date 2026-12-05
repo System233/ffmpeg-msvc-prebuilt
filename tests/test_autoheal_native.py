@@ -1,5 +1,4 @@
 """Representative validation and cross-architecture binary checks."""
-import copy
 import hashlib
 import os
 import json
@@ -201,7 +200,7 @@ class NativeValidation(unittest.TestCase):
             try:
                 os.chdir(root)
                 with mock.patch.object(build,"runtime_dir",return_value=root/"runtime"), \
-                     mock.patch.object(repair,"_git",return_value=sha):
+                     mock.patch.object(repair,"git_text",return_value=sha):
                     prepared=repair.prepare_workspace(workspace)
                     self.assertEqual(["arm64-windows","x64-windows"],json.loads(prepared["triplets"]))
                     ports={v:root/"runtime/ports"/ffmpeg_port_name(v) for v in workspace["targets"]}

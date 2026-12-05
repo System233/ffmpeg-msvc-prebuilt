@@ -1,6 +1,8 @@
 """Shared Responses endpoint configuration. Never downgrade the protocol."""
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import os
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -13,7 +15,7 @@ class APIConfig:
     model: str
 
 
-def endpoint_config(env: dict, *, audit: bool = False) -> tuple[str, str]:
+def endpoint_config(env: Mapping[str, str], *, audit: bool = False) -> tuple[str, str]:
     """Resolve non-secret provider configuration only."""
     url = (env.get("OPENAI_BASE_URL", "").strip() or "https://api.openai.com/v1").rstrip("/")
     model = (env.get("OPENAI_AUDIT_MODEL", "").strip() if audit else "") or env.get("OPENAI_MODEL", "").strip()

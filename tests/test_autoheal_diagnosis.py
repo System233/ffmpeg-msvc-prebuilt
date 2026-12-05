@@ -1,15 +1,13 @@
 """Policy regressions: diagnostics are eligible, candidates remain untrusted."""
 from __future__ import annotations
 
-import json
-import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
 
 from ffbuild.autoheal import policy, repair, collect
-from test_autoheal import artifact, job, plan_row, run_data, SOURCE_LOG, SHA
+from test_autoheal import job, plan_row, SOURCE_LOG, SHA
 
 
 def failed_patch(root, line=7816, index="001", patch="0068-dependencies-master.patch"):
@@ -95,7 +93,7 @@ class DeclineContract(unittest.TestCase):
             data={"base_sha":SHA,"targets":{"master":{"allow_new":False}}}
             with mock.patch.dict("os.environ",{"OPENAI_BASE_URL":"https://example.invalid/v1","OPENAI_MODEL":"fixture","OPENAI_API_KEY":"fixture-only"}), \
                  mock.patch.object(build,"context",return_value=data), \
-                 mock.patch.object(repair,"_git",return_value=SHA), \
+                 mock.patch.object(repair,"git_text",return_value=SHA), \
                  mock.patch("ffbuild.autoheal.runner.PiSession"), \
                  mock.patch.object(build,"runtime_dir",return_value=Path(temp)), \
                  mock.patch("ffbuild.autoheal.runner.supervise",return_value=3), \

@@ -1,6 +1,9 @@
 """Verify a complete automatic PR matrix without downloading distribution ZIPs."""
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 import argparse
 import json
 import os
@@ -10,14 +13,14 @@ from tempfile import TemporaryDirectory
 from .acceptance import target_identity
 from . import github
 from .identity import commit_sha
-from .planner import require_coverage, plan_file, plan_files, read_version_plan
+from .planner import require_coverage, plan_file, plan_files, read_version_plan, scheduled_rows, reuse_rows
 from .run_artifacts import plan_artifact, verify_workers
 from .state import PublishedState, check_reuse
 from .targets import load_targets, require_complete_targets
 from .worker_reuse import trusted_pr_run, pr_plan_commit, verify_reuse
 
 
-def derive_required(version: str, plan: dict, *, pr: dict, source: Path, output: Path) -> list[dict]:
+def derive_required(version: str, plan: Mapping[str, Any], *, pr: dict, source: Path, output: Path) -> list[dict]:
     """Regenerate expected identities from inert PR blobs using trusted base code."""
     from .recipe import VersionRecipe
     from .release_trigger import master_pr_pin
@@ -30,7 +33,7 @@ def derive_required(version: str, plan: dict, *, pr: dict, source: Path, output:
     return rows
 
 
-def verify_matrix(plan: dict, path: Path, *, version: str, run_id: int,
+def verify_matrix(plan: Mapping[str, Any], path: Path, *, version: str, run_id: int,
                   generation: int, commit: str, pr_number: int,
                   history: list, artifacts: list[dict], state: PublishedState, expected_rows: list[dict]) -> None:
     if plan.get("schema") != 3 or plan.get("blocked") or "required" not in plan:
@@ -42,9 +45,9 @@ def verify_matrix(plan: dict, path: Path, *, version: str, run_id: int,
     identities = {target_identity(row) for row in plan["required"]}
     if len(identities) != len(plan["required"]):
         raise ValueError("Duplicate PR acceptance identity")
-    verify_workers(plan["jobs"],history,generation,artifacts,run_id=run_id,
+    verify_workers(scheduled_rows(plan),history,generation,artifacts,run_id=run_id,
                    plan_file_path=path,repository_commit=commit)
-    for entry in plan["reuse"]:
+    for entry in reuse_rows(plan):
         row = entry["job"]
         if "worker" in entry:
             continue
@@ -53,7 +56,7 @@ def verify_matrix(plan: dict, path: Path, *, version: str, run_id: int,
         current = state.find_build(row)
         if current != record:
             raise ValueError("Published acceptance changed since planning; replan")
-    verify_reuse(plan["reuse"], pr_number=pr_number)
+    verify_reuse(reuse_rows(plan), pr_number=pr_number)
 
 
 def verify(*, environ=None, state=None) -> None:

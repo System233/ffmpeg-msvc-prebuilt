@@ -112,7 +112,7 @@ class NativePublication(unittest.TestCase):
                 job["license"],abi_hash=legacy["abi_hash"])
             register_release(root/"data",[legacy])
             state=PublishedState(directory=root/"data")
-            self.assertEqual([job],plan_builds({"schema":3,"jobs":[job]},state=state)["jobs"])
+            self.assertEqual([job["id"]],plan_builds({"schema":3,"jobs":[job]},state=state)["jobs"])
             self.assertEqual(legacy["abi_hash"],state.latest_release(job)["variants"][0]["abi_hash"])
             for key,value in (("abi_hash","a"*64),("recipe_abi","b"*64),("revision",0)):
                 invalid=dict(job,**{key:value})
@@ -122,7 +122,7 @@ class NativePublication(unittest.TestCase):
                     with mock.patch.dict(os.environ,{"FFBUILD_JOB":json.dumps(invalid)}):
                         with self.assertRaisesRegex(ValueError,"not recipe inputs"):
                             load_job("FFBUILD_JOB")
-            self.assertEqual(job,plan_builds({"schema":3,"jobs":[job]},state=state)["jobs"][0])
+            self.assertEqual(job["id"],plan_builds({"schema":3,"jobs":[job]},state=state)["jobs"][0])
 
 
     def test_recipe_packaging_and_data_dedup_ignore_observed_abi(self):

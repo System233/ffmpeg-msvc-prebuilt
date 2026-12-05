@@ -1,11 +1,13 @@
 """Reuse completed workers from trusted production and scoped PR runs."""
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from typing import Any
+
 import os
 import argparse
 import json
 import subprocess
-from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,7 +15,7 @@ from tempfile import TemporaryDirectory
 from .acceptance import artifact_identity, target_identity, WorkerEvidence
 from . import github
 from .identity import commit_sha
-from .planner import require_coverage, plan_file, read_version_plan
+from .planner import BuildPlan, require_coverage, plan_file, read_version_plan, scheduled_rows, reuse_rows
 from . import run_artifacts
 from .run_artifacts import worker_evidence
 
@@ -67,7 +69,7 @@ def ancestor(base: str, head: str) -> bool:
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
-def pr_plan_commit(run: dict, authority: tuple[dict, dict[str,bool]], request: dict) -> str:
+def pr_plan_commit(run: dict, authority: tuple[dict, dict[str,bool]], request: Mapping[str, Any]) -> str:
     """Verify the actual GitHub merge tree and scope before trusting any record."""
     from .autoheal.scope import verify_pr_merge
     pr, authorized = authority
@@ -91,7 +93,7 @@ def pr_plan_commit(run: dict, authority: tuple[dict, dict[str,bool]], request: d
 
 
 
-def load_run(run: dict, wanted: dict[str, dict], *, pr_number: int | None = None,
+def load_run(run: dict, wanted: Mapping[str, Mapping[str, Any]], *, pr_number: int | None = None,
              before_attempt: int | None = None) -> dict:
     """Find exact native successes, including generations before a regenerated Plan.
 
@@ -146,10 +148,10 @@ def load_run(run: dict, wanted: dict[str, dict], *, pr_number: int | None = None
                         continue
                     source_commit = commit_sha(run["head_sha"])
                 else:
-                    if version not in authority[1]:
+                    if authority is None or version not in authority[1]:
                         continue
                     source_commit = pr_plan_commit(run, authority, request)
-                for row in plan["jobs"]:
+                for row in scheduled_rows(plan):
                     if row.get("yaml") != version or "source_pin" not in row or row["id"] not in workers:
                         continue
                     identity = target_identity(row)
@@ -169,7 +171,7 @@ def load_run(run: dict, wanted: dict[str, dict], *, pr_number: int | None = None
     return result
 
 
-def discover(rows: list[dict], *, current_run: int, pr_number: int | None = None,
+def discover(rows: Sequence[Mapping[str, Any]], *, current_run: int, pr_number: int | None = None,
              current_attempt: int = 1, same_run_only: bool = False) -> dict[str, WorkerEvidence]:
     wanted = {target_identity(row):row for row in rows}
     if not wanted:
@@ -214,28 +216,25 @@ def discover(rows: list[dict], *, current_run: int, pr_number: int | None = None
     return result
 
 
-def apply_reuse(plan: dict, evidence: dict) -> None:
+def apply_reuse(plan: BuildPlan, evidence: dict) -> None:
     """Keep required coverage unchanged and remove only exact accepted workers."""
     pending = []
-    for row in plan["jobs"]:
+    for row in scheduled_rows(plan):
         identity = target_identity(row)
         source = evidence.get(identity)
         if (source and source["record"]["target"] == identity and
                 source["record"]["variant"] == row["id"] and
                 source["release_date"] <= row["release_date"]):
-            plan["reuse"].append({"job":row,"worker":source})
+            plan["reuse"].append({"id":row["id"],"worker":source})
         else:
-            pending.append(row)
+            pending.append(row["id"])
     plan["jobs"] = pending
-    counts = Counter(row["version"] for row in pending)
-    for entry in plan["versions"]:
-        entry["pending_variants"] = counts[entry["version"]]
     require_coverage(plan)
 
 
 def verify_reuse(entries: list[dict], *, pr_number: int | None = None) -> None:
     """Recheck compact remote evidence, without downloading distribution ZIPs."""
-    groups = {}
+    groups: dict[int,list[dict]] = {}
     for entry in entries:
         if "worker" in entry:
             groups.setdefault(entry["worker"]["record"]["run_id"], []).append(entry)
@@ -281,14 +280,14 @@ def collect_release(plan_attempt: int, dest: Path, plan_path: Path, version: str
         request = plan["request"]
         if request.get("repository_commit") != sha or request.get("production") is not True:
             raise ValueError("Plan differs from this production source and attempt")
-        records = run_artifacts.verify_workers(plan["jobs"],history,number,listing,run_id=run_id,
+        records = run_artifacts.verify_workers(scheduled_rows(plan),history,number,listing,run_id=run_id,
                                  plan_file_path=file,repository_commit=sha)
         if dest.exists() and any(dest.iterdir()):
             raise ValueError("Artifact destination must be empty")
         dest.mkdir(parents=True, exist_ok=True)
         for record in records.values():
             run_artifacts.download_verified_payload(record,dest)
-        recover(plan.get("reuse", []), dest)
+        recover(reuse_rows(plan), dest)
         plan_path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
 
 

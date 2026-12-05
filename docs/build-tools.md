@@ -286,3 +286,37 @@ target retains its original build date. There is no duplicate top-level
 Plan date. The internal worker proof digest covers all target fields except
 the derived variant ID and build date. Previous transient proofs must be
 replanned; published recipe identities and archive naming remain unchanged.
+
+### Publication boundaries
+
+Native Workers call the offline distribution verifier directly. It verifies
+ZIP layout, audit provenance, source/recipe identity, exact catalog records
+and reuse bindings before the publisher is allowed to perform network
+operations. Publication authorization independently compares the complete
+planned target request against the configured recipe declarations, not just
+the architecture/license slots. The publisher handles immutable remote
+release transactions and catalog updates. There is no non-strict public
+create/upload path: a partial public release or a foreign staging draft is
+rejected, rather than filled in or overwritten.
+Plan version counts are derived by CLI display, not stored or updated in
+the acceptance contract.
+
+
+The Plan's required collection is the sole owner of complete BuildTargets.
+Scheduled jobs are variant IDs; reuse entries reference the same IDs with
+either a published record or a Worker proof. Every target must occur exactly
+once in the scheduled/reused partition. Execution and evidence consumers
+resolve those references locally. Old object-shaped job/reuse plans are
+rejected; the recipe inventory and public catalog formats are unchanged.
+
+
+GitHub Release transport (list, find, read, JSON writes, upload, delete)
+is owned by the shared GitHub module. Retention and publication use those
+same operations; transaction ownership and authorization remain with their
+callers. Git object reads and Git text execution use the shared process
+module, with exact byte reads for pinned audit blobs and credential-filtered
+environments where required. Human PR validation runs pinned Ruff lint checks over scripts and tests,
+and Mypy checks build tooling for Windows and Linux (including unannotated
+function bodies). Static analysis tools are not native build dependencies.
+Local and remote retention share a single catalog selection and pruning
+implementation; remote deletion is confirmed before any catalog mutation.

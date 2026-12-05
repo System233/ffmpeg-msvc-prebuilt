@@ -6,11 +6,13 @@ trusted main workflows; PRs have no publication credentials.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import json
 import os
 import re
 import subprocess
 from pathlib import Path
+from .process import git_text
 
 from .identity import date_suffix, utc_release_date
 from .identity import commit_sha, version_name, parse_tag
@@ -18,10 +20,6 @@ from .github import automatic_pr
 from .master import snapshot
 from . import github
 
-
-
-def git(*args: str, cwd: Path | None = None) -> str:
-    return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
 
 
 def event() -> dict:
@@ -49,7 +47,7 @@ def pr_gate(payload: dict, repo: str) -> dict:
     return {"versions": json.dumps(sorted(target),separators=(",",":"))}
 
 
-def prior_source_pins(environ: dict[str, str]) -> dict[str, dict]:
+def prior_source_pins(environ: Mapping[str, str]) -> dict[str, dict]:
     """Recover source pins from verified prior root Plans of this exact run."""
     attempt = int(environ.get("GITHUB_RUN_ATTEMPT") or "1")
     if attempt <= 1:
@@ -63,13 +61,13 @@ def prior_source_pins(environ: dict[str, str]) -> dict[str, dict]:
     artifacts = github.collection(f"repos/{github.repository()}/actions/runs/{run_id}/artifacts", "artifacts")
     history = list(attempts(run_id, attempt-1))
     generations = plan_generations(history, artifacts)
-    result = {}
+    result: dict[str,dict] = {}
     # A previous successful Plan may omit already published versions. Do not
     # forget earlier pins merely because a later Plan had no work for them.
     for number, artifact in reversed(list(generations.items())):
         if artifact is None:
             producer = plan_producer(next(jobs for n,_,jobs in history if n==number))
-            if producer.get("conclusion")=="success" and any(
+            if producer is not None and producer.get("conclusion")=="success" and any(
                     a.get("name")==plan_artifact_name(number) for a in artifacts):
                 raise ValueError("Previous Plan unavailable; start a new explicit build")
             continue
@@ -85,7 +83,7 @@ def prior_source_pins(environ: dict[str, str]) -> dict[str, dict]:
                         or request.get("production") is not True):
                     raise ValueError("Prior source pin differs from dispatch request")
                 prior={"version":name,"date":request["date"],"production":"true",
-                       **{k:request[k] for k in ("ref","commit","sha512")}}
+                       "ref":request["ref"],"commit":request["commit"],"sha512":request["sha512"]}
                 date_suffix(prior["date"])
                 if name=="master":
                     snapshot({k:prior[k] for k in ("ref","commit","sha512")})
@@ -95,7 +93,7 @@ def prior_source_pins(environ: dict[str, str]) -> dict[str, dict]:
     return result
 
 
-def prior_source_pin(environ: dict[str, str], version: str) -> dict | None:
+def prior_source_pin(environ: Mapping[str, str], version: str) -> dict | None:
     return prior_source_pins(environ).get(version)
 
 
@@ -112,7 +110,7 @@ def maintained_stable_versions(ref: str | None = None) -> list[str]:
 
 
 def main_head() -> str:
-    lines = git("ls-remote", "--exit-code", "origin", "refs/heads/main").split()
+    lines = git_text(None,"ls-remote", "--exit-code", "origin", "refs/heads/main").split()
     if len(lines) != 2 or lines[1] != "refs/heads/main":
         raise ValueError("Cannot resolve current main")
     return commit_sha(lines[0])
@@ -124,11 +122,11 @@ def automatic_publication_allowed(version: str, automatic: str) -> bool:
         return True
     commit_sha(automatic)
     head = main_head()
-    git("fetch", "--no-tags", "origin", head)
+    git_text(None,"fetch", "--no-tags", "origin", head)
     return version in maintained_stable_versions(head)
 
 
-def maintained_targets(payload: dict, environ: dict[str, str]) -> list[str]:
+def maintained_targets(payload: dict, environ: Mapping[str, str]) -> list[str]:
     """Enumerate the exact checkout; only main may run production maintenance."""
     event_name = environ.get("GITHUB_EVENT_NAME")
     ref = environ.get("GITHUB_REF", "")
@@ -139,13 +137,13 @@ def maintained_targets(payload: dict, environ: dict[str, str]) -> list[str]:
         raise ValueError("Maintenance requires main or an explicit branch dispatch")
     head = commit_sha(environ["GITHUB_SHA"])
     if ((environ["GITHUB_EVENT_NAME"] == "push" and commit_sha(payload["after"]) != head)
-            or git("rev-parse", "HEAD") != head):
+            or git_text(None,"rev-parse", "HEAD") != head):
         raise ValueError("Maintenance checkout differs from source commit")
     return [*maintained_stable_versions(), "master"] if not main or main_head() == head else []
 
 
 
-def version_parallel(payload: dict, environ: dict[str,str], count: int) -> int:
+def version_parallel(payload: dict, environ: Mapping[str,str], count: int) -> int:
     """Only maintenance dispatch accepts a version-pipeline limit."""
     requested = (payload.get("inputs") or {}).get("parallel", "0") if (
         environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch") else "0"
@@ -154,13 +152,13 @@ def version_parallel(payload: dict, environ: dict[str,str], count: int) -> int:
     return max(1,min(int(requested) or count,count))
 
 
-def maintained_matrix(payload: dict, environ: dict[str, str]) -> dict[str, str]:
+def maintained_matrix(payload: dict, environ: Mapping[str, str]) -> dict[str, str]:
     versions = maintained_targets(payload,environ)
     return {"versions":json.dumps(versions,separators=(",",":")),
             "parallel":str(version_parallel(payload,environ,len(versions)))}
 
 
-def build_gate(payload: dict, environ: dict[str, str]) -> dict:
+def build_gate(payload: dict, environ: Mapping[str, str]) -> dict:
     ref = environ.get("GITHUB_REF", "")
     requested = environ.get("TARGET_VERSION", "")
     validation = environ.get("VALIDATION_ONLY", "").lower() == "true"
@@ -206,7 +204,7 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
                     or (inputs.get("target_arch") or "") != target_arch
                     or (inputs.get("target_license") or "") != target_license):
                 raise ValueError("Validation scope differs from explicit dispatch inputs")
-        actual = commit_sha(git("rev-parse", "HEAD"))
+        actual = commit_sha(git_text(None,"rev-parse", "HEAD"))
         if actual != commit_sha(environ.get("GITHUB_SHA")):
             raise ValueError("Checkout differs from the dispatch source")
         if branch_validation:
@@ -230,7 +228,7 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
         # Recheck scope against the actual merge candidate, not just the head.
         from .autoheal.scope import check_pr
         base = commit_sha(pr["base"]["sha"])
-        check_pr(selected, base, git("rev-parse", "HEAD"), Path.cwd())
+        check_pr(selected, base, git_text(None,"rev-parse", "HEAD"), Path.cwd())
     elif not production and not manual_validation and not branch_validation:
         raise ValueError("Unauthorized native build event")
     version = version_name(requested)
@@ -270,15 +268,15 @@ def publication_tag_candidate(version: str, day: str, commit: str, batch: str) -
     for number in range(1, 100):
         tag = stem if number == 1 else f"{stem}R{number}"
         ref = f"refs/tags/{tag}"
-        remote = git("ls-remote", "origin", ref, ref + "^{}")
+        remote = git_text(None,"ls-remote", "origin", ref, ref + "^{}")
         if not remote:
             return tag, False
         lines = dict((r, sha) for sha, r in (line.split() for line in remote.splitlines()))
         if lines.get(ref + "^{}") != commit:
             continue
-        git("fetch", "--no-tags", "origin", f"{ref}:{ref}")
+        git_text(None,"fetch", "--no-tags", "origin", f"{ref}:{ref}")
         try:
-            annotation = json.loads(git("for-each-ref", "--format=%(contents)", ref))
+            annotation = json.loads(git_text(None,"for-each-ref", "--format=%(contents)", ref))
         except ValueError:
             continue
         if isinstance(annotation, dict) and annotation.get("batch") == batch and annotation.get("repository_commit") == commit:
@@ -297,14 +295,14 @@ def write_publication_tag(tag: str, commit: str, batch: str, *, release_record: 
     commit = commit_sha(commit)
     if not re.fullmatch(r"[0-9a-f]{64}", batch):
         raise ValueError("Invalid verified release batch identity")
-    if commit != commit_sha(git("rev-parse", "HEAD")):
+    if commit != commit_sha(git_text(None,"rev-parse", "HEAD")):
         raise ValueError("Publication checkout differs from verified build")
     subprocess.run(["git", "merge-base", "--is-ancestor", commit, "origin/main"], check=True)
     if not os.environ.get("GH_TOKEN"):
         raise ValueError("GitHub App token required for publication")
     subprocess.run(["gh", "auth", "setup-git"], check=True)
     ref = f"refs/tags/{tag}"
-    evidence = {"batch": batch, "repository_commit": commit}
+    evidence: dict = {"batch": batch, "repository_commit": commit}
     if release_record is not None:
         import hashlib
         actual = hashlib.sha256(json.dumps(release_record, sort_keys=True,
@@ -314,14 +312,14 @@ def write_publication_tag(tag: str, commit: str, batch: str, *, release_record: 
         evidence["release"] = release_record
     annotation = json.dumps(evidence, separators=(",", ":"))
     # A runner retry may retain the local tag after a failed push; never move it.
-    if git("tag", "--list", tag):
-        if (git("rev-parse", ref + "^{commit}") != commit or
-                json.loads(git("for-each-ref", "--format=%(contents)", ref)) != json.loads(annotation)):
+    if git_text(None,"tag", "--list", tag):
+        if (git_text(None,"rev-parse", ref + "^{commit}") != commit or
+                json.loads(git_text(None,"for-each-ref", "--format=%(contents)", ref)) != json.loads(annotation)):
             raise ValueError("Local publication tag conflicts")
     else:
-        git("-c", "user.name=ffmpeg-dev[bot]", "-c", "user.email=295689149+ffmpeg-dev[bot]@users.noreply.github.com",
+        git_text(None,"-c", "user.name=ffmpeg-dev[bot]", "-c", "user.email=295689149+ffmpeg-dev[bot]@users.noreply.github.com",
             "tag", "-a", tag, commit, "-m", annotation)
-    git("push", "origin", f"{ref}:{ref}")
+    git_text(None,"push", "origin", f"{ref}:{ref}")
 
 
 def master_pr_pin(pr: dict) -> dict:

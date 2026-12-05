@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 import re
 import hashlib
 from pathlib import Path
@@ -32,7 +35,7 @@ class SourcePin(TypedDict):
     sha512: str
 
 
-def source_pin_key(pin: dict | None) -> tuple[str, str, str] | None:
+def source_pin_key(pin: Mapping[str, Any] | None) -> tuple[str, str, str] | None:
     """Missing historical pins never match a fully pinned modern target."""
     if pin is None:
         return None
@@ -126,7 +129,7 @@ def date_suffix(value: str) -> str:
     return parsed.strftime("%y%m%d")
 
 
-def public_version(record: dict) -> str:
+def public_version(record: Mapping[str, Any]) -> str:
     return "master" if record.get("yaml") == "master" or record.get("channel") == "master" else normalize_version(str(record["version"]))
 
 
@@ -144,7 +147,7 @@ def expected_asset_kinds(linkage: str, package_format: int) -> set[str]:
     return {"binary", "debug"}
 
 
-def archive_name(record: dict, *, kind: str = "binary") -> str:
+def archive_name(record: Mapping[str, Any], *, kind: str = "binary") -> str:
     version = public_version(record)
     # Reuse canonical validation of target dimensions, never its hash suffix.
     stem = variant_name(version, 0, record["triplet"], record["linkage"], record["license"])
@@ -154,13 +157,13 @@ def archive_name(record: dict, *, kind: str = "binary") -> str:
     return f"{stem}{suffix}-{date_suffix(record['release_date'])}.zip"
 
 
-def archive_names(record: dict) -> dict[str, str]:
+def archive_names(record: Mapping[str, Any]) -> dict[str, str]:
     """Canonical public asset set for the current package format."""
     return {kind: archive_name(record,kind=kind)
             for kind in sorted(expected_asset_kinds(record["linkage"],PACKAGE_FORMAT_VERSION))}
 
 
-def require_archive_names(record: dict) -> None:
+def require_archive_names(record: Mapping[str, Any]) -> None:
     expected = archive_names(record)
     assets = record.get("assets")
     if (not isinstance(assets,dict) or set(assets) != set(expected)
@@ -169,7 +172,7 @@ def require_archive_names(record: dict) -> None:
         raise ValueError("Distribution assets differ from canonical archive names")
 
 
-def record_release_tag(record: dict) -> str:
+def record_release_tag(record: Mapping[str, Any]) -> str:
     if record.get("release_date"):
         canonical = f"ffmpeg-{public_version(record)}-{date_suffix(record.get('publication_date', record['release_date']))}"
         actual = record.get("publication_tag", canonical)
@@ -179,7 +182,7 @@ def record_release_tag(record: dict) -> str:
     return release_tag(str(record["version"]), int(record.get("revision", 0)))
 
 
-def dated_variant_path(record: dict) -> str:
+def dated_variant_path(record: Mapping[str, Any]) -> str:
     tag = record_release_tag(record)
     # Keep the existing family/version/variants layout for historical readers.
     return (f"{family_dir(str(record['version']))}/{tag.removeprefix('ffmpeg-')}/variants/"
@@ -190,7 +193,7 @@ METADATA_SUFFIX = ".var.yaml"
 AUDIT_SUFFIX = ".audit.zip"
 
 
-def distribution_identifier(record: dict) -> str:
+def distribution_identifier(record: Mapping[str, Any]) -> str:
     identifier = record.get("variant_id",record.get("id"))
     if not isinstance(identifier,str) or not re.fullmatch(r"ffmpeg-[A-Za-z0-9._+-]+", identifier):
         raise ValueError("Invalid distribution variant identity")
@@ -199,15 +202,15 @@ def distribution_identifier(record: dict) -> str:
     return identifier
 
 
-def audit_name(record: dict) -> str:
+def audit_name(record: Mapping[str, Any]) -> str:
     return distribution_identifier(record) + AUDIT_SUFFIX
 
 
-def metadata_name(record: dict) -> str:
+def metadata_name(record: Mapping[str, Any]) -> str:
     return distribution_identifier(record) + METADATA_SUFFIX
 
 
-def distribution_names(record: dict) -> set[str]:
+def distribution_names(record: Mapping[str, Any]) -> set[str]:
     return {metadata_name(record),audit_name(record),*archive_names(record).values()}
 
 
@@ -218,7 +221,7 @@ def release_order(day: str, tag: str) -> tuple[str, int, str]:
     return day, int(match[1]) if match else 1, tag
 
 
-def build_key(row: dict) -> tuple:
+def build_key(row: Mapping[str, Any]) -> tuple:
     """The modern project build identity, independent of native ABI."""
     if not isinstance(row,dict):
         raise ValueError("Build identity must be a JSON object")
@@ -241,7 +244,7 @@ def build_key(row: dict) -> tuple:
     return row["version"], row["triplet"], row["linkage"], row["license"], value, pin
 
 
-def planned_metadata(job: dict, *, release_date: str | None = None) -> dict:
+def planned_metadata(job: Mapping[str, Any], *, release_date: str | None = None) -> dict:
     """Single projection from build target to immutable distribution metadata.
 
     An accepted worker can be promoted later, but its original build date
@@ -258,7 +261,7 @@ def planned_metadata(job: dict, *, release_date: str | None = None) -> dict:
     return result
 
 
-def require_planned_metadata(record: dict, job: dict, *, release_date: str | None = None) -> None:
+def require_planned_metadata(record: Mapping[str, Any], job: Mapping[str, Any], *, release_date: str | None = None) -> None:
     expected = planned_metadata(job,release_date=release_date)
     if not isinstance(record,dict):
         raise ValueError("Distribution metadata differs from planned target")
@@ -269,13 +272,16 @@ def require_planned_metadata(record: dict, job: dict, *, release_date: str | Non
 
 def resolve_source_pin(source: dict, version: str, *, snapshot: dict | None = None) -> SourcePin:
     """Resolve the declared upstream source or one explicit Master snapshot."""
+    checksum = snapshot["sha512"] if snapshot is not None else source.get("sha512")
+    if not isinstance(checksum,str):
+        raise ValueError("Missing upstream source checksum")
     return {"repository":source.get("repo",UPSTREAM_REPOSITORY),
             "ref":snapshot["commit"] if snapshot is not None else
                   source.get("ref","n${VERSION}").replace("${VERSION}",version),
-            "sha512":snapshot["sha512"] if snapshot is not None else source.get("sha512")}
+            "sha512":checksum}
 
 
-def validate_dated_record(record: dict) -> None:
+def validate_dated_record(record: Mapping[str, Any]) -> None:
     if not record.get("release_date"):
         raise ValueError("Native dated release metadata is required")
     build_key(record)
@@ -311,7 +317,7 @@ def version_name(value: str) -> str:
     return value
 
 
-def commit_sha(value: str) -> str:
+def commit_sha(value: object) -> str:
     if not isinstance(value, str) or not _SHA.fullmatch(value):
         raise ValueError("Missing or invalid Git commit SHA")
     return value.lower()

@@ -9,17 +9,14 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
+from typing import Any, IO
+from ..process import git_text
 
 from . import build as native
 from .scope import check_worktree
 from .trace import Trace
-
-
-def git(*args: str) -> str:
-    return subprocess.check_output(["git", *args], text=True, encoding="utf-8").strip()
 
 
 def configure_pi(directory: Path) -> list[str]:
@@ -76,9 +73,9 @@ class PiSession:
     def __init__(self, directory: Path):
         self.directory=directory
         self.turn=0
-        self.proc=None
-        self.trace=None
-        self.stderr=None
+        self.proc: subprocess.Popen[str] | None = None
+        self.trace: Trace | None = None
+        self.stderr: IO[str] | None = None
 
     def __enter__(self):
         # Actions command files are not secret values, but must not be
@@ -110,6 +107,8 @@ class PiSession:
         self.turn+=1
         trace=self.trace
         proc=self.proc
+        if trace is None or proc is None or proc.stdin is None or proc.stdout is None:
+            raise RuntimeError("Pi session is not active")
         trace.turn=self.turn
         trace.record("turn_start","Agent",f"Starting repair turn {self.turn}")
         command_id=f"repair-{self.turn}"
@@ -146,8 +145,9 @@ class PiSession:
                     break
         success=accepted and completed and settled
         code=proc.poll()
+        fields: dict[str, Any] = {"exit_code":code} if code is not None else {}
         trace.record("turn_end","Agent",f"Pi turn {'completed' if success else 'failed'}",
-                     completed=success,**({"exit_code":code} if code is not None else {}))
+                     completed=success,**fields)
         return 0 if success else code or 1
 
     def __exit__(self, exc_type, exc, tb):
@@ -155,7 +155,8 @@ class PiSession:
         try:
             if proc is not None:
                 try:
-                    proc.stdin.close()
+                    if proc.stdin is not None:
+                        proc.stdin.close()
                 except (OSError,BrokenPipeError):
                     pass
                 try:
@@ -167,13 +168,14 @@ class PiSession:
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         proc.wait()
-                proc.stdout.close()
+                if proc.stdout is not None:
+                    proc.stdout.close()
             if self.stderr is not None:
                 self.stderr.seek(0)
                 text=self.stderr.read()
-                if text:
+                if text and self.trace is not None:
                     self.trace.record("pi_stderr","Pi stderr",text)
-            if proc is not None:
+            if proc is not None and self.trace is not None:
                 self.trace.record("session_end","Agent",f"Pi session exited ({proc.returncode})",
                                   exit_code=proc.returncode)
         finally:
@@ -191,13 +193,13 @@ def _declined(base: str) -> bool:
         return False
     if not re.search(r"(?m)^Decision: no_safe_fix[ \t]*$", report.read_text(encoding="utf-8")):
         return False
-    return git("rev-parse", "HEAD") == base and not git("status", "--porcelain", "--untracked-files=no")
+    return git_text(None,"rev-parse", "HEAD") == base and not git_text(None,"status", "--porcelain", "--untracked-files=no")
 
 
 def progress_identity(root: Path, directory: Path) -> str:
     """Progress means changed source, report, or native evidence, not more turns."""
     digest = hashlib.sha256()
-    digest.update(git("rev-parse","HEAD^{tree}").encode())
+    digest.update(git_text(root,"rev-parse","HEAD^{tree}").encode())
     digest.update(subprocess.check_output(["git","diff","--binary","HEAD","--","ffmpeg","patches"],cwd=root))
     paths = subprocess.check_output(["git","ls-files","--others","--exclude-standard","-z","--","ffmpeg","patches"],
                                     cwd=root).decode("utf-8").split("\0")
@@ -224,7 +226,7 @@ def supervise(session: PiSession) -> int:
     from .scope import authorization
     authorized = authorization(data)
     root = Path.cwd()
-    if git("rev-parse", "HEAD") != base or git("status", "--porcelain", "--untracked-files=no"):
+    if git_text(None,"rev-parse", "HEAD") != base or git_text(None,"status", "--porcelain", "--untracked-files=no"):
         raise ValueError("Repair must start on the exact clean failed source")
     directory = native.runtime_dir()
     directory.mkdir(parents=True, exist_ok=True)

@@ -1,4 +1,4 @@
-"""Read-only GitHub evidence acquisition; write credentials stay in delivery jobs."""
+"""GitHub transport and workflow identity; callers own write authorization."""
 from __future__ import annotations
 
 import json
@@ -7,7 +7,7 @@ import re
 import subprocess
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, quote
 
 
 BOT = "ffmpeg-dev[bot]"
@@ -195,7 +195,8 @@ def automatic_commit(environ, *, caller: str | None = None) -> str:
 
 
 def production_workflow(run: dict) -> bool:
-    return run.get("event") in PRODUCTION_WORKFLOWS.get(run.get("path"), ())
+    path = run.get("path")
+    return isinstance(path,str) and run.get("event") in PRODUCTION_WORKFLOWS.get(path, frozenset())
 
 
 def workflow_runs(workflow: str, **filters) -> list[dict]:
@@ -215,3 +216,110 @@ def workflow_runs(workflow: str, **filters) -> list[dict]:
     if len(rows) < int(result["total_count"]):
         raise ValueError("Workflow history exceeds collection window; narrow the discovery scope")
     return sorted(rows, key=lambda r: (r.get("created_at", ""), int(r["id"])), reverse=True)
+
+
+def list_releases() -> list[dict]:
+    result = subprocess.run(
+        ["gh", "api", "--paginate", "--slurp", f"repos/{repository()}/releases?per_page=100"],
+        capture_output=True, text=True, check=True)
+    pages = json.loads(result.stdout)
+    if not isinstance(pages,list) or not all(isinstance(page,list) for page in pages):
+        raise ValueError("Invalid GitHub Release listing")
+    releases = [row for page in pages for row in page]
+    if any(not isinstance(row,dict) or type(row.get("id")) is not int for row in releases):
+        raise ValueError("Invalid GitHub Release listing")
+    return releases
+
+
+def release_by_tag(tag: str) -> dict | None:
+    """Fetch the authoritative REST release, distinguishing 404 from failures."""
+    repo = repository()
+    response = subprocess.run(
+        ["gh", "api", f"repos/{repo}/releases/tags/{quote(tag, safe='')}"],
+        capture_output=True, text=True,
+    )
+    if response.returncode:
+        if "HTTP 404" in response.stderr:
+            # Authenticated release listing also includes unpublished drafts.
+            matches = [release for release in list_releases() if release.get("tag_name") == tag]
+            if len(matches) > 1 or any(type(release.get("id")) is not int for release in matches):
+                raise ValueError(f"Ambiguous or invalid GitHub Release: {tag}")
+            return matches[0] if matches else None
+        raise RuntimeError(f"Could not inspect GitHub Release {tag}: {response.stderr[-800:]}")
+    parsed = json.loads(response.stdout)
+    if not isinstance(parsed, dict) or type(parsed.get("id")) is not int:
+        raise ValueError("Invalid GitHub Release response")
+    return parsed
+
+
+def write_release(endpoint: str, method: str, fields: dict) -> dict:
+    """Use the REST response directly, including the identity of a new draft."""
+    result = subprocess.run(
+        ["gh", "api", endpoint, "--method", method, "--input", "-"],
+        input=json.dumps(fields), capture_output=True, text=True, check=True,
+    )
+    return json.loads(result.stdout)
+
+
+def verify_release_identity(release: dict, tag: str, *, release_id: int | None = None,
+                             snapshot: bool, draft: bool | None = None) -> dict:
+    if (not isinstance(release, dict) or type(release.get("id")) is not int
+            or release["id"] <= 0 or release.get("tag_name") != tag
+            or (release_id is not None and release["id"] != release_id)
+            or release.get("prerelease") is not snapshot
+            or type(release.get("draft")) is not bool
+            or (draft is not None and release["draft"] is not draft)):
+        raise ValueError(f"Release identity or state differs: {tag}")
+    return release
+
+
+def release_by_id(release_id: int, tag: str, *, snapshot: bool,
+                   draft: bool | None = None) -> dict:
+    repo = repository()
+    result = subprocess.run(
+        ["gh", "api", f"repos/{repo}/releases/{release_id}"],
+        capture_output=True, text=True, check=True,
+    )
+    return verify_release_identity(json.loads(result.stdout), tag, release_id=release_id,
+                                    snapshot=snapshot, draft=draft)
+
+
+def upload_release_asset(release_id: int, file: Path) -> None:
+    # Address the authenticated upload by immutable Release ID, not its
+    # unpublished tag. gh streams the binary file through its HTTP client.
+    repo = repository()
+    endpoint = f"https://uploads.github.com/repos/{repo}/releases/{release_id}/assets?name={quote(file.name, safe='')}"
+    subprocess.run(["gh", "api", endpoint, "--method", "POST",
+                    "--header", "Content-Type: application/zip", "--input", str(file)],
+                   capture_output=True, text=True, check=True)
+
+
+def release_asset_list(release_id: int) -> dict[str, dict]:
+    repo = repository()
+    indexed: dict[str, dict] = {}
+    for page in range(1, 101):
+        response = subprocess.run(
+            ["gh", "api", f"repos/{repo}/releases/{release_id}/assets"
+             f"?per_page=100&page={page}"],
+            capture_output=True, text=True, check=True,
+        )
+        batch = json.loads(response.stdout)
+        if not isinstance(batch, list):
+            raise ValueError("Malformed GitHub Release asset list")
+        for asset in batch:
+            if not isinstance(asset, dict) or not isinstance(asset.get("name"), str):
+                raise ValueError("Malformed GitHub Release asset")
+            name = asset["name"]
+            if name in indexed:
+                raise ValueError(f"Duplicate remote asset name: {name}")
+            indexed[name] = asset
+        if len(batch) < 100:
+            return indexed
+    raise ValueError("GitHub Release asset pagination limit exceeded")
+
+
+def delete_release(release_id: int) -> None:
+    if type(release_id) is not int or release_id <= 0:
+        raise ValueError("Invalid GitHub Release identity")
+    subprocess.run(["gh","api",f"repos/{repository()}/releases/{release_id}","--method","DELETE"],
+                   capture_output=True,text=True,check=True)

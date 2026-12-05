@@ -13,7 +13,7 @@ from .. import github
 from . import audit, delivery
 from ..identity import commit_sha, file_sha256
 from .projection import project_rebase, CONTROL_PATHS
-from .scope import check_pr, check_series, version_recipe_changed
+from .scope import check_series
 from ..github import automatic_pr
 from ..spec import read_spec
 from .scope import _tree

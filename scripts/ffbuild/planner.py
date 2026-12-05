@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from typing import Any
+
 import json
-from typing import TypedDict, NotRequired, TYPE_CHECKING
+from typing import TypedDict, NotRequired, TYPE_CHECKING, cast
 from pathlib import Path
 
 from .identity import utc_release_date, date_suffix, public_version, build_key, version_name
@@ -20,11 +23,11 @@ def plan_builds(scan: dict, *, state: PublishedState | None = None,
     """Select only current source-pinned recipe identities."""
     if scan.get("schema") != 3 or not isinstance(scan.get("jobs"), list):
         raise ValueError("Expected build identity records (schema 3)")
+    target_table({"required":scan["jobs"]})
     state = state if state is not None else PublishedState()
     jobs = []
-    counts: dict[str, int] = {}
     reused = []
-    requested: dict[str, list[dict]] = {}
+    requested: dict[str, list[BuildTarget]] = {}
     dates = {row.get("release_date") for row in scan["jobs"] if row.get("release_date")}
     if len(dates) > 1:
         raise ValueError("One release plan must use one UTC date")
@@ -42,7 +45,6 @@ def plan_builds(scan: dict, *, state: PublishedState | None = None,
         existing = None if force else state.find_build(record)
         if force or not existing:
             jobs.append(record)
-            counts[record["version"]] = counts.get(record["version"], 0) + 1
         else:
             reused.append({"job": record, "record": existing})
     changed_groups = {public_version(job) for job in jobs}
@@ -58,50 +60,64 @@ def plan_builds(scan: dict, *, state: PublishedState | None = None,
             if not latest or matrix_identity(wanted) != matrix_identity(latest.get("variants", [])):
                 changed_groups.add(group)
     selected_reuse = [row for row in reused if validation or public_version(row["job"]) in changed_groups]
-    descriptions = sorted({record["version"] for record in scan["jobs"]})
     required = [row for group, wanted in requested.items() if validation or group in changed_groups for row in wanted]
-    result = {"schema": 3, "jobs": jobs, "required": required,
+    result: BuildPlan = {"schema": 3, "jobs": [row["id"] for row in jobs], "required": required,
             "publication_required": bool(changed_groups),
-            "reuse": selected_reuse,
-            "blocked": scan.get("blocked", []),
-            "versions": [{"version": version, "pending_variants": counts.get(version, 0)}
-                         for version in descriptions]}
+            "reuse": [{"id":entry["job"]["id"],"record":entry["record"]} for entry in selected_reuse],
+            "blocked": scan.get("blocked", [])}
     require_coverage(result)
     return result
 
 
-def require_coverage(plan: dict) -> None:
-    """The scheduled and reused rows must partition the exact required matrix."""
-    if not isinstance(plan,dict) or any(
-            not isinstance(plan.get(k),list) for k in ("required","jobs","reuse")):
+def target_table(plan: Mapping[str, Any]) -> dict[str, BuildTarget]:
+    """Index the single authoritative target collection."""
+    if not isinstance(plan,dict) or not isinstance(plan.get("required"),list):
         raise ValueError("Missing complete acceptance matrix")
-    required = plan["required"]
-    reused = plan["reuse"]
-    for entry in reused:
+    table: dict[str,BuildTarget] = {}
+    for row in plan["required"]:
+        if not isinstance(row,dict) or not isinstance(row.get("id"),str) or not row["id"]:
+            raise ValueError("Missing required variant identity")
+        if row["id"] in table:
+            raise ValueError("Duplicate required variant")
+        table[row["id"]] = cast(BuildTarget,row)
+    return table
+
+
+def require_coverage(plan: Mapping[str, Any]) -> None:
+    """Scheduled IDs and reused IDs partition the exact target collection."""
+    table = target_table(plan)
+    if any(not isinstance(plan.get(k),list) for k in ("jobs","reuse")):
+        raise ValueError("Missing complete acceptance matrix")
+    ids = list(plan["jobs"])
+    for entry in plan["reuse"]:
         if (not isinstance(entry,dict) or set(entry) not in
-                ({"job","record"},{"job","worker"})
+                ({"id","record"},{"id","worker"})
                 or not isinstance(entry.get("worker",entry.get("record")),dict)):
             raise ValueError("Invalid acceptance reuse entry")
-    actual = [*plan["jobs"], *(entry["job"] for entry in reused)]
-    def index(rows):
-        by_id = {}
-        for row in rows:
-            if not isinstance(row,dict) or not isinstance(row.get("id"),str) or not row["id"]:
-                raise ValueError("Missing required or accepted variant identity")
-            if row["id"] in by_id:
-                raise ValueError("Duplicate required or accepted variant")
-            by_id[row["id"]] = row
-        return by_id
-    if index(required) != index(actual):
+        ids.append(entry["id"])
+    if any(not isinstance(i,str) or not i for i in ids):
+        raise ValueError("Invalid acceptance target reference")
+    if len(ids) != len(set(ids)) or set(ids) != set(table):
         raise ValueError("Incomplete or inconsistent acceptance matrix")
 
 
-def planned_row(plan: dict, identifier: str) -> dict:
+def scheduled_rows(plan: Mapping[str, Any]) -> list[BuildTarget]:
+    table = target_table(plan)
+    return [table[identifier] for identifier in plan["jobs"]]
+
+
+def reuse_rows(plan: Mapping[str, Any]) -> list[dict]:
+    """Resolve reuse references for evidence consumers; never persist this view."""
+    table = target_table(plan)
+    return [{"job":table[entry["id"]],**{k:v for k,v in entry.items() if k!="id"}}
+            for entry in plan["reuse"]]
+
+
+def planned_row(plan: Mapping[str, Any], identifier: str) -> BuildTarget:
     require_coverage(plan)
-    rows = [r for r in plan["jobs"] if r["id"] == identifier]
-    if len(rows) != 1:
+    if identifier not in plan["jobs"]:
         raise ValueError("Missing or ambiguous planned worker")
-    return rows[0]
+    return target_table(plan)[identifier]
 
 
 class PlanRequest(TypedDict):
@@ -119,28 +135,22 @@ class PlanRequest(TypedDict):
 
 
 class PublishedReuse(TypedDict):
-    job: BuildTarget
+    id: str
     record: dict
 
 
 class WorkerReuse(TypedDict):
-    job: BuildTarget
+    id: str
     worker: WorkerEvidence
-
-
-class VersionCount(TypedDict):
-    version: str
-    pending_variants: int
 
 
 class BuildPlan(TypedDict):
     schema: int
-    jobs: list[BuildTarget]
+    jobs: list[str]
     required: list[BuildTarget]
     reuse: list[PublishedReuse | WorkerReuse]
     blocked: list[BlockedTarget]
     publication_required: bool
-    versions: list[VersionCount]
 
 
 class VersionPlan(BuildPlan):
@@ -156,7 +166,7 @@ def plan_files(directory: Path) -> list[Path]:
     return sorted((directory / "versions").glob("*/ffbuild-plan.json"))
 
 
-def require_request_targets(request: dict, rows: list[dict]) -> None:
+def require_request_targets(request: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]) -> None:
     version = version_name(request["yaml"])
     date_suffix(request["date"])
     if any(row["yaml"] != version or row["release_date"] != request["date"] for row in rows):
@@ -196,12 +206,12 @@ def read_version_plan(directory: Path, version: str, generation: int) -> Version
     for row in plan["required"]:
         require_recipe_target(row)
     require_request_targets(request,plan["required"])
-    return plan
+    return cast(VersionPlan,plan)
 
 
-def write_github_output(result: dict, path: Path, *, matrix: list[dict] | None = None) -> None:
+def write_github_output(result: Mapping[str, Any], path: Path, *, matrix: list[dict] | None = None) -> None:
     """Validate flat work units and emit the requested CI matrix projection."""
-    tasks = result["jobs"]
+    tasks = scheduled_rows(result)
     # GitHub Actions' own 256-job limit is a platform constraint, not a
     # declaration of the current FFmpeg matrix size.
     if len(tasks) > 256 or len({job.get("yaml") for job in tasks}) > 1:

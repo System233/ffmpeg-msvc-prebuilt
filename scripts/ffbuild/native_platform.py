@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import ctypes
-import os
+import sys
 import struct
 from pathlib import Path
 
@@ -35,7 +35,7 @@ def pe_machine(path: Path) -> int:
 
 def can_execute(triplet: str) -> bool:
     """Ask Windows about native/guest machine support, never infer from target name alone."""
-    if os.name != "nt":
+    if sys.platform != "win32":
         return False
     machine = PE_MACHINE[triplet]
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)

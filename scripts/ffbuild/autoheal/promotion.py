@@ -100,7 +100,7 @@ def merged_pin(repository_commit: str, *, root: Path, state=None) -> dict | None
     merge=pr_plan_commit(run,authority,request)
     if (request["pr_base"]!=base or request["pr_head"]!=source_head
             or git_text(root,"rev-parse",merge+"^{tree}")!=git_text(root,"rev-parse",changed+"^{tree}")
-            or snapshot({k:request[k] for k in pin})!=pin):
+            or snapshot({"ref":request["ref"],"commit":request["commit"],"sha512":request["sha512"]})!=pin):
         raise ValueError("Master repair Plan differs from merged approved tree or source")
     if not has_matrix_acceptance(jobs,commit=base):
         raise ValueError("Master repair has no completed independent matrix")

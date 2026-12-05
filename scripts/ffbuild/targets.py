@@ -7,12 +7,14 @@ checks that vcpkg actually produced this closure before publication.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from typing import Any
+
 import re
 import os
 from itertools import product
 from functools import lru_cache
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TypedDict, Literal
 
 
@@ -69,7 +71,7 @@ def parse_package(value: str) -> tuple[str, tuple[str, ...]]:
     return f"{value.split('[', 1)[0]}[{','.join(roots)}]", roots
 
 
-def require_recipe_target(row: dict) -> None:
+def require_recipe_target(row: Mapping[str, Any]) -> None:
     """Validate the complete native target before identity-based decisions."""
     build_key(row)
     if {"abi_hash", "recipe_abi", "revision"} & row.keys():
@@ -174,8 +176,8 @@ def compile_target(config: dict, version: str, target: Target, *, graph: Feature
     if failures:
         raise ValueError("; ".join(failures))
     features = sorted(selected)
-    mode = "nonfree" if "license-nonfree" in selected else ("gpl" if "license-gpl" in selected else "lgpl")
-    linkage = "static" if "static" in selected else "shared"
+    mode: Literal["lgpl","gpl","nonfree"] = "nonfree" if "license-nonfree" in selected else ("gpl" if "license-gpl" in selected else "lgpl")
+    linkage: Literal["static","shared"] = "static" if "static" in selected else "shared"
     return {"package": target.package, "triplet": target.triplet,
             "features": features,
             "license": mode, "linkage": linkage}
@@ -193,7 +195,8 @@ def require_target_recipe(row: BuildTarget) -> None:
     package, roots = parse_package(row["package"])
     version = row["version"].split("-",1)[0] if row["yaml"] == "master" else row["version"]
     expected = compile_target(recipe,version,Target(package,row["triplet"],roots))
-    if any(row[key] != value for key,value in expected.items()):
+    actual: Mapping[str, Any] = row
+    if any(actual.get(key) != value for key,value in expected.items()):
         raise ValueError("Build target differs from recipe Feature closure")
     if row["yaml"] != "master" and row["source_pin"] != resolve_source_pin(recipe["source"],row["version"]):
         raise ValueError("Build target differs from declared source pin")
@@ -208,11 +211,11 @@ def select_targets(*, arch: str = "", license_: str = "") -> tuple[Target, ...]:
     return targets
 
 
-def require_complete_targets(rows: list[dict], *, version: str,
+def require_complete_targets(rows: Sequence[Mapping[str, Any]], *, version: str,
                              targets: tuple[Target, ...]) -> None:
-    expected = {(t.triplet, t.package) for t in targets}
+    expected: set[tuple[object,object]] = {(t.triplet, t.package) for t in targets}
     identities = [(r.get("triplet"), r.get("package")) for r in rows]
-    actual = set(identities)
+    actual: set[tuple[object,object]] = set(identities)
     if (not expected or len(identities) != len(actual) or actual != expected
             or any(r.get("yaml") != version for r in rows)):
         raise ValueError(f"Incomplete CI target matrix: missing={sorted(expected-actual, key=str)}, "
@@ -247,7 +250,12 @@ def build_requests(*, version: str = "", history: bool = False,
     for name in candidates:
         if name != "master" and configuration is None and not has_source(name):
             raise ValueError(f"FFmpeg {name} is a YAML template without a source checksum")
-        release = snapshot["ref"].removeprefix("n") if name == "master" else name
+        if name == "master":
+            if snapshot is None:
+                raise ValueError("Master source snapshot missing")
+            release = snapshot["ref"].removeprefix("n")
+        else:
+            release = name
         port = "ffmpeg"
         recipe = config(name) if configuration is None else configuration
         source_pin = resolve_source_pin(recipe["source"],release,snapshot=snapshot if name == "master" else None)
@@ -264,7 +272,7 @@ def build_requests(*, version: str = "", history: bool = False,
                                 "errors": [str(error)]})
                 continue
             requests.append({
-                "yaml": name, "version": release, "source_pin": dict(source_pin),
+                "yaml": name, "version": release, "source_pin": source_pin.copy(),
                 "release_date": release_date,
                 "port": port, "tester_port": "ffmpeg-tester",
                 "triplet": target.triplet, "package": resolved["package"],

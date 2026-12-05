@@ -279,7 +279,6 @@ class CatalogTests(unittest.TestCase):
                 catalog.stage_index(root)
 
     def test_retention_only_removes_master_rows(self):
-        import sys
         from ffbuild.retention import process_snapshots
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

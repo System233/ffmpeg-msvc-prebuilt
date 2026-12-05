@@ -37,7 +37,7 @@ def dependency_port_profiles(port: Path) -> dict[str, list[str]]:
     if not is_dependency_port(port):
         raise ValueError("Expected a generated dependency-only Port")
     manifest = json.loads((port / "vcpkg.json").read_text(encoding="utf-8"))
-    profiles = {}
+    profiles: dict[str,list[str]] = {}
     for feature in manifest["features"]:
         match = re.fullmatch(r"([a-z0-9-]+)-([1-9][0-9]*)", feature)
         if not match:

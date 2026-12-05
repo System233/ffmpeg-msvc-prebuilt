@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 from .targets import select_targets
-from .versions import GENERATED_PORTS, ROOT, TRIPLETS, config, has_source, versions
+from .versions import GENERATED_PORTS, ROOT, TRIPLETS, has_source, versions
 from .generation import generate_ports
 
 
@@ -120,7 +120,7 @@ def _recipe_inventory(args: argparse.Namespace) -> dict:
 
 
 def _plan(args: argparse.Namespace) -> None:
-    from .planner import plan_builds, write_github_output
+    from .planner import plan_builds, write_github_output, scheduled_rows
     from .state import PublishedState
 
     scan = json.loads(args.recipe_file.read_text(encoding="utf-8")) if args.recipe_file else _recipe_inventory(args)
@@ -131,7 +131,7 @@ def _plan(args: argparse.Namespace) -> None:
                          "fix feature/license policy instead of silently skipping builds")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"Planned {len(result['versions'])} versions, {len(result['jobs'])} work units",
+    print(f"Planned {len({row['yaml'] for row in scan['jobs']})} versions, {len(result['jobs'])} work units",
           file=sys.stderr)
     if args.github_output:
         location = os.environ.get("GITHUB_OUTPUT")
@@ -139,7 +139,7 @@ def _plan(args: argparse.Namespace) -> None:
             raise RuntimeError("GITHUB_OUTPUT is required")
         write_github_output(result, Path(location))
     else:
-        print(json.dumps(result["jobs"]))
+        print(json.dumps(scheduled_rows(result)))
 
 
 def _validate() -> None:

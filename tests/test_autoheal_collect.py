@@ -1,5 +1,4 @@
 """Multi-version collection uses current source identity and latest job evidence."""
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -105,8 +104,8 @@ class CollectLifecycle(unittest.TestCase):
                 import shutil
                 self.assertEqual((10,"ffbuild-plans-a1"),(run_id,name))
                 shutil.copytree(plan_root,folder,dirs_exist_ok=True)
-            failed=plans["7.1.5"]["jobs"][0]
-            ok=plans["8.1.3"]["jobs"][0]
+            failed=plans["7.1.5"]["required"][0]
+            ok=plans["8.1.3"]["required"][0]
             def worker(row,conclusion):
                 return {"id":1 if row is failed else 2,"name":"build / ffbuild-"+row["id"],
                         "conclusion":conclusion,"started_at":"2026-12-04T01:00:00Z"}
@@ -155,7 +154,7 @@ class CollectLifecycle(unittest.TestCase):
                              ("8.1.3","second",failure(run,second))])
             with patch.object(collector.github,"repository",return_value=REPO), \
                  patch.object(collector.github,"api",return_value={"object":{"sha":SHA}}), \
-                 patch.object(collector,"_git",side_effect=lambda *a: SHA if a[0]=="rev-parse" else ""), \
+                 patch.object(collector,"git_text",side_effect=lambda _,*a: SHA if a[0]=="rev-parse" else ""), \
                  patch.object(collector,"discover",return_value=(runs,{},[])), \
                  patch.object(collector,"observations",side_effect=observations), \
                  patch.object(collector,"capture",return_value={"repairable":True,"logs":[]}) as captured:
@@ -182,7 +181,7 @@ class CollectLifecycle(unittest.TestCase):
                     "plan":{"request":{"yaml":"master","ref":"n9.2-1-g"+commit[:7],"commit":commit,"sha512":"d"*128}}})])
             with patch.object(collector.github,"repository",return_value=REPO), \
                  patch.object(collector.github,"api",return_value={"object":{"sha":SHA}}), \
-                 patch.object(collector,"_git",side_effect=lambda *a: SHA if a[0]=="rev-parse" else ""), \
+                 patch.object(collector,"git_text",side_effect=lambda _,*a: SHA if a[0]=="rev-parse" else ""), \
                  patch.object(collector,"discover",return_value=(runs,{},[])), \
                  patch.object(collector,"observations",side_effect=observations), \
                  patch.object(collector,"capture") as captured:
