@@ -10,8 +10,9 @@ from unittest import mock
 
 import yaml
 
-from ffbuild.autoheal import github, policy, scope
-from ffbuild.autoheal.models import version_name
+from ffbuild import github
+from ffbuild.autoheal import policy, scope
+from ffbuild.identity import version_name
 
 SHA = "a" * 40
 ABI = "b" * 64

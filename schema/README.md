@@ -13,9 +13,9 @@ The catalog schema changes only for incompatible storage changes. Compatible add
 
 `index.schema.json` validates root `index.json`; `shard.schema.json` validates `releases/<version>.json` and `master/<year>.json`. Root contains only shard discovery keys. A release and its asset records exist in one shard only. Stable shards contain explicit boolean `lts` (project release-family classification, not a statement of official upstream support duration or current support); snapshot shards use false. The project classifies 4.4, 5.1, 7.1 and 9.1 as LTS families; 4.4 and 9.1 are catalog policy choices, not assertions of a formal upstream designation. Run `python -m ffbuild refresh-lts --data-dir data` to refresh classifications without changing ZIPs, digests, tags or ABIs.
 
-New variants have a full SHA256 recipe_hash independent of the native vcpkg ABI,
-and a separate validation_hash covering the acceptance contract. Both must
-match for reuse; historical records without validation_hash remain readable.
+New variants have a full SHA256 recipe_hash independent of the native vcpkg ABI.
+Reuse requires the matching recipe and exact source pin. CI, test code and
+orchestration files are not build recipes and do not enter this identity.
 The optional abi field records the actual installed package ABI for older readers.
 Historical abi and Master recipe_abi fields remain readable but cannot satisfy
 recipe-based deduplication. Master recipe identity is compared before source

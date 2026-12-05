@@ -29,13 +29,13 @@ from ffbuild.versions import ROOT, versions
 
 
 class NoLegacyImplementation(unittest.TestCase):
-    def test_same_slot_distinct_abi_cannot_share_public_release(self):
+    def test_same_slot_distinct_recipe_cannot_share_public_release(self):
         targets = (Target("ffmpeg[all-lgpl,static]", "x64-windows", ("all-lgpl","static")),
                    Target("ffmpeg[base,static]", "x64-windows", ("base","static")))
         with tempfile.TemporaryDirectory() as temp:
             db = Path(temp)
             jobs = plan(version="8.1.3", targets=targets, state=PublishedState(directory=db))["jobs"]
-            self.assertEqual(2, len({j["abi_hash"] for j in jobs}))
+            self.assertEqual(2, len({j["recipe_hash"] for j in jobs}))
             self.assertEqual(2, len({j["id"] for j in jobs}))
             with self.assertRaisesRegex(ValueError, "Duplicate|duplicate"):
                 register_release(db, [release_record(j) for j in jobs])
@@ -178,7 +178,7 @@ class PackageRoundTrip(unittest.TestCase):
             (package / "lib" / "avcodec.lib").write_bytes(b"import lib")
             (package / "debug" / "lib" / "avcodec.lib").write_bytes(b"debug lib")
             job = planned
-            install_abi(package, job)
+            observed = install_abi(package, job)
             version = job["version"]
             installed, source_tree = make_compliance_fixture(
                 root, job, package / "share" / "ffmpeg" / "copyright")
@@ -190,9 +190,9 @@ class PackageRoundTrip(unittest.TestCase):
             self.assertEqual(archive_name(job), record["assets"]["binary"]["file"])
             self.assertEqual({"binary", "debug"}, set(record["assets"]))
             self.assertEqual(variant_name(version, 0, "x64-windows", "shared", "gpl",
-                                          abi_hash=job["abi_hash"]),
+                                          recipe_hash=job["recipe_hash"]),
                              record["variant_id"])
-            self.assertEqual(job["abi_hash"], record["abi_hash"])
+            self.assertEqual(observed, record["abi_hash"])
             with zipfile.ZipFile(root / "release" / record["assets"]["binary"]["file"]) as archive:
                 self.assertIn("bin/ffmpeg.exe", archive.namelist())
                 self.assertNotIn("debug/lib/avcodec.lib", archive.namelist())
@@ -214,7 +214,7 @@ class PackageRoundTrip(unittest.TestCase):
             db = root / "data"
             register_release(db, [record])
             self.assertEqual(1, len(list(db.glob("releases/*.json"))))
-            self.assertIsNotNone(PublishedState(directory=db).find_abi(version, "x64-windows", job["abi_hash"]))
+            self.assertIsNotNone(PublishedState(directory=db).find_build(job))
             modified = dict(record, assets=dict(record["assets"]))
             modified["assets"]["binary"] = dict(record["assets"]["binary"], digest="sha256:" + "f"*64)
             with self.assertRaisesRegex(ValueError, "different|immutable|conflict"):

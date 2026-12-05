@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from ..identity import UPSTREAM_URL
 
 from ffvcpkg import command as vcpkg_command, environment
 from ..native_build import install_target
@@ -21,7 +22,7 @@ from ..native_platform import (PE_MACHINE as _MACHINE, NATIVE_RUNTIME_TRIPLETS a
                                pe_machine, coff_archive_machines, can_execute)
 from ..process import PRIVATE_RUNNER_ENV as _PRIVATE_RUNNER_ENV
 from ..versions import ROOT, TRIPLETS, config, generate_ports, source_root
-from .models import version_name
+from ..identity import version_name
 from .scope import check_worktree
 
 _SPEC = re.compile(r"ffmpeg\[(all-(?:gpl|lgpl|nonfree))(,static)?\]:([a-z0-9-]+)\Z")
@@ -48,7 +49,7 @@ def context() -> dict:
     if (data["base_sha"] != os.environ["FFBUILD_REPAIR_BASE"]
             or not isinstance(data.get("targets"),dict) or not data["targets"]):
         raise ValueError("Repair context is not bound to the supervisor")
-    from .models import commit_sha
+    from ..identity import commit_sha
     commit_sha(data["base_sha"])
     for version, target in data["targets"].items():
         if (version_name(version) != target["target_yaml"] or target["base_sha"] != data["base_sha"]
@@ -148,7 +149,7 @@ def prefetch_source(data: dict) -> None:
         archive.unlink()
     try:
         _run(vcpkg_command(["x-download", str(archive), digest,
-                            f"--url=https://github.com/ffmpeg/ffmpeg/archive/{ref}.tar.gz"], env=os.environ),
+                            f"--url={UPSTREAM_URL}/archive/{ref}.tar.gz"], env=os.environ),
              env=dict(os.environ), log=runtime_dir() / "sources" / (data["target_yaml"] + ".log"))
     except (OSError, BuildFailure) as exc:
         raise EnvironmentFailure("Pinned FFmpeg source could not be prepared") from exc
@@ -337,10 +338,9 @@ def candidate_tree(data: dict) -> str:
 
 def feedback_identity(job: dict, port: Path) -> str:
     """Bind local native output to the exact pinned recipe and selected target."""
-    from ..recipe import digest, tree_hash, overlay_identity, triplet_identity, validation_identity
+    from ..recipe import digest, tree_hash, overlay_identity, triplet_recipe
     return digest({"port":tree_hash(port), "job":job,
-                   "overlays":overlay_identity(), "triplet":triplet_identity(job["triplet"]),
-                   "validation":validation_identity()})
+                   "overlays":overlay_identity(), "triplet":triplet_recipe(job["triplet"])})
 
 
 def build(version: str, value: str, *, clean: bool = False) -> dict:
@@ -475,7 +475,7 @@ def successful_feedback(version: str, workspace: dict) -> list[dict]:
     """Require actual native feedback for the final version's effective recipe.
 
     Unrelated later commits do not invalidate the native output. The record's
-    original Git tree is retained for review; acceptance identity is derived
+    original Git tree is retained for review; recipe identity is derived
     anew from the selected pinned Port, target and validation contract.
     """
     data = target_context(version,workspace)

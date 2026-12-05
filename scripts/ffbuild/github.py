@@ -7,6 +7,21 @@ import re
 import subprocess
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
+
+
+def write_outputs(values: dict, path: Path | None = None) -> None:
+    lines = []
+    for key,value in values.items():
+        if not isinstance(key,str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*",key):
+            raise ValueError("Invalid workflow output name")
+        if isinstance(value,(dict,list,bool,int)):
+            value = json.dumps(value,separators=(",",":"))
+        if not isinstance(value,str) or any(c in value for c in ("\r","\n","\0")):
+            raise ValueError("Invalid workflow output value: " + key)
+        lines.append(f"{key}={value}\n")
+    with (Path(os.environ["GITHUB_OUTPUT"]) if path is None else path).open("a",encoding="utf-8") as stream:
+        stream.writelines(lines)
 
 
 def repository() -> str:
@@ -82,3 +97,70 @@ def pr_for_run(run: dict) -> dict | None:
     if len(numbers) != 1 or type(numbers[0]) is not int:
         return None
     return api(f"repos/{repository()}/pulls/{numbers[0]}")
+
+
+# The entrypoint file path and event are the identity, not its display name.
+ALL_WORKFLOW = ".github/workflows/build-all.yml"
+RELEASE_WORKFLOW = ".github/workflows/build-release.yml"
+MASTER_WORKFLOW = ".github/workflows/build-master.yml"
+VALIDATE_WORKFLOW = ".github/workflows/validate.yml"
+AUTOHEAL_WORKFLOW = ".github/workflows/auto-heal.yml"
+PRODUCTION_WORKFLOWS = {
+    ALL_WORKFLOW: frozenset(("push", "workflow_dispatch")),
+    RELEASE_WORKFLOW: frozenset(("workflow_dispatch",)),
+    MASTER_WORKFLOW: frozenset(("schedule", "workflow_dispatch")),
+}
+
+
+def workflow_path(environ) -> str:
+    """Resolve the root caller from GitHub's immutable workflow-ref context."""
+    repo = environ.get("GITHUB_REPOSITORY", "")
+    prefix = repo + "/"
+    raw = environ.get("GITHUB_WORKFLOW_REF", "")
+    path, separator, ref = raw.partition("@")
+    if (not re.fullmatch(r"[^/]+/[^/]+", repo) or not separator or not ref
+            or not path.lower().startswith(prefix.lower())):
+        raise ValueError("Missing or foreign caller workflow identity")
+    path = path[len(prefix):]
+    if path not in (*PRODUCTION_WORKFLOWS, VALIDATE_WORKFLOW):
+        raise ValueError("Unauthorized native build workflow")
+    return path
+
+
+def production_context(environ, *, caller: str | None = None) -> bool:
+    if caller is None:
+        caller = workflow_path(environ)
+    return (environ.get("GITHUB_REF") == "refs/heads/main"
+            and production_workflow({"path":caller,"event":environ.get("GITHUB_EVENT_NAME")}))
+
+
+def automatic_commit(environ, *, caller: str | None = None) -> str:
+    """Only main maintenance is automatic; no second caller-supplied SHA."""
+    from .identity import commit_sha
+    if caller is None:
+        caller = workflow_path(environ)
+    return (commit_sha(environ.get("GITHUB_SHA")) if caller == ALL_WORKFLOW
+            and production_context(environ,caller=caller) else "")
+
+
+def production_workflow(run: dict) -> bool:
+    return run.get("event") in PRODUCTION_WORKFLOWS.get(run.get("path"), ())
+
+
+def workflow_runs(workflow: str, **filters) -> list[dict]:
+    name = workflow.rsplit("/", 1)[-1]
+    rows = []
+    # The filtered Actions endpoint exposes at most 1000 runs. Never silently
+    # interpret a truncated history as the complete current repair set.
+    for page in range(1, 11):
+        query = urlencode(dict(filters, per_page=100, page=page))
+        result = api(f"repos/{repository()}/actions/workflows/{name}/runs?{query}")
+        batch = result["workflow_runs"]
+        if not isinstance(batch, list) or len(batch) > 100:
+            raise ValueError("Invalid workflow run listing")
+        rows.extend(batch)
+        if len(batch) < 100 or len(rows) >= int(result["total_count"]):
+            break
+    if len(rows) < int(result["total_count"]):
+        raise ValueError("Workflow history exceeds collection window; narrow the discovery scope")
+    return sorted(rows, key=lambda r: (r.get("created_at", ""), int(r["id"])), reverse=True)

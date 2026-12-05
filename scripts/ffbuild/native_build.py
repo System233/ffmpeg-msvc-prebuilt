@@ -6,15 +6,16 @@ import subprocess
 from pathlib import Path
 from ffvcpkg import command as vcpkg_command, environment
 from .versions import ROOT
+from .identity import require_recipe_target
+from .targets import BuildTarget
 
 
-def load_job(job_env: str) -> dict:
+def load_job(job_env: str) -> BuildTarget:
     raw = os.environ.get(job_env)
     if not raw:
         raise ValueError(f"Missing CI job environment variable: {job_env}")
     job = json.loads(raw)
-    if not isinstance(job, dict):
-        raise ValueError(f"CI job {job_env} must be a JSON object")
+    require_recipe_target(job)
     return job
 
 

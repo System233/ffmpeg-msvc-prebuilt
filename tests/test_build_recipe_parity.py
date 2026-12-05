@@ -114,6 +114,28 @@ class OriginalBuildRecipeParityTests(unittest.TestCase):
             with self.subTest(requirement=requirement):
                 self.assertIn(requirement, shell)
 
+    def test_symbolic_master_tracks_version_conditions_without_numeric_placeholder(self):
+        import copy
+        from unittest.mock import patch
+        from ffbuild.master import recipe_snapshot
+        from ffbuild.recipe import tree_hash
+        from ffbuild.versions import config
+        pin=recipe_snapshot()
+        recipe=config("master")
+        changed=copy.deepcopy(recipe)
+        # Both are excluded from the symbolic latest graph, but the actual
+        # conditional declaration changed and must invalidate Master.
+        changed["features"]["avresample"]["version"]="<4.0"
+        def generate(root, data):
+            with patch("ffbuild.port.read_spec",return_value=(data,())):
+                return generate_port("master",destination=root,source_version=pin["ref"],
+                                     ref=pin["commit"],sha512=pin["sha512"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            original,modified=generate(root/"before",recipe),generate(root/"after",changed)
+            self.assertEqual((original/"vcpkg.json").read_bytes(),(modified/"vcpkg.json").read_bytes())
+            self.assertNotEqual(tree_hash(original),tree_hash(modified))
+
     def test_master_snapshot_retains_pinned_commit_and_all_patches(self):
         with tempfile.TemporaryDirectory() as temp:
             source = "a" * 40
@@ -128,3 +150,13 @@ class OriginalBuildRecipeParityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UpstreamBuildContract(unittest.TestCase):
+    def test_fixed_cmake_upstream_matches_python_source_policy(self):
+        import re
+        from ffbuild.identity import UPSTREAM_REPOSITORY
+        from ffbuild.versions import ROOT
+        text=(ROOT/"scripts/cmake/ffmpeg-portfile.cmake").read_text(encoding="utf-8")
+        repositories=re.findall(r"(?m)^\s+REPO\s+([^\s]+)",text)
+        self.assertEqual([UPSTREAM_REPOSITORY],repositories)

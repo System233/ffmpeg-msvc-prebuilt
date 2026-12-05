@@ -5,8 +5,8 @@ import hashlib
 import json
 from pathlib import Path
 
-from .identity import variant_name
-from .targets import ci_setting
+from .identity import variant_name, resolve_source_pin
+from .targets import ci_setting, BuildTarget
 from .versions import ROOT
 
 
@@ -43,71 +43,78 @@ def overlay_identity(root: Path = ROOT) -> str:
     entries = {p.name: tree_hash(p) for p in sorted(ports.iterdir())
                if p.is_dir() and p.name not in ("ffmpeg", "ffmpeg-deps", "ffmpeg-tester")}
     registry = json.loads((root / "vcpkg-configuration.json").read_text(encoding="utf-8"))
-    return digest({"tag": ci_setting("VCPKG_TAG"), "registry": registry, "overlays": entries,
-                   "tester_dependencies": file_hash(ports / "ffmpeg-tester/vcpkg.json")})
+    return digest({"tag": ci_setting("VCPKG_TAG"), "registry": registry, "overlays": entries})
 
 
-def triplet_identity(triplet: str, root: Path = ROOT) -> str:
-    return digest({"triplet": triplet, "recipe": file_hash(root / "triplets" / (triplet + ".cmake")),
-                   "arm_sdk": ci_setting("ARM_WINDOWS_SDK") if triplet == "arm-windows" else None,
-                   "install_options": ci_setting("VCPKG_INSTALL_OPTIONS").split(),
-                   "downloaded_tools": ci_setting("VCPKG_FORCE_DOWNLOADED_BINARIES")})
-
-
-def validation_identity(root: Path = ROOT) -> str:
-    """Hash the actual build/acceptance contract, independently of the Port."""
-    modules = (
-        "ci.py", "native_build.py", "native_platform.py", "builder.py", "acceptance.py",
-        "sdk_validation.py", "process.py", "package.py", "symbols.py",
-        "compliance.py", "license_policy.py", "license_reviews.yaml",
-        "identity.py", "publication.py", "pr_acceptance.py", "run_artifacts.py",
-    )
-    files = {f"scripts/ffbuild/{name}": file_hash(root / "scripts/ffbuild" / name)
-             for name in modules}
-    for name in (".github/workflows/build-version.yml", ".github/workflows/validate.yml",
-                 ".github/workflows/build-release.yml", ".github/ci.env",
-                 "requirements.txt", "pyproject.toml"):
-        files[name] = file_hash(root / name)
-    for name in ("ports/ffmpeg-tester", "scripts/ffvcpkg",
-                 ".github/actions/setup-python", ".github/actions/setup-vcpkg",
-                 ".github/actions/vcpkg-bootstrap"):
-        directory = root / name
-        for path in directory.rglob("*"):
-            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
-                files[path.relative_to(root).as_posix()] = file_hash(path)
-    return digest(files)
+def triplet_recipe(triplet: str, root: Path = ROOT) -> dict:
+    """The selected triplet's declaration, not a toolchain/ABI fingerprint."""
+    return {"name": triplet,
+            "content": (root / "triplets" / (triplet + ".cmake")).read_text(encoding="utf-8")}
 
 
 def rows_for(name: str, port: Path, *, targets, date: str, snapshot=None,
-             identity_port: Path | None = None, overlays: str | None = None) -> list[dict]:
+             identity_port: Path | None = None, overlays: str | None = None,
+             configuration: dict | None = None) -> list[BuildTarget]:
     from .targets import build_requests
     from .targets import require_complete_targets
-    rows, blocked = build_requests(version=name, targets=targets, snapshot=snapshot, release_date=date)
+    rows, blocked = build_requests(version=name, targets=targets, snapshot=snapshot,
+                                   release_date=date, configuration=configuration)
     if blocked:
         raise ValueError(f"Unsupported build targets: {blocked}")
     require_complete_targets(rows, version=name, targets=targets)
     port_hash = tree_hash(identity_port or port)
     overlays = overlays or overlay_identity()
-    triplets = {t.triplet: triplet_identity(t.triplet) for t in targets}
-    validation = validation_identity()
+    triplets = {t.triplet: triplet_recipe(t.triplet) for t in targets}
     from .versions import config
-    source = config(name)["source"]
+    source = (config(name) if configuration is None else configuration)["source"]
+    compiled: list[BuildTarget] = []
     for row in rows:
-        row["source_pin"] = {
-            "repository": source.get("repo", "ffmpeg/ffmpeg"),
-            "ref": row.get("source_ref") or source.get("ref", "n${VERSION}").replace("${VERSION}", row["version"]),
-            "sha512": row.get("sha512") or source.get("sha512"),
-        }
-        row["validation_hash"] = validation
+        source_pin = resolve_source_pin(source,row)
         # Master uses its normalized recipe hash, and the actual upstream pin
         # is a separate part of the published identity.
-        row["recipe_hash"] = digest({"port": port_hash, "overlays": overlays,
-                                     "features": row["features"], "requested": row["requested_features"],
-                                     "triplet": triplets[row["triplet"]]})
-        row["id"] = variant_name(row["version"], 0, row["triplet"], row["linkage"],
-                                 row["license"], recipe_hash=row["recipe_hash"])
-    return rows
+        recipe_hash = digest({"port": port_hash, "overlays": overlays,
+                              "features": row["requested_features"],
+                              "triplet": triplets[row["triplet"]]})
+        compiled.append({**row,"source_pin":source_pin,"recipe_hash":recipe_hash,
+                         "id":variant_name(row["version"],0,row["triplet"],row["linkage"],
+                                           row["license"],recipe_hash=recipe_hash)})
+    return compiled
 
 
-def identity_field(row: dict) -> str:
-    return "recipe_hash" if "recipe_hash" in row else "abi_hash"
+class VersionRecipe:
+    """Compile repository recipe data; never query published state or upstream.
+
+    A Master recipe owns its symbolic Port and can materialize a separately
+    pinned native Port without changing the recipe identity.
+    """
+
+    def __init__(self, name: str, destination: Path, *,
+                 source_root: Path = ROOT, overlays: str | None = None):
+        from .master import recipe_snapshot
+        from .spec import read_spec
+        self.name = name
+        self.destination = destination
+        self.source_root = source_root
+        self.configuration, _ = read_spec(name, directory=source_root / "ffmpeg")
+        self.overlays = overlays if overlays is not None else overlay_identity()
+        self.placeholder = recipe_snapshot() if name == "master" else None
+        canonical = destination / ("normalized" if self.placeholder else "ports")
+        self.port = self._generate(canonical, self.placeholder)
+
+    def _generate(self, destination: Path, pin: dict | None) -> Path:
+        from .port import generate_port
+        args = ({"source_version": pin["ref"], "ref": pin["commit"],
+                 "sha512": pin["sha512"]} if pin is not None else {})
+        return generate_port(self.name, destination=destination,
+                             source_root=self.source_root, **args)
+
+    def materialize(self, *, targets, date: str, snapshot: dict | None = None):
+        if snapshot is not None and self.placeholder is None:
+            raise ValueError("Only Master accepts an explicit source snapshot")
+        pin = snapshot if snapshot is not None else self.placeholder
+        port = (self._generate(self.destination / "ports", pin)
+                if pin != self.placeholder else self.port)
+        rows = rows_for(self.name, port, targets=targets, date=date, snapshot=pin,
+                        identity_port=self.port, overlays=self.overlays,
+                        configuration=self.configuration)
+        return rows, port

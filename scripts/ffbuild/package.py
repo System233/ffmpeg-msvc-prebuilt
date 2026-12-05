@@ -17,7 +17,7 @@ from pathlib import Path
 import yaml
 
 from .symbols import verify_symbols, verify_debug_layout
-from .identity import is_lts, variant_name, archive_name
+from .identity import is_lts, variant_name, archive_names, require_recipe_target, planned_metadata, file_sha256
 from .compliance import PACKAGE_FORMAT_VERSION, compliance_files, PUBLIC_COPYRIGHT, PUBLIC_SPDX, verify_system_archive_members
 
 
@@ -55,26 +55,6 @@ def _layout(package: Path) -> str:
         if line.startswith("LibraryLinkage:"):
             return "shared" if line.split(":", 1)[1].strip() == "dynamic" else "static"
     raise ValueError(f"Missing LibraryLinkage in {info}")
-
-
-def _verify_native_package_abi(package: Path, port: str, expected: str) -> None:
-    """Verify the ABI actually used by vcpkg, not merely the dry-run plan.
-
-    The pinned vcpkg release puts the exact ABI input text in the package's
-    share/<port>/vcpkg_abi_info.txt. Its SHA256 is the package ABI recorded
-    in the install log and binary cache. Fail closed when absent or different.
-    """
-    if not re.fullmatch(r"[0-9a-f]{64}", expected):
-        raise ValueError("The full native vcpkg ABI is required")
-    abi_input = package / "share" / port / "vcpkg_abi_info.txt"
-    if not abi_input.is_file():
-        raise FileNotFoundError(f"Actual installed vcpkg ABI inputs missing: {abi_input}")
-    with abi_input.open("rb") as stream:
-        actual = hashlib.file_digest(stream, "sha256").hexdigest()
-    if actual != expected:
-        raise ValueError(
-            f"Built package ABI differs from planned vcpkg ABI: planned={expected}, actual={actual}"
-        )
 
 
 def _files(package: Path, linkage: str, *, kind: str = "binary",
@@ -139,8 +119,7 @@ def _archive(target: Path, paths: dict[str, Path], copyright_file: Path,
             if member.startswith("/") or ".." in Path(member).parts or "\\" in member:
                 raise ValueError(f"Unsafe compliance archive member: {member}")
             archive.writestr(member, data)
-    with target.open("rb") as source:
-        digest = hashlib.file_digest(source, "sha256").hexdigest()
+    digest = file_sha256(target)
     return {"file": target.name, "size": target.stat().st_size, "digest": "sha256:" + digest}
 
 
@@ -149,8 +128,9 @@ def package_job(package: Path, job: dict, output: Path,
                 source_tree: Path | None = None) -> Path:
     """Validate an already-built vcpkg package against its planned feature set."""
     port = job.get("port", "ffmpeg")
-    if not (job.get("recipe_hash") or job.get("abi_hash")) or not job.get("release_date"):
+    if not job.get("release_date"):
         raise ValueError("Native dated Build Plan is required")
+    require_recipe_target(job)
     if port != "ffmpeg":
         raise ValueError("Expected the stable ffmpeg package identity")
     from .identity import date_suffix
@@ -158,12 +138,10 @@ def package_job(package: Path, job: dict, output: Path,
     if job["yaml"] == "master" and not re.fullmatch(r"[0-9a-f]{40}", job.get("source_ref", "")):
         raise ValueError("Master requires the full pinned upstream commit")
     job = dict(job)
-    if "recipe_hash" in job:
-        abi_input = package / "share" / port / "vcpkg_abi_info.txt"
-        if abi_input.is_file():
-            job["abi_hash"] = hashlib.sha256(abi_input.read_bytes()).hexdigest()
-    else:
-        _verify_native_package_abi(package, port, job["abi_hash"])
+    # Native ABI is observed evidence only; never supplied by a Plan.
+    abi_input = package / "share" / port / "vcpkg_abi_info.txt"
+    if abi_input.is_file():
+        job["abi_hash"] = hashlib.sha256(abi_input.read_bytes()).hexdigest()
     control_version, revision, features, deps = _read_control(package)
     linkage = _layout(package)
     actual_license = ("nonfree" if "license-nonfree" in features
@@ -175,12 +153,12 @@ def package_job(package: Path, job: dict, output: Path,
     actual_features = features - {"core"}  # vcpkg adds its implicit core Feature
     if actual_features != set(job["features"]):
         raise ValueError(f"vcpkg Feature closure differs from Build Plan: missing={sorted(set(job['features']) - actual_features)}, extra={sorted(actual_features - set(job['features']))}")
-    if revision != 0 or job.get("revision", 0) != 0:
-        raise ValueError(f"FFmpeg revision mismatch: planned {job.get('revision', 0)}, built {revision}")
+    if revision != 0:
+        raise ValueError(f"FFmpeg revision mismatch: planned 0, built {revision}")
     if job["yaml"] != "master" and job["yaml"] != control_version:
         raise ValueError(f"Unexpected FFmpeg upstream version: {control_version}")
     identifier = variant_name(job["version"], 0, job["triplet"],
-                              linkage, actual_license, **({"recipe_hash": job["recipe_hash"]} if "recipe_hash" in job else {"abi_hash": job["abi_hash"]}))
+                              linkage, actual_license, recipe_hash=job["recipe_hash"])
     if identifier != job["id"]:
         raise ValueError("Build Plan variant identity mismatch")
     if installed_root is None or source_tree is None:
@@ -190,8 +168,8 @@ def package_job(package: Path, job: dict, output: Path,
     public, evidence, evidence_summary = compliance_files(
         installed_root, job, ffmpeg_copyright=copyright_file, source_tree=source_tree)
     system_dependency = any(p["scope"] == "system-dependency" for p in evidence_summary["packages"])
-    payloads = {kind: _files(package, linkage, kind=kind, port=port)
-                for kind in (("binary", "debug") if linkage == "shared" else ("binary",))}
+    names = archive_names(job)
+    payloads = {kind:_files(package,linkage,kind=kind,port=port) for kind in names}
     if linkage == "shared":
         binary, debug = payloads["binary"], payloads["debug"]
         verify_debug_layout(binary, debug)
@@ -201,14 +179,8 @@ def package_job(package: Path, job: dict, output: Path,
         verify_system_archive_members(payload,
                                       system_dependency=system_dependency)
     output.mkdir(parents=True, exist_ok=True)
-    binary_name = archive_name(job)
-    assets = {"binary": _archive(output / binary_name,
-                                 payloads["binary"],
-                                 copyright_file, evidence=public)}
-    if linkage == "shared":
-        assets["debug"] = _archive(output / archive_name(job, kind="debug"),
-                                     payloads["debug"],
-                                     copyright_file, evidence=public)
+    assets = {kind:_archive(output/name,payloads[kind],copyright_file,evidence=public)
+              for kind,name in names.items()}
     # Audit evidence is an internal sibling artifact, never a release asset.
     audit = output / f"{identifier}.audit.zip"
     for name in ("CONTROL", "BUILD_INFO", "share/ffmpeg/vcpkg_abi_info.txt"):
@@ -221,30 +193,16 @@ def package_job(package: Path, job: dict, output: Path,
     with zipfile.ZipFile(audit, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
         for member, data in sorted(evidence.items()):
             archive.writestr(member, data)
-    with audit.open("rb") as source:
-        evidence_summary["audit_sha256"] = hashlib.file_digest(source, "sha256").hexdigest()
-    record = {
-        "variant_id": identifier,
-        "version": job["version"],
-        "arch": job["triplet"].split("-")[0],
-        "triplet": job["triplet"], "linkage": linkage, "license": actual_license,
-        "package_spec": job["package"],
-        "lts": job["yaml"] != "master" and is_lts(job["version"]),
-        "ffmpeg_ref": job.get("ref") or "n" + job.get("source_version", control_version),
-        "build_date": datetime.now(timezone.utc).isoformat(),
-        "package_format": PACKAGE_FORMAT_VERSION, "compliance": evidence_summary,
-        "assets": assets, "features": sorted(actual_features), "dependencies": sorted(deps),
-    }
-    record.update({"release_date": job["release_date"], "channel": "master" if job["yaml"] == "master" else "release",
-                   "port": port,
-                   "expected_variants": job.get("expected_variants", 0)})
-    for key in ("recipe_hash", "abi_hash", "validation_hash", "source_pin"):
-        if key in job:
-            record[key] = job[key]
-    if job["yaml"] == "master":
-        record["source_commit"] = job["source_ref"]
-        if "recipe_abi" in job:
-            record["recipe_abi"] = job["recipe_abi"]
+    evidence_summary["audit_sha256"] = file_sha256(audit)
+    record = dict(planned_metadata(job),
+        features=sorted(actual_features),
+        lts=job["yaml"]!="master" and is_lts(job["version"]),
+        ffmpeg_ref=job.get("ref") or "n"+job.get("source_version",control_version),
+        build_date=datetime.now(timezone.utc).isoformat(),
+        package_format=PACKAGE_FORMAT_VERSION, compliance=evidence_summary,
+        assets=assets, dependencies=sorted(deps))
+    if "abi_hash" in job:
+        record["abi_hash"]=job["abi_hash"]
     metadata = output / f"{identifier}.var.yaml"
     metadata.write_text(yaml.safe_dump(record, allow_unicode=True, sort_keys=False),
                         encoding="utf-8")

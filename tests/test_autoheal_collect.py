@@ -32,23 +32,36 @@ def proposal(number=1, **changes):
 
 
 def pr_run(pr, **changes):
-    return production(20, name="Validate",path=collector.VALIDATE,
+    return production(20, name="Validate",path=collector.VALIDATE_WORKFLOW,
                       event="pull_request",head_branch=pr["head"]["ref"],
                       head_sha=pr["head"]["sha"],pull_requests=[{"number":pr["number"]}],
                       **changes)
 
 
 class CollectLifecycle(unittest.TestCase):
+    def test_current_recipe_reconstruction_does_not_require_a_planner_or_catalog(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            request={"date":"2026-12-04","ref":"n9.1-1-gaaaaaaa",
+                     "commit":"a"*40,"sha512":"b"*128}
+            plan,_=make_version_plan("master",request=request,targets=load_targets(),
+                state=PublishedState(directory=root/"data"),force=True,
+                destination=root/"planned",overlays=overlay_identity())
+            with patch("ffbuild.recipe_plan.make_version_plan",side_effect=AssertionError("planner")), \
+                 patch("ffbuild.state.PublishedState",side_effect=AssertionError("catalog")):
+                actual=collector.current_targets("master",request,root/"compiled")
+            self.assertEqual({target_identity(r):r for r in plan["required"]},actual)
+
     def test_discovery_ignores_stale_pr_and_active_latest_head(self):
         pr = proposal()
         stale = pr_run(pr)
         stale["head_sha"] = "c"*40
         active = pr_run(pr,status="in_progress")
         def runs(path, **kwargs):
-            return [active,stale] if path == collector.VALIDATE else []
+            return [active,stale] if path == collector.VALIDATE_WORKFLOW else []
         with patch.object(collector.github,"repository",return_value=REPO), \
              patch.object(collector.github,"collection",return_value=[pr,proposal(2,state="closed")]), \
-             patch.object(collector,"_runs",side_effect=runs):
+             patch.object(collector.github,"workflow_runs",side_effect=runs):
             self.assertEqual(([],{"8.1.3":[pr]},[]),collector.discover())
 
     def test_multiple_open_prs_for_same_version_are_not_selected(self):
@@ -56,10 +69,10 @@ class CollectLifecycle(unittest.TestCase):
         second=proposal(2)
         second["head"]=dict(first["head"],ref="autoheal/8.1.3/0123456789abcdef",sha="c"*40)
         def runs(path, **kwargs):
-            return [pr_run(first)] if path == collector.VALIDATE and kwargs.get("head_sha")==first["head"]["sha"] else []
+            return [pr_run(first)] if path == collector.VALIDATE_WORKFLOW and kwargs.get("head_sha")==first["head"]["sha"] else []
         with patch.object(collector.github,"repository",return_value=REPO), \
              patch.object(collector.github,"collection",return_value=[first,second]), \
-             patch.object(collector,"_runs",side_effect=runs):
+             patch.object(collector.github,"workflow_runs",side_effect=runs):
             _,opened,proposals=collector.discover()
             self.assertEqual(2,len(opened["8.1.3"]))
             self.assertEqual([],proposals)
@@ -131,7 +144,7 @@ class CollectLifecycle(unittest.TestCase):
             def failure(run,row):
                 return {"outcome":"failure","row":row,"job":{"id":run["id"],"conclusion":"failure"},
                         "attempt":1,"artifacts":[],"generation":1,
-                        "plan":{"request":{"yaml":row["yaml"]}}}
+                        "plan":{"request":{"yaml":row["yaml"],"repository_commit":SHA}}}
             def observations(run,*args,**kwargs):
                 if run["id"]==3:
                     return iter([("7.1.5","first",dict(failure(run,row),outcome="success"))])

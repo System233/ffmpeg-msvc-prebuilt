@@ -66,14 +66,14 @@ class CatalogCompatibilityTests(unittest.TestCase):
             catalog.write_json(root / "index.json", {"schema": 1, "releases": ["9.1"], "master": []})
             catalog.write_json(root / "releases/9.1.json", {"version": "9.1", "lts": False, "releases": [old]})
             self.assertIn("develop", old["variants"]["x64-windows-shared-lgpl"])
-            self.assertIsNone(PublishedState(directory=root).find_abi(
-                "9.1", "x64-windows", "a"*64))
-            fresh = dict(row, package_format=1, abi_hash="a"*64, release_date="2026-11-26")
+            fresh = dict(row, package_format=1, recipe_hash="a"*64, release_date="2026-11-26",
+                         source_pin={"repository":"ffmpeg/ffmpeg","ref":"n9.1","sha512":"b"*128})
+            self.assertIsNone(PublishedState(directory=root).find_build(fresh))
             fresh["assets"] = assets(fresh, "debug")
             catalog.register_release(root, [fresh])
             rows = catalog.load_shard(root, "releases", "9.1")["releases"]
             self.assertIn(old, rows)
-            found = PublishedState(directory=root).find_abi("9.1", "x64-windows", "a"*64)
+            found = PublishedState(directory=root).find_build(fresh)
             self.assertEqual(fresh["assets"], found["assets"])
             bad = dict(fresh, assets=dict(fresh["assets"], develop=row["assets"]["develop"]))
             with self.assertRaisesRegex(ValueError, "asset set"):

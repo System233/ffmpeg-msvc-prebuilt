@@ -11,7 +11,7 @@ from ffbuild import acceptance, worker_reuse
 from native_fixture import successful_worker
 from ffbuild.recipe import rows_for
 from ffbuild.versions import generate_ports
-from ffbuild.targets import load_targets
+from ffbuild.targets import load_targets, select_targets
 from ffbuild.planner import plan_builds
 from ffbuild.state import PublishedState
 
@@ -51,11 +51,13 @@ class WorkerReuse(unittest.TestCase):
                         {"record":{"target":acceptance.target_identity(row),"variant":row["id"]},
                          "release_date":row["release_date"]} for row in rows}
             env = {"GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"42","GITHUB_ACTIONS":"true",
-                   "GITHUB_SHA":"a"*40,"GITHUB_REF":"refs/heads/main","TARGET_ARCH":"x64-windows"}
-            with patch("ffbuild.release_trigger.maintained_targets",return_value=["8.1.3"]), \
+                   "GITHUB_SHA":"a"*40,"GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch",
+                   "GITHUB_REPOSITORY":"test/repo","GITHUB_WORKFLOW_REF":"test/repo/.github/workflows/build-all.yml@refs/heads/main"}
+            with patch("ffbuild.recipe_plan.select_targets",return_value=select_targets(arch="x64-windows")), \
+                 patch("ffbuild.release_trigger.maintained_targets",return_value=["8.1.3"]), \
                  patch("ffbuild.recipe_plan.PublishedState",return_value=state), \
                  patch.object(worker_reuse,"discover",side_effect=discover), \
-                 patch("ffbuild.recipe_plan.dependency_plan",side_effect=AssertionError("Unexpected seed")):
+                 patch("ffbuild.deps.dependency_plan",side_effect=AssertionError("Unexpected seed")):
                 result = workflow_plan(env, {}, destination=root/"plan")
             self.assertEqual([],result["seeds"])
             self.assertEqual(1,len(result["matrix"]))
@@ -79,12 +81,14 @@ class WorkerReuse(unittest.TestCase):
                          "release_date":row["release_date"]} for row in rows}
             env={"GITHUB_RUN_ATTEMPT":"3","GITHUB_RUN_ID":"42","GITHUB_ACTIONS":"true",
                  "GITHUB_SHA":"a"*40,"GITHUB_REF":"refs/heads/main",
-                 "TARGET_ARCH":"x64-windows","REQUESTED_FORCE":"true"}
-            with patch("ffbuild.release_trigger.maintained_targets",return_value=["8.1.3"]), \
-                 patch("ffbuild.release_trigger.prior_source_pins",return_value={}), \
+                 "TARGET_VERSION":"8.1.3","REQUESTED_FORCE":"true","GITHUB_EVENT_NAME":"workflow_dispatch",
+                 "GITHUB_REPOSITORY":"test/repo","GITHUB_WORKFLOW_REF":"test/repo/.github/workflows/build-release.yml@refs/heads/main"}
+            gate={"version":"8.1.3","date":"2026-12-04","production":"true","ref":"","commit":"","sha512":""}
+            with patch("ffbuild.recipe_plan.select_targets",return_value=select_targets(arch="x64-windows")), \
+                 patch("ffbuild.release_trigger.build_gate",return_value=gate), \
                  patch("ffbuild.recipe_plan.PublishedState",return_value=state), \
                  patch.object(worker_reuse,"discover",side_effect=discover), \
-                 patch("ffbuild.recipe_plan.dependency_plan",side_effect=AssertionError("Unexpected seed")):
+                 patch("ffbuild.deps.dependency_plan",side_effect=AssertionError("Unexpected seed")):
                 result=workflow_plan(env,{},destination=root/"plan")
             self.assertEqual([],result["seeds"])
             self.assertEqual([],result["matrix"][0]["jobs"])
@@ -100,7 +104,7 @@ class WorkerReuse(unittest.TestCase):
             with patch.object(worker_reuse.github,"repository",return_value="test/repo"), \
                  patch.object(worker_reuse.github,"api",return_value=run), \
                  patch.object(worker_reuse,"load_run",return_value={key:{"fixture":True}}) as load, \
-                 patch("ffbuild.autoheal.collect._runs",side_effect=AssertionError("No cross-run search")):
+                 patch("ffbuild.github.workflow_runs",side_effect=AssertionError("No cross-run search")):
                 self.assertEqual({key:{"fixture":True}},worker_reuse.discover([row],
                                  current_run=42,current_attempt=3,same_run_only=True))
                 load.assert_called_once_with(run,{key:row},before_attempt=3)
@@ -127,17 +131,19 @@ class WorkerReuse(unittest.TestCase):
             row=rows_for("8.1.3",port,targets=load_targets(),date="2026-12-03")[0]
             row["expected_variants"]=1
             plan=plan_builds({"schema":3,"jobs":[row]},force=True,state=PublishedState(directory=root/"data"))
-            plan["request"]={"yaml":"8.1.3","production":True,"plan_attempt":1,"repository_commit":"d"*40}
+            plan["request"]={"yaml":"8.1.3","date":row["release_date"],"production":True,"plan_attempt":1,"repository_commit":"d"*40}
             shared=root/"ffbuild-plans-a1"
             path=shared/"versions/8.1.3/ffbuild-plan.json"
             path.parent.mkdir(parents=True)
             path.write_text(json.dumps(plan),encoding="utf-8")
             folder=root/(row["id"]+"-a2")
             folder.mkdir()
-            for suffix in (".var.yaml",".audit.zip"):
-                (folder/(row["id"]+suffix)).write_text("fixture",encoding="utf-8")
+            from native_fixture import distribution_names
+            for name in distribution_names(row):
+                (folder/name).write_text("fixture",encoding="utf-8")
             report=root/"sdk.json"
-            report.write_text(json.dumps(dict(schema=1,suite="verify-sdk",passed=True,results=[{"id":"one"}])))
+            from native_fixture import sdk_report_fixture
+            report.write_text(json.dumps(sdk_report_fixture(row)))
             distribution=dict(name=folder.name,id=1,digest="a"*64,created_at="2026-12-03T02:00:00Z")
             plan_artifact=dict(name=shared.name,id=2,digest="b"*64,created_at="2026-12-03T01:00:00Z")
             rec=acceptance.record_worker(path,row,folder,run_id=99,attempt=2,
@@ -155,7 +161,9 @@ class WorkerReuse(unittest.TestCase):
             key=acceptance.target_identity(current)
             def download(run_id,name,dest):
                 shutil.copytree(root/name,dest,dirs_exist_ok=True)
-            with patch.object(worker_reuse,"trusted_main_run",return_value=True), \
+            from native_fixture import simulated_worker_steps
+            with patch("ffbuild.run_artifacts.worker_step_names",side_effect=simulated_worker_steps), \
+                 patch.object(worker_reuse,"trusted_main_run",return_value=True), \
                  patch.object(worker_reuse.github,"repository",return_value="test/repo"), \
                  patch.object(worker_reuse.github,"collection",return_value=listing), \
                  patch.object(worker_reuse.github,"download_artifact",side_effect=download), \

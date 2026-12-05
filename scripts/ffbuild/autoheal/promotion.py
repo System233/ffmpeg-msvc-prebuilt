@@ -4,8 +4,10 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from . import github, series
-from .models import commit_sha
+from .. import github
+
+from . import series
+from ..identity import commit_sha, UPSTREAM_REPOSITORY
 from .scope import version_recipe_changed
 from ..release_trigger import automatic_pr, snapshot
 
@@ -57,7 +59,8 @@ def merged_pin(repository_commit: str, *, root: Path, state=None) -> dict | None
         # a different recipe and follows the ordinary source-resolution path.
         return None
     from .delivery import approved_for_pr
-    from .collect import _runs, read_plans, VALIDATE
+    from .collect import read_plans
+    from ..run_artifacts import has_matrix_acceptance
     from ..worker_reuse import trusted_pr_run, pr_plan_commit
     approval=approved_for_pr(pr,root)
     if approval is None:
@@ -76,7 +79,7 @@ def merged_pin(repository_commit: str, *, root: Path, state=None) -> dict | None
             raise ValueError("Merged Master commit parent differs from accepted proposal")
     if series.git(root,"rev-parse",changed+"^{tree}")!=series.git(root,"rev-parse",source_head+"^{tree}"):
         raise ValueError("Merged Master tree differs from accepted proposal")
-    runs=_runs(VALIDATE,event="pull_request",head_sha=source_head)
+    runs=github.workflow_runs(github.VALIDATE_WORKFLOW,event="pull_request",head_sha=source_head)
     matching=[r for r in runs if r.get("head_sha")==source_head
               and any(p.get("number")==pr["number"] for p in r.get("pull_requests",[]))]
     if not matching:
@@ -86,11 +89,8 @@ def merged_pin(repository_commit: str, *, root: Path, state=None) -> dict | None
     if not authority or run.get("conclusion")!="success" or authority[0]["number"]!=pr["number"]:
         raise ValueError("Master repair acceptance is not a trusted successful PR run")
     _,attempt,jobs,_=github.run_data(int(run["id"]),int(run["run_attempt"]))
-    final=[j for j in jobs if j.get("name")=="all-checks-passed" and j.get("conclusion")=="success"]
-    if attempt!=int(run["run_attempt"]) or len(final)!=1 or not any(
-            s.get("name")=="Verify complete acceptance matrix" and s.get("conclusion")=="success"
-            for s in final[0].get("steps",[])):
-        raise ValueError("Master repair has no completed independent matrix")
+    if attempt!=int(run["run_attempt"]):
+        raise ValueError("Master repair acceptance attempt differs")
     loaded=read_plans(run)
     if loaded is None or loaded[5] or set(loaded[3])!={"master"}:
         raise ValueError("Merged Master repair Plan is unavailable")
@@ -101,7 +101,9 @@ def merged_pin(repository_commit: str, *, root: Path, state=None) -> dict | None
             or series.git(root,"rev-parse",merge+"^{tree}")!=series.git(root,"rev-parse",changed+"^{tree}")
             or snapshot({k:request[k] for k in pin})!=pin):
         raise ValueError("Master repair Plan differs from merged approved tree or source")
+    if not has_matrix_acceptance(jobs,commit=base):
+        raise ValueError("Master repair has no completed independent matrix")
     for row in plan["required"]:
-        if row["source_pin"]!={"repository":"ffmpeg/ffmpeg","ref":pin["commit"],"sha512":pin["sha512"]}:
+        if row["source_pin"]!={"repository":UPSTREAM_REPOSITORY,"ref":pin["commit"],"sha512":pin["sha512"]}:
             raise ValueError("Accepted Master worker pin differs from approved source")
     return pin

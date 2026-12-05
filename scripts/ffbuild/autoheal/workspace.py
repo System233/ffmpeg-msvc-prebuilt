@@ -13,12 +13,13 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from . import github
-from .models import commit_sha, version_name
-from .scope import check_pr, version_recipe_changed
-from .series import git, file_digest
+from .. import github
+from ..identity import commit_sha, version_name, file_sha256
+from .scope import check_pr, version_recipe_changed, verify_pr_merge
+from .series import git
 from ..acceptance import artifact_identity, target_identity
 from ..planner import require_coverage
+from ..run_artifacts import plan_artifact_name, worker_variant
 from ..release_trigger import automatic_pr, snapshot
 from ..targets import require_complete_targets, load_targets
 from ..versions import ROOT, TRIPLETS
@@ -47,7 +48,7 @@ def _positive(value) -> int:
 def read_collection(directory: Path, expected: str) -> dict:
     """Verify the trusted job's index and every referenced Plan/log binding."""
     index = safe_file(directory,"collect.json",16*1024*1024)
-    if file_digest(index,16*1024*1024) != expected:
+    if file_sha256(index,16*1024*1024) != expected:
         raise ValueError("Collection digest differs from trusted producer")
     result = json.loads(index.read_text(encoding="utf-8"))
     if result.get("schema") != 1 or not isinstance(result.get("incidents"),list):
@@ -79,7 +80,7 @@ def read_collection(directory: Path, expected: str) -> dict:
                 if src["plan"] != name:
                     raise ValueError("Unexpected collected Plan location")
                 artifact = src["plan_artifact"]
-                if artifact.get("name") != f"ffbuild-plans-a{generation}":
+                if artifact.get("name") != plan_artifact_name(generation):
                     raise ValueError("Unexpected collected Plan producer")
                 artifact_identity(artifact)
                 if name not in plans:
@@ -89,7 +90,7 @@ def read_collection(directory: Path, expected: str) -> dict:
                     require_complete_targets(raw["required"],version=version,targets=load_targets())
                     if raw.get("schema") != 3 or raw.get("blocked"):
                         raise ValueError("Invalid collected Plan")
-                    plans[name] = (file_digest(path,8_000_000),raw)
+                    plans[name] = (file_sha256(path,8_000_000),raw)
                 digest,plan = plans[name]
                 req = plan["request"]
                 if (src.get("plan_sha256") != digest or src.get("request") != req
@@ -114,13 +115,13 @@ def read_collection(directory: Path, expected: str) -> dict:
                     if (not generation <= worker_attempt <= attempt
                             or job.get("id") != job_id or job.get("conclusion") != entry.get("conclusion")
                             or entry["conclusion"] not in ("failure","timed_out")
-                            or job.get("name","").split(" / ")[-1] != "ffbuild-"+row["id"]):
+                            or worker_variant(job) != row["id"]):
                         raise ValueError("Invalid collected failed worker")
                     for log in entry["logs"]:
                         log_path = log["path"]
                         if not log_path.startswith(f"logs/{run}/{worker_attempt}/{job_id}/"):
                             raise ValueError("Log differs from its collected worker")
-                        if file_digest(safe_file(directory,log_path,128*1024*1024),128*1024*1024) != log["sha256"]:
+                        if file_sha256(safe_file(directory,log_path,128*1024*1024),128*1024*1024) != log["sha256"]:
                             raise ValueError("Collected log digest differs")
     return result
 
@@ -132,15 +133,10 @@ def proposal_blobs(root: Path, main: str, version: str, proposal: dict) -> dict[
     allow_new = proposal["allow_new"]
     if type(allow_new) is not bool:
         raise ValueError("Invalid proposal scope")
-    if git(root,"rev-list","--parents","-n","1",merge).split() != [merge,main,head]:
-        raise ValueError("Collected PR merge parents differ")
-    if git(root,"merge-tree","--write-tree",main,head) != git(root,"rev-parse",merge+"^{tree}"):
-        raise ValueError("Collected PR merge tree differs")
     scope = proposal.get("scope",{version:allow_new})
     if scope.get(version) is not allow_new:
         raise ValueError("Proposal scope differs from its version")
-    check_pr(scope,main,head,root)
-    paths = check_pr(scope,main,merge,root)
+    paths = verify_pr_merge(root,main,head,merge,scope)
     changed = {}
     for path in paths:
         item = git(root,"ls-tree",merge,"--",path)
@@ -313,7 +309,6 @@ def prepare_collected(directory: Path, expected: str) -> dict:
     """Prepare a single native environment from the authenticated multi-run collection."""
     from .repair import prepare_workspace
     from .collect import current_targets
-    from ..state import PublishedState
     if directory.resolve().is_relative_to(ROOT.resolve()):
         raise ValueError("Collect evidence must be outside the source worktree")
     workspace = bind_collection(directory,expected,root=ROOT)
@@ -327,7 +322,7 @@ def prepare_collected(directory: Path, expected: str) -> dict:
     # carried forward when their current acceptance identities still match.
     with TemporaryDirectory(prefix="ffbuild-workspace-recipes-") as tmp:
         for version,target in workspace["targets"].items():
-            current = current_targets(version,target["source_snapshot"],PublishedState(),Path(tmp))
+            current = current_targets(version,target["source_snapshot"],Path(tmp))
             for entry in [*target["diagnostics"],*target["successful"]]:
                 if target_identity(entry["row"]) not in current:
                     raise ValueError("Collected target recipe no longer matches: "+version)

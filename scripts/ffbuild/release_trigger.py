@@ -14,7 +14,8 @@ from datetime import date
 from pathlib import Path
 
 from .identity import date_suffix, utc_release_date
-from .autoheal.models import commit_sha, version_name
+from .identity import commit_sha, version_name
+from . import github
 
 BOT = "ffmpeg-dev[bot]"
 _TAG = re.compile(r"ffmpeg-(master|\d+\.\d+(?:\.\d+)?)-(\d{6})(?:R(?:[2-9]|[1-9][0-9]))?")
@@ -82,11 +83,7 @@ def event() -> dict:
 
 def output(values: dict, github_output: bool) -> None:
     if github_output:
-        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-            for k, v in values.items():
-                if not isinstance(v, str) or "\n" in v or "\r" in v:
-                    raise ValueError("Invalid workflow output")
-                f.write(f"{k}={v}\n")
+        github.write_outputs(values)
     print(json.dumps(values))
 
 
@@ -110,10 +107,10 @@ def prior_source_pins(environ: dict[str, str]) -> dict[str, dict]:
     attempt = int(environ.get("GITHUB_RUN_ATTEMPT") or "1")
     if attempt <= 1:
         return {}
-    from .autoheal import github
-    from .run_artifacts import attempts, plan_generations
+    from . import github
+    from .run_artifacts import attempts, plan_generations, plan_artifact_name, plan_producer
     from .acceptance import artifact_identity
-    from .planner import require_coverage
+    from .planner import plan_files, read_version_plan
     from tempfile import TemporaryDirectory
     run_id = int(environ["GITHUB_RUN_ID"])
     artifacts = github.collection(f"repos/{github.repository()}/actions/runs/{run_id}/artifacts", "artifacts")
@@ -124,27 +121,21 @@ def prior_source_pins(environ: dict[str, str]) -> dict[str, dict]:
     # forget earlier pins merely because a later Plan had no work for them.
     for number, artifact in reversed(list(generations.items())):
         if artifact is None:
-            producer = [j for n,_,jobs in history if n==number for j in jobs
-                        if j.get("name","").split(" / ")[-1]=="plan" and j.get("conclusion")!="skipped"][0]
+            producer = plan_producer(next(jobs for n,_,jobs in history if n==number))
             if producer.get("conclusion")=="success" and any(
-                    a.get("name")==f"ffbuild-plans-a{number}" for a in artifacts):
+                    a.get("name")==plan_artifact_name(number) for a in artifacts):
                 raise ValueError("Previous Plan unavailable; start a new explicit build")
             continue
         artifact_identity(artifact)
         with TemporaryDirectory(prefix="ffbuild-source-") as tmp:
             directory = Path(tmp)
             github.download_artifact(run_id, artifact["name"], directory)
-            for file in (directory / "versions").glob("*/ffbuild-plan.json"):
+            for file in plan_files(directory):
                 name = version_name(file.parent.name)
-                if file.is_symlink() or file.parent.is_symlink() or file.stat().st_size>8_000_000:
-                    raise ValueError("Invalid previous Plan")
-                plan=json.loads(file.read_text(encoding="utf-8"))
-                request=plan["request"]
-                require_coverage(plan)
-                if (plan.get("schema")!=3 or "required" not in plan or
-                        request.get("repository_commit")!=environ.get("GITHUB_SHA")
-                        or request.get("yaml")!=name or request.get("production") is not True
-                        or request.get("plan_attempt")!=number):
+                plan = read_version_plan(directory, name, number)
+                request = plan["request"]
+                if (request.get("repository_commit")!=environ.get("GITHUB_SHA")
+                        or request.get("production") is not True):
                     raise ValueError("Prior source pin differs from dispatch request")
                 prior={"version":name,"date":request["date"],"production":"true",
                        **{k:request[k] for k in ("ref","commit","sha512")}}
@@ -214,16 +205,19 @@ def maintained_targets(payload: dict, environ: dict[str, str]) -> list[str]:
 
 
 
-def maintained_matrix(payload: dict, environ: dict[str, str]) -> dict[str, str]:
-    """Zero means every selected version is eligible for scheduling."""
+def version_parallel(payload: dict, environ: dict[str,str], count: int) -> int:
+    """Only maintenance dispatch accepts a version-pipeline limit."""
     requested = (payload.get("inputs") or {}).get("parallel", "0") if (
         environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch") else "0"
-    if not re.fullmatch(r"[0-9]+", str(requested)):
+    if not re.fullmatch(r"[0-9]+",str(requested)):
         raise ValueError("Parallel must be a non-negative integer")
-    limit = int(requested)
-    versions = maintained_targets(payload, environ)
-    return {"versions": json.dumps(versions, separators=(",", ":")),
-            "parallel": str(max(1, min(limit or len(versions), len(versions))))}
+    return max(1,min(int(requested) or count,count))
+
+
+def maintained_matrix(payload: dict, environ: dict[str, str]) -> dict[str, str]:
+    versions = maintained_targets(payload,environ)
+    return {"versions":json.dumps(versions,separators=(",",":")),
+            "parallel":str(version_parallel(payload,environ,len(versions)))}
 
 
 def build_gate(payload: dict, environ: dict[str, str]) -> dict:
@@ -232,10 +226,8 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
     validation = environ.get("VALIDATION_ONLY", "").lower() == "true"
     skip = environ.get("SKIP_PUBLISH", "").lower() == "true"
     event_name = environ.get("GITHUB_EVENT_NAME")
-    caller = environ.get("GITHUB_WORKFLOW", "Build Release")
-    automatic = environ.get("AUTOMATIC", "")
-    if automatic:
-        automatic = commit_sha(automatic)
+    caller = github.workflow_path(environ)
+    automatic = github.automatic_commit(environ,caller=caller)
     target_arch = environ.get("TARGET_ARCH", "")
     target_license = environ.get("TARGET_LICENSE", "")
     from .targets import matrix_axes
@@ -244,19 +236,18 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
         raise ValueError("Unknown validation target architecture")
     if target_license and target_license not in axes["LICENSES"]:
         raise ValueError("Unknown validation target license")
-    manual_validation = (caller == "Build Release" and event_name == "workflow_dispatch"
+    manual_validation = (caller == github.RELEASE_WORKFLOW and event_name == "workflow_dispatch"
                          and ref.startswith("refs/heads/") and validation and skip)
-    maintenance = caller == "Build All" and event_name in ("push", "workflow_dispatch")
-    master_entry = caller == "Build Master" and event_name in ("workflow_dispatch", "schedule")
-    release_entry = caller == "Build Release" and event_name == "workflow_dispatch"
-    production = (ref == "refs/heads/main" and (maintenance or master_entry or release_entry)
-                  and not manual_validation)
+    maintenance = caller == github.ALL_WORKFLOW and event_name in ("push", "workflow_dispatch")
+    master_entry = caller == github.MASTER_WORKFLOW and event_name in ("workflow_dispatch", "schedule")
+    release_entry = caller == github.RELEASE_WORKFLOW and event_name == "workflow_dispatch"
+    production = github.production_context(environ,caller=caller) and not manual_validation
     branch_validation = (maintenance and event_name == "workflow_dispatch"
                          and ref.startswith("refs/heads/") and ref != "refs/heads/main"
                          and validation and skip)
-    if maintenance and production and automatic != commit_sha(environ.get("GITHUB_SHA")):
+    if maintenance and production and event_name=="push" and commit_sha(payload.get("after")) != automatic:
         raise ValueError("Maintenance source identity differs")
-    if automatic and (not maintenance or not production or environ.get("REQUESTED_FORCE", "").lower() == "true"):
+    if automatic and environ.get("REQUESTED_FORCE", "").lower() == "true":
         raise ValueError("Automatic mode requires an ordinary Build All production build")
     if (target_arch or target_license) and not manual_validation:
         raise ValueError("Selective targets are allowed only for explicit manual validation")
@@ -289,7 +280,9 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
         raise ValueError("Only explicit main dispatch or scheduled Master may publish")
     if ref.startswith("refs/tags/"):
         raise ValueError("Tag pushes never build FFmpeg")
-    if environ.get("GITHUB_EVENT_NAME") == "pull_request":
+    if event_name == "pull_request":
+        if caller != github.VALIDATE_WORKFLOW:
+            raise ValueError("Unauthorized PR build workflow")
         pr = payload["pull_request"]
         selected = automatic_pr(pr, environ["GITHUB_REPOSITORY"])
         if not selected or requested not in selected:
@@ -328,7 +321,7 @@ def build_gate(payload: dict, environ: dict[str, str]) -> dict:
 
 
 def ensure_label(version: str) -> str:
-    from .autoheal import github
+    from . import github
     name = "version:" + version_name(version)
     # gh label create --force is idempotent for the bot-owned namespace.
     subprocess.run(["gh", "label", "create", name, "--repo", github.repository(),

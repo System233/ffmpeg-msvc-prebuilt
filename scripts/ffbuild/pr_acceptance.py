@@ -8,48 +8,51 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .acceptance import target_identity
-from .autoheal import github
-from .autoheal.models import commit_sha, version_name
-from .planner import require_coverage
-from .publication import _check_reuse
-from .run_artifacts import effective_workers, plan_artifact, plan_file, select_artifacts, worker_evidence
-from .state import PublishedState
+from . import github
+from .identity import commit_sha
+from .planner import require_coverage, plan_file, plan_files, read_version_plan
+from .run_artifacts import plan_artifact, verify_workers
+from .state import PublishedState, check_reuse
 from .targets import load_targets, require_complete_targets
 from .worker_reuse import trusted_pr_run, pr_plan_commit, verify_reuse
 
 
+def derive_required(version: str, plan: dict, *, pr: dict, source: Path, output: Path) -> list[dict]:
+    """Regenerate expected identities from inert PR blobs using trusted base code."""
+    from .recipe import VersionRecipe
+    from .release_trigger import master_pr_pin
+    request = plan["request"]
+    if request["date"] != plan["release_date"]:
+        raise ValueError("PR Plan date differs from its request")
+    pin = master_pr_pin(pr) if version == "master" else None
+    if pin and any(request.get(k) != pin[k] for k in pin):
+        raise ValueError("PR Plan differs from independently approved Master pin")
+    recipe = VersionRecipe(version, output, source_root=source)
+    rows, _ = recipe.materialize(targets=load_targets(), date=request["date"], snapshot=pin)
+    return rows
+
+
 def verify_matrix(plan: dict, path: Path, *, version: str, run_id: int,
                   generation: int, commit: str, pr_number: int,
-                  history: list, artifacts: list[dict], state: PublishedState) -> None:
+                  history: list, artifacts: list[dict], state: PublishedState, expected_rows: list[dict]) -> None:
     if plan.get("schema") != 3 or plan.get("blocked") or "required" not in plan:
         raise ValueError("Missing complete PR acceptance matrix")
     require_coverage(plan)
     require_complete_targets(plan["required"], version=version, targets=load_targets())
+    if {r["id"]:r for r in plan["required"]} != {r["id"]:r for r in expected_rows}:
+        raise ValueError("PR Plan differs from independently derived target recipes")
     identities = {target_identity(row) for row in plan["required"]}
     if len(identities) != len(plan["required"]):
         raise ValueError("Duplicate PR acceptance identity")
-    names = select_artifacts(plan["jobs"], history, generation, artifacts)
-    workers = effective_workers(history, generation, plan["jobs"])
-    for row in plan["jobs"]:
-        attempt, job = workers[row["id"]]
-        distribution, = [a for a in artifacts if a.get("name") == names[row["id"]] and not a.get("expired")]
-        worker_evidence(run_id, row, plan_file_path=path, plan_attempt=generation,
-                        attempt=attempt, repository_commit=commit, job=job,
-                        distribution=distribution, artifacts=artifacts)
+    verify_workers(plan["jobs"],history,generation,artifacts,run_id=run_id,
+                   plan_file_path=path,repository_commit=commit)
     for entry in plan["reuse"]:
         row = entry["job"]
         if "worker" in entry:
-            if set(entry) != {"job", "worker"}:
-                raise ValueError("Ambiguous reusable worker record")
             continue
-        if set(entry) != {"job", "record"}:
-            raise ValueError("Unknown acceptance evidence")
         record = entry["record"]
-        _check_reuse(row, record)
-        current = state.find_recipe(row["version"], row["triplet"], row["recipe_hash"],
-                                    channel="master" if version == "master" else "release",
-                                    source_commit=row.get("source_ref") or None,
-                                    validation_hash=row["validation_hash"], source_pin=row.get("source_pin"))
+        check_reuse(row, record)
+        current = state.find_build(row)
         if current != record:
             raise ValueError("Published acceptance changed since planning; replan")
     verify_reuse(plan["reuse"], pr_number=pr_number)
@@ -74,28 +77,33 @@ def verify(*, environ=None, state=None) -> None:
         raise ValueError("No successful PR plan")
     generation, artifact, history = selected
     with TemporaryDirectory(prefix="ffbuild-pr-acceptance-") as temp:
-        folder = Path(temp)
+        scratch = Path(temp)
+        folder = scratch / "artifact"
+        source = scratch / "source"
         github.download_artifact(run_id, artifact["name"], folder)
-        versions = {p.parent.name for p in (folder/"versions").glob("*/ffbuild-plan.json")}
+        versions = {p.parent.name for p in plan_files(folder)}
         if versions != set(authorized):
             raise ValueError("PR Plan does not cover the exact authorized version set")
         catalog = state or PublishedState(directory=Path("data"))
+        # Separate the verifier's scratch tree from the downloaded artifact.
         for version in sorted(authorized):
             path = plan_file(folder, version)
-            if not path.is_file() or path.is_symlink() or path.stat().st_size > 8_000_000:
-                raise ValueError("Missing or oversized PR Plan")
-            plan = json.loads(path.read_text(encoding="utf-8"))
+            plan = read_version_plan(folder, version, generation)
             request = plan["request"]
-            if request.get("yaml") != version:
-                raise ValueError("PR Plan version differs from its authorized target")
             commit = pr_plan_commit(run, authority, request)
             if (commit != commit_sha(env["GITHUB_SHA"])
                     or request["pr_base"] != pr["base"]["sha"]
                     or request["plan_attempt"] != generation):
                 raise ValueError("PR Plan differs from current merge checkout")
+            from .autoheal.scope import _tree
+            # The verifier uses only declaration/patch data, never candidate scripts.
+            if not source.exists():
+                _tree(Path.cwd(),commit,source)
+            expected = derive_required(version,plan,pr=pr,source=source,
+                                       output=scratch/"derived"/version)
             verify_matrix(plan,path,version=version,run_id=run_id,generation=generation,
                           commit=commit,pr_number=pr_number,history=history,
-                          artifacts=artifacts,state=catalog)
+                          artifacts=artifacts,state=catalog,expected_rows=expected)
     print("Verified the complete independent acceptance matrix for: "+", ".join(sorted(authorized)))
 
 

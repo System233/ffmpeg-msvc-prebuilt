@@ -19,13 +19,13 @@ from ffbuild.targets import Target
 from ffbuild.versions import ROOT, dependency_names, spec_files
 
 
-from native_fixture import plan_fixture as plan, scan_fixture, install_abi, release_record
+from native_fixture import plan_fixture as plan, scan_fixture, install_abi, release_record, recipe_fixture
 from ffbuild.state import PublishedState
 from ffbuild.catalog import register_release
 
 
 class EmptyState:
-    def find_abi(self, *args, **kwargs):
+    def find_build(self, row):
         return None
 
 
@@ -45,10 +45,7 @@ class PlannerTests(unittest.TestCase):
             requests, blocked = build_requests(version="8.1.3", targets=targets)
             self.assertEqual([], blocked)
             for number, request in enumerate(requests):
-                request["abi_hash"] = str(number + 1) * 64
-                request["id"] = variant_name(request["version"], 0,
-                                             request["triplet"], request["linkage"],
-                                             request["license"], abi_hash=request["abi_hash"])
+                recipe_fixture(request, str(number+1)*64)
             abi_file = root / "scan.json"
             abi_file.write_text(json.dumps({"schema": 3, "jobs": requests}), encoding="utf-8")
             output = root / "plan.json"
@@ -58,13 +55,13 @@ class PlannerTests(unittest.TestCase):
             self.assertEqual(2, len(jobs))
             self.assertEqual({("lgpl", "static")},
                              {(j["license"], j["linkage"]) for j in jobs})
-            self.assertEqual(2, len({j["abi_hash"] for j in jobs}))
+            self.assertEqual(2, len({j["recipe_hash"] for j in jobs}))
             self.assertEqual(2, len({j["id"] for j in jobs}))
 
     def test_native_identity_kept(self):
         job = plan(version="8.1.3", targets=LGPL_STATIC, state=EmptyState())["jobs"][0]
         self.assertNotIn("revision", job)
-        self.assertEqual(f"ffmpeg-8.1.3_x64-windows-static-lgpl-a{job['abi_hash'][:12]}", job["id"])
+        self.assertEqual(f"ffmpeg-8.1.3_x64-windows-static-lgpl-r{job['recipe_hash'][:12]}", job["id"])
         self.assertEqual("ffmpeg[all-lgpl,static]", job["package"])
         self.assertIn("static", job["features"])
 
@@ -163,7 +160,7 @@ class PublishCompatibilityTests(unittest.TestCase):
             )
             planfile = root / "plan.json"
             planfile.write_text(json.dumps({"jobs": [{"id": name}]}), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "Native dated release metadata"):
+            with self.assertRaisesRegex(ValueError, "acceptance matrix"):
                 publish(artifacts_dir=artifact, data_dir=root / "unused-data",
                         expected_plan=planfile, dry_run=True)
             self.assertFalse((root / "unused-data").exists())
@@ -175,7 +172,7 @@ class PublishCompatibilityTests(unittest.TestCase):
             artifact.mkdir()
             planfile = root / "plan.json"
             planfile.write_text(
-                json.dumps({"jobs": [{"id": "missing"}]}), encoding="utf-8",
+                json.dumps(plan(version="8.1.3",targets=LGPL_STATIC,state=EmptyState(),force=True)), encoding="utf-8",
             )
             with self.assertRaisesRegex(RuntimeError, "Missing all planned"):
                 publish(

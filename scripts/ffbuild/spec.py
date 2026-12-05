@@ -14,10 +14,11 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from .identity import UPSTREAM_REPOSITORY, RELEASE_VERSION
 
 
 SPEC_ROOT = Path(__file__).resolve().parents[2] / "ffmpeg"
-_RELEASE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
+
 _CONDITION = re.compile(r"^(>=|<=|>|<)(\d+(?:\.\d+){1,2})$")
 _RULE = re.compile(r"^(feature|package):([A-Za-z0-9_.+-]+)$")
 
@@ -103,8 +104,10 @@ def _merge(current: dict, changes: dict) -> dict:
 def _version_match(expression: str | None, version: str) -> bool:
     if not expression:
         return True
+    # An offline Master declaration models the open-ended development line.
+    # Real snapshot builds still use their actual upstream numeric version.
     try:
-        actual = tuple(int(x) for x in version.split("."))
+        actual = None if version == "master" else tuple(int(x) for x in version.split("."))
     except ValueError:
         return False
 
@@ -112,6 +115,8 @@ def _version_match(expression: str | None, version: str) -> bool:
         result = _CONDITION.fullmatch(token)
         if not result:
             raise ValueError(f"Invalid version condition: {token}")
+        if actual is None:
+            return result.group(1) in (">=", ">")
         compare = tuple(int(x) for x in result.group(2).split("."))
         size = max(len(actual), len(compare))
         lhs, rhs = actual + (0,) * (size - len(actual)), compare + (0,) * (size - len(compare))
@@ -238,7 +243,7 @@ def read_spec(name: str, *, directory: Path = SPEC_ROOT) -> tuple[dict, tuple[Pa
                 visit(parent)
         names.append(stem)
 
-    if _RELEASE.fullmatch(name) and len(name.split(".")) == 3:
+    if RELEASE_VERSION.fullmatch(name) and len(name.split(".")) == 3:
         family = ".".join(name.split(".")[:2])
         visit(family)
         if (directory / f"{name}.yaml").is_file():
@@ -267,7 +272,7 @@ def read_spec(name: str, *, directory: Path = SPEC_ROOT) -> tuple[dict, tuple[Pa
 
 def validate_master_recipe(config: dict, document: str) -> None:
     """Master source identity belongs to the CI snapshot, never the repository recipe."""
-    expected = {"method": "git", "repo": "ffmpeg/ffmpeg",
+    expected = {"method": "git", "repo": UPSTREAM_REPOSITORY,
                 "ref": "${FFMPEG_REF}", "head_ref": "master"}
     if config.get("source") != expected:
         raise ValueError("Master source must follow upstream master; hardcoded source identity is forbidden")

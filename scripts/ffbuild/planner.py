@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import TypedDict, NotRequired, TYPE_CHECKING
+from pathlib import Path
 
-from .identity import utc_release_date, date_suffix, public_version, source_pin_key
+from .identity import utc_release_date, date_suffix, public_version, build_key, version_name, require_recipe_target
 from .state import PublishedState
+from .targets import BuildTarget, BlockedTarget
+
+if TYPE_CHECKING:
+    from .acceptance import WorkerEvidence
 
 
 
 def plan_builds(scan: dict, *, state: PublishedState | None = None,
-                force: bool = False, validation: bool = False) -> dict[str, Any]:
-    """Select recipe identities; legacy ABI rows are supported for old plans."""
+                force: bool = False, validation: bool = False) -> BuildPlan:
+    """Select only current source-pinned recipe identities."""
     if scan.get("schema") != 3 or not isinstance(scan.get("jobs"), list):
         raise ValueError("Expected build identity records (schema 3)")
     state = state if state is not None else PublishedState()
@@ -27,22 +32,15 @@ def plan_builds(scan: dict, *, state: PublishedState | None = None,
     date_suffix(release_date)
     for record in scan["jobs"]:
         if not all(record.get(key) for key in
-                   ("id", "port", "package", "triplet", "version", "recipe_hash" if "recipe_hash" in record else "abi_hash")):
+                   ("id", "port", "package", "triplet", "version", "recipe_hash")):
             raise ValueError("Plan record is missing its build identity")
         if record.get("yaml") == "master" and (record.get("source_ref") == "0" * 40 or record.get("sha512") == "0" * 128):
             raise ValueError("Recipe-only Master cannot be used as a build plan; use the Master build workflow")
+        require_recipe_target(record)
         record = dict(record, release_date=release_date)
-        record.pop("revision", None)
         group = public_version(record)
         requested.setdefault(group, []).append(record)
-        channel = "master" if record.get("yaml") == "master" else "release"
-        field = "recipe_hash" if "recipe_hash" in record else "abi_hash"
-        lookup = state.find_recipe if field == "recipe_hash" else state.find_abi
-        options = {"channel": channel, "source_commit": record.get("source_ref") or None}
-        if field == "recipe_hash":
-            options["validation_hash"] = record.get("validation_hash")
-            options["source_pin"] = record.get("source_pin")
-        existing = None if force else lookup(record["version"], record["triplet"], record[field], **options)
+        existing = None if force else state.find_build(record)
         if force or not existing:
             jobs.append(record)
             counts[record["version"]] = counts.get(record["version"], 0) + 1
@@ -50,8 +48,9 @@ def plan_builds(scan: dict, *, state: PublishedState | None = None,
             reused.append({"job": record, "record": existing})
     changed_groups = {public_version(job) for job in jobs}
     def matrix_identity(rows):
-        return {(row["version"], row["triplet"], row["linkage"], row["license"], ("recipe_hash", row["recipe_hash"]) if "recipe_hash" in row else ("abi_hash", row.get("abi_hash")), row.get("recipe_abi"), row.get("validation_hash"), source_pin_key(row.get("source_pin")))
-                for row in rows}
+        if any(not row.get("recipe_hash") or not row.get("source_pin") for row in rows):
+            return None
+        return {build_key(row) for row in rows}
     if not force:
         for group, wanted in requested.items():
             if group in changed_groups:
@@ -74,19 +73,115 @@ def plan_builds(scan: dict, *, state: PublishedState | None = None,
 
 def require_coverage(plan: dict) -> None:
     """The scheduled and reused rows must partition the exact required matrix."""
-    if "required" not in plan:  # historical plans, never cross-run evidence
-        return
+    if not isinstance(plan,dict) or any(
+            not isinstance(plan.get(k),list) for k in ("required","jobs","reuse")):
+        raise ValueError("Missing complete acceptance matrix")
     required = plan["required"]
-    actual = [*plan["jobs"], *(entry["job"] for entry in plan["reuse"])]
+    reused = plan["reuse"]
+    for entry in reused:
+        if (not isinstance(entry,dict) or set(entry) not in
+                ({"job","record"},{"job","worker"})
+                or not isinstance(entry.get("worker",entry.get("record")),dict)):
+            raise ValueError("Invalid acceptance reuse entry")
+    actual = [*plan["jobs"], *(entry["job"] for entry in reused)]
     def index(rows):
         by_id = {}
         for row in rows:
+            if not isinstance(row,dict) or not isinstance(row.get("id"),str) or not row["id"]:
+                raise ValueError("Missing required or accepted variant identity")
             if row["id"] in by_id:
                 raise ValueError("Duplicate required or accepted variant")
             by_id[row["id"]] = row
         return by_id
     if index(required) != index(actual):
         raise ValueError("Incomplete or inconsistent acceptance matrix")
+
+
+def planned_row(plan: dict, identifier: str) -> dict:
+    require_coverage(plan)
+    rows = [r for r in plan["jobs"] if r["id"] == identifier]
+    if len(rows) != 1:
+        raise ValueError("Missing or ambiguous planned worker")
+    return rows[0]
+
+
+class PlanRequest(TypedDict):
+    yaml: str
+    date: str
+    repository_commit: str
+    plan_attempt: int
+    production: bool
+    ref: str
+    commit: str
+    sha512: str
+    pr_head: NotRequired[str]
+    pr_base: NotRequired[str]
+    vcpkg_tag: NotRequired[str]
+
+
+class PublishedReuse(TypedDict):
+    job: BuildTarget
+    record: dict
+
+
+class WorkerReuse(TypedDict):
+    job: BuildTarget
+    worker: WorkerEvidence
+
+
+class VersionCount(TypedDict):
+    version: str
+    pending_variants: int
+
+
+class BuildPlan(TypedDict):
+    schema: int
+    jobs: list[BuildTarget]
+    required: list[BuildTarget]
+    reuse: list[PublishedReuse | WorkerReuse]
+    blocked: list[BlockedTarget]
+    release_date: str
+    publication_required: bool
+    versions: list[VersionCount]
+
+
+class VersionPlan(BuildPlan):
+    request: PlanRequest
+
+
+def plan_file(directory: Path, version: str) -> Path:
+    return directory / "versions" / version_name(version) / "ffbuild-plan.json"
+
+
+def plan_files(directory: Path) -> list[Path]:
+    """Enumerate only the version plan namespace."""
+    return sorted((directory / "versions").glob("*/ffbuild-plan.json"))
+
+
+def read_version_plan(directory: Path, version: str, generation: int) -> VersionPlan:
+    """Validate the common wire contract before caller-specific authority checks."""
+    file = plan_file(directory, version)
+    if (not file.is_file() or file.is_symlink() or file.parent.is_symlink()
+            or (directory / "versions").is_symlink()
+            or not file.resolve().is_relative_to(directory.resolve())
+            or file.stat().st_size > 8_000_000):
+        raise ValueError("Missing, unsafe or oversized build Plan")
+    plan = json.loads(file.read_text(encoding="utf-8-sig"))
+    if (not isinstance(plan, dict) or plan.get("schema") != 3
+            or plan.get("blocked")):
+        raise ValueError("Missing complete version Plan")
+    request = plan.get("request")
+    if (not isinstance(request, dict) or request.get("yaml") != version
+            or type(request.get("plan_attempt")) is not int
+            or request["plan_attempt"] != generation):
+        raise ValueError("Plan differs from its version or generation")
+    require_coverage(plan)
+    date_suffix(request["date"])
+    for row in plan["required"]:
+        require_recipe_target(row)
+        if row["yaml"] != version or row["release_date"] != request["date"]:
+            raise ValueError("Plan target differs from requested version or date")
+    return plan
 
 
 def write_github_output(result: dict, path: Path, *, matrix: list[dict] | None = None) -> None:
@@ -102,6 +197,6 @@ def write_github_output(result: dict, path: Path, *, matrix: list[dict] | None =
     job_ids = [job.get("id") for job in tasks if job.get("id") is not None]
     if len(job_ids) != len(set(job_ids)):
         raise ValueError("Duplicate CI job identity")
-    with path.open("a", encoding="utf-8") as output:
-        output.write(f"matrix={json.dumps(tasks if matrix is None else matrix, separators=(',', ':'))}\n")
-        output.write("publication_required=" + ("true" if result.get("publication_required", bool(tasks)) else "false") + "\n")
+    from .github import write_outputs
+    write_outputs({"matrix":tasks if matrix is None else matrix,
+                   "publication_required":bool(result.get("publication_required",bool(tasks)))},path)

@@ -13,8 +13,11 @@ import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from . import github, series, audit
-from .models import commit_sha
+from .. import github
+
+from . import series, audit
+from ..identity import commit_sha
+from ..run_artifacts import PR_GATE
 from .scope import check_series
 from ..release_trigger import automatic_pr, ensure_label, snapshot
 
@@ -173,7 +176,7 @@ def approved_for_pr(pr: dict, root: Path, *, _seen: frozenset= frozenset()) -> t
     producer_name="refresh-audit" if kind=="refresh" else "audit"
     workflow,actual,jobs,artifacts=github.run_data(run_id,attempt,allow_active=True)
     producers=[j for j in jobs if j.get("name")==producer_name and j.get("conclusion")=="success"]
-    if (actual!=attempt or workflow.get("path")!=".github/workflows/auto-heal.yml"
+    if (actual!=attempt or workflow.get("path")!=github.AUTOHEAL_WORKFLOW
             or workflow.get("head_branch")!="main"
             or workflow.get("event") not in ("workflow_run","workflow_dispatch","schedule")
             or (workflow.get("head_repository") or {}).get("full_name","").lower()!=repo.lower()
@@ -254,7 +257,7 @@ def _strict_merge_protection() -> bool:
         bypass=review.get("bypass_pull_request_allowances") or {}
         if (settings.get("allow_rebase_merge") is True and checks.get("strict") is True
                 and (rules.get("enforce_admins") or {}).get("enabled") is True
-                and any(c.get("context")=="all-checks-passed" and c.get("app_id")==15368 for c in required)
+                and any(c.get("context")==PR_GATE and c.get("app_id")==15368 for c in required)
                 and not any(bypass.values())):
             return True
     except (RuntimeError,ValueError,KeyError):
@@ -292,11 +295,6 @@ def _accepted_pr(run: dict, pr: dict, main: str, root: Path) -> dict | None:
     if (actual.get("run_attempt")!=attempt or number!=attempt or actual.get("conclusion")!="success"
             or actual.get("head_sha")!=pr["head"]["sha"]):
         return None
-    final=[j for j in jobs if j.get("name")=="all-checks-passed"]
-    if (len(final)!=1 or final[0].get("conclusion")!="success" or
-            not any(s.get("name")=="Verify complete acceptance matrix" and s.get("conclusion")=="success"
-                    for s in final[0].get("steps",[]))):
-        return None
     loaded=read_plans(actual)
     if loaded is None:
         return None
@@ -304,6 +302,9 @@ def _accepted_pr(run: dict, pr: dict, main: str, root: Path) -> dict | None:
     if problems or set(plans)!=set(scope):
         return None
     if not all(authorize_pr_plan(actual,pr,plan,main,scope) for plan in plans.values()):
+        return None
+    from ..run_artifacts import has_matrix_acceptance
+    if not has_matrix_acceptance(jobs,commit=main):
         return None
     head=commit_sha(pr["head"]["sha"])
     # Strict protection requires a current linear branch; stale candidates

@@ -7,8 +7,10 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from . import audit, github, series, delivery
-from .models import commit_sha
+from .. import github
+
+from . import audit, series, delivery
+from ..identity import commit_sha, file_sha256
 from .projection import project_commit
 from .scope import check_pr, check_series, version_recipe_changed
 from ..release_trigger import automatic_pr
@@ -229,7 +231,7 @@ def review_current(root: Path, output: Path) -> dict:
 def verify_current(root: Path, output: Path, digest: str) -> dict:
     """Reconstruct selected refreshes on a clean trusted runner, without a model."""
     file=output/"audit.json"
-    if series.file_digest(file,audit.MAX_RECORD)!=digest:
+    if file_sha256(file,audit.MAX_RECORD)!=digest:
         raise ValueError("Refresh audit differs from trusted digest")
     record=json.loads(audit.bounded(file,audit.MAX_RECORD))
     if record.get("schema")!=1 or record.get("kind")!="refresh":

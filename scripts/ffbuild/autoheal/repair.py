@@ -20,11 +20,11 @@ def _git(*args: str, cwd: Path | None = None) -> str:
 def prepare_workspace(workspace: dict) -> dict:
     """Generate all authorized baseline Ports and one shared dependency plan."""
     from . import build as native
-    from .models import commit_sha, version_name
+    from ..identity import commit_sha, version_name
     from ..versions import generate_ports
     from ..release_trigger import snapshot
     from ..targets import ci_setting
-    from ..recipe_plan import global_dependency_plan
+    from ..deps import global_dependency_plan
     base = commit_sha(workspace["base_sha"])
     if not workspace["targets"] or _git("rev-parse","HEAD") != base:
         raise ValueError("Repair workspace requires its exact nonempty baseline")

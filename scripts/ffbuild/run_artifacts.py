@@ -5,11 +5,19 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
+from functools import lru_cache
+from typing import TYPE_CHECKING
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .autoheal import github
-from .autoheal.models import commit_sha
+from . import github
+from .identity import commit_sha
+from .planner import plan_file, read_version_plan
+
+if TYPE_CHECKING:
+    from .acceptance import WorkerAcceptance
+    from .targets import BuildTarget
 
 
 def attempts(run_id: int, current: int, first: int = 1):
@@ -25,22 +33,46 @@ def attempts(run_id: int, current: int, first: int = 1):
         yield number, info, [j for j in jobs if int(j.get("run_attempt", number)) == number]
 
 
+def plan_artifact_name(generation: int) -> str:
+    return f"ffbuild-plans-a{generation}"
+
+
+def distribution_name(variant: str, attempt: int) -> str:
+    return f"{variant}-a{attempt}"
+
+
+def worker_variant(job: dict) -> str | None:
+    name = job.get("name", "").split(" / ")[-1]
+    return name.removeprefix("ffbuild-") if name.startswith("ffbuild-") else None
+
+
+def produced_artifact(artifacts: list[dict], name: str, job: dict) -> dict | None:
+    """Only a unique, unexpired artifact created after this job started."""
+    matches = [a for a in artifacts if a.get("name") == name and not a.get("expired")]
+    started = job.get("started_at")
+    if (len(matches) == 1 and isinstance(started, str) and started
+            and matches[0].get("created_at", "") >= started):
+        return matches[0]
+    return None
+
+
+def plan_producer(jobs: list[dict]) -> dict | None:
+    matches = [j for j in jobs if j.get("name","").split(" / ")[-1] == "plan"
+               and j.get("conclusion") != "skipped"]
+    if len(matches) > 1:
+        raise ValueError("Ambiguous root Plan producer")
+    return matches[0] if matches else None
+
+
 def plan_generations(history: list, artifacts: list[dict]) -> dict[int, dict | None]:
     """Every root Plan execution is a boundary, even a failed or expired one."""
     result = {}
     for number, _, jobs in history:
-        producers = [j for j in jobs if j.get("name", "").split(" / ")[-1] == "plan"
-                     and j.get("conclusion") != "skipped"]
-        if not producers:
+        producer = plan_producer(jobs)
+        if producer is None:
             continue
-        if len(producers) != 1:
-            raise ValueError("Ambiguous root Plan producer")
-        producer = producers[0]
-        matches = [a for a in artifacts if a.get("name") == f"ffbuild-plans-a{number}"
-                   and not a.get("expired")]
-        result[number] = (matches[0] if producer.get("conclusion") == "success"
-                          and producer.get("started_at") and len(matches) == 1
-                          and matches[0].get("created_at", "") >= producer["started_at"] else None)
+        result[number] = (produced_artifact(artifacts, plan_artifact_name(number), producer)
+                          if producer.get("conclusion") == "success" else None)
     return result
 
 
@@ -59,87 +91,119 @@ def plan_artifact(run_id: int, current: int, artifacts: list[dict],
     return number, artifact, history
 
 
-def plan_file(directory: Path, version: str) -> Path:
-    from .autoheal.models import version_name
-    return directory / "versions" / version_name(version) / "ffbuild-plan.json"
+def effective_workers(history: list, variants: set[str], generations) -> dict:
+    """Latest actual execution per target, with the governing Plan generation.
 
-
-def effective_workers(history: list, first: int, rows: list[dict]) -> dict:
-    """Latest execution of each exact matrix job, within the selected plan."""
+    A new root Plan (including a failed one) starts a new generation. A
+    skipped matrix entry is not an execution and cannot replace real evidence.
+    """
     result = {}
-    ids = {r["id"] for r in rows}
+    generation = None
     for number, _, jobs in history:
-        if number < first:
-            continue
+        if number in generations:
+            generation = number
         seen = set()
         for job in jobs:
-            name = job.get("name", "").split(" / ")[-1]
-            if not name.startswith("ffbuild-") or name[8:] not in ids:
+            variant = worker_variant(job)
+            if variant not in variants:
                 continue
-            variant = name[8:]
             if variant in seen:
                 raise ValueError("Ambiguous matrix worker job")
             seen.add(variant)
-            result[variant] = (number, job)
+            if generation is not None and job.get("conclusion") != "skipped":
+                result[variant] = (generation, number, job)
     return result
 
 
-def select_artifacts(rows: list[dict], history: list, first: int,
-                     artifacts: list[dict]) -> dict[str, str]:
-    selected = {}
-    workers = effective_workers(history, first, rows)
-    if len(workers) != len(rows):
-        raise ValueError("Incomplete matrix worker history")
-    for row in rows:
-        variant = row["id"]
-        number, job = workers[variant]
-        if job.get("conclusion") != "success":
-            raise ValueError(f"Latest worker is not successful: {variant}")
-        name = f"{variant}-a{number}"
-        matches = [a for a in artifacts if a.get("name") == name and not a.get("expired")]
-        if len(matches) != 1 or str(matches[0].get("created_at", "")) < str(job.get("started_at", "")):
-            raise ValueError(f"Missing successful worker artifact: {name}")
-        selected[variant] = name
-    return selected
+def current_workers(history: list, generation: int, rows: list[dict]) -> dict:
+    generations = {generation}
+    for number,_,jobs in history:
+        if number > generation and plan_producer(jobs) is not None:
+            raise ValueError("Selected Plan generation has been superseded")
+    return {v:(attempt,job) for v,(_,attempt,job) in
+            effective_workers(history,{r["id"] for r in rows},generations).items()}
 
 
-def require_worker_success(row: dict, job: dict) -> None:
+# These are stable execution obligations, not human-readable step titles.
+WORKER_STEPS = ("prepare-host", "native-build", "worker-package",
+                "distribution", "record-acceptance", "upload-acceptance")
+
+
+def step_names(workflow: str, job: str, keys: tuple[str, ...], *, commit: str | None = None) -> dict[str, str]:
+    """Translate stable step IDs to the REST API's actual step names."""
+    import yaml
+    from .versions import ROOT
+    if commit is None:
+        document = (ROOT / workflow).read_text(encoding="utf-8")
+    else:
+        # Callers have already authenticated the producer commit (trusted
+        # main history or a scoped PR merge). Never execute historical code.
+        producer = commit_sha(commit)
+        result = subprocess.run(["git","show",f"{producer}:{workflow}"],cwd=ROOT,
+                                capture_output=True,check=False)
+        if result.returncode:
+            raise ValueError("Producer workflow definition unavailable")
+        document = result.stdout.decode("utf-8")
+    steps = yaml.safe_load(document)["jobs"][job]["steps"]
+    result = {}
+    for key in keys:
+        matches = [step for step in steps if step.get("id") == key]
+        if len(matches) != 1 or not isinstance(matches[0].get("name"), str):
+            raise ValueError("Missing or ambiguous step ID: " + key)
+        result[key] = matches[0]["name"]
+    if len(set(result.values())) != len(result):
+        raise ValueError("Ambiguous step names")
+    return result
+
+
+@lru_cache(maxsize=32)
+def worker_step_names(commit: str | None = None) -> dict[str, str]:
+    from .acceptance import SDK_REPORT_FILES
+    return step_names(".github/workflows/build-version.yml", "build",
+                      (*WORKER_STEPS, *SDK_REPORT_FILES), commit=commit)
+
+
+PR_GATE = "all-checks-passed"
+
+
+def has_matrix_acceptance(jobs: list[dict], *, commit: str) -> bool:
+    name = step_names(github.VALIDATE_WORKFLOW, PR_GATE, ("verify-matrix",), commit=commit)["verify-matrix"]
+    final = [job for job in jobs if job.get("name") == PR_GATE]
+    if len(final) != 1 or final[0].get("conclusion") != "success":
+        return False
+    steps = [step for step in final[0].get("steps", []) if step.get("name") == name]
+    return len(steps) == 1 and steps[0].get("conclusion") == "success"
+
+
+def require_worker_success(row: BuildTarget, job: dict, *, commit: str | None = None) -> None:
     """The producer must have executed every required acceptance step."""
-    required = {
-        "Prepare architecture-specific MSVC host",
-        "Build and test via native vcpkg",
-        "Verify and package installed vcpkg result",
-        "Validate extracted public SDK and CLI",
-        "Upload distribution and internal audit evidence",
-        "Record completed worker acceptance",
-        "Upload compact acceptance record",
-    }
-    if row["linkage"] == "static":
-        required.add("Validate independent installed SDK consumers")
+    names = worker_step_names(commit)
+    from .acceptance import required_reports
+    required = (*WORKER_STEPS, *required_reports(row))
     if (job.get("conclusion") != "success" or type(job.get("id")) is not int or job["id"] <= 0
-            or job.get("name", "").split(" / ")[-1] != "ffbuild-"+row["id"]):
+            or worker_variant(job) != row["id"]):
         raise ValueError("Worker did not complete successfully")
-    for name in required:
+    for key in required:
+        name = names[key]
         steps = [step for step in job.get("steps", []) if step.get("name") == name]
         if len(steps) != 1 or steps[0].get("conclusion") != "success":
             raise ValueError("Missing successful acceptance step: " + name)
 
 
-def worker_evidence(run_id: int, row: dict, *, plan_file_path: Path,
+def worker_evidence(run_id: int, row: BuildTarget, *, plan_file_path: Path,
                     plan_attempt: int, attempt: int, repository_commit: str,
-                    job: dict, distribution: dict, artifacts: list[dict]) -> dict:
+                    job: dict, artifacts: list[dict]) -> WorkerAcceptance:
     """Read only the compact record from the exact successful worker attempt."""
     from .acceptance import verify_record
     name = f"acceptance-a{attempt}-{row['id']}"
-    matches = [a for a in artifacts if a.get("name") == name and not a.get("expired")]
-    if (job.get("conclusion") != "success" or len(matches) != 1 or
-            not job.get("started_at") or
-            matches[0].get("created_at", "") < job["started_at"]):
+    if job.get("conclusion") != "success":
+        raise ValueError("Latest worker is not successful: " + row["id"])
+    if produced_artifact(artifacts, name, job) is None:
         raise ValueError("Missing successful worker acceptance record")
-    require_worker_success(row, job)
-    if (distribution.get("name") != f"{row['id']}-a{attempt}" or distribution.get("expired")
-            or distribution.get("created_at", "") < job["started_at"]):
+    distribution = produced_artifact(artifacts, distribution_name(row["id"], attempt), job)
+    if distribution is None:
         raise ValueError("Distribution is not from the exact successful worker")
+    require_worker_success(row, job, commit=repository_commit)
     with TemporaryDirectory(prefix="ffbuild-acceptance-") as tmp:
         folder = Path(tmp)
         github.download_artifact(run_id, name, folder)
@@ -152,6 +216,40 @@ def worker_evidence(run_id: int, row: dict, *, plan_file_path: Path,
                       attempt=attempt, plan_attempt=plan_attempt,
                       repository_commit=repository_commit, artifact=distribution)
         return record
+
+
+def verify_workers(rows: list[dict], history: list, generation: int,
+                   artifacts: list[dict], *, run_id: int, plan_file_path: Path,
+                   repository_commit: str) -> dict[str, WorkerAcceptance]:
+    """Verify the complete scheduled matrix, without opening distribution ZIPs."""
+    workers = current_workers(history, generation, rows)
+    if len(workers) != len(rows):
+        raise ValueError("Incomplete matrix worker history")
+    result = {}
+    for row in rows:
+        variant = row["id"]
+        attempt, job = workers[variant]
+        if job.get("conclusion") != "success":
+            raise ValueError("Latest worker is not successful: " + variant)
+        result[variant] = worker_evidence(
+            run_id,row,plan_file_path=plan_file_path,plan_attempt=generation,
+            attempt=attempt,repository_commit=repository_commit,job=job,artifacts=artifacts)
+    return result
+
+
+def download_verified_payload(record: WorkerAcceptance, dest: Path) -> None:
+    """Use the same download and exact-payload verification for fresh and reused workers."""
+    from .acceptance import verify_payload
+    name = distribution_name(record["variant"],record["attempt"])
+    with TemporaryDirectory(prefix="ffbuild-worker-") as tmp:
+        folder = Path(tmp)
+        github.download_artifact(record["run_id"],name,folder)
+        verify_payload(record,folder)
+        files = list(folder.iterdir())
+        if any((dest / src.name).exists() or (dest / src.name).is_symlink() for src in files):
+            raise ValueError("Overlapping worker assets")
+        for src in files:
+            shutil.move(str(src), str(dest / src.name))
 
 
 def collect_release(plan_attempt: int, dest: Path, plan_path: Path, version: str) -> None:
@@ -168,49 +266,17 @@ def collect_release(plan_attempt: int, dest: Path, plan_path: Path, version: str
         path = Path(tmp)
         github.download_artifact(run_id, artifact["name"], path)
         file = plan_file(path, version)
-        if not file.is_file() or file.stat().st_size > 8_000_000:
-            raise ValueError("Missing or oversized plan")
-        plan = json.loads(file.read_text(encoding="utf-8-sig"))
-        request = plan.get("request") or {}
-        if (plan.get("schema") != 3 or "required" not in plan or plan.get("blocked")
-                or request.get("plan_attempt") != number
-                or request.get("yaml") != version or request.get("repository_commit") != sha or request.get("production") is not True):
+        plan = read_version_plan(path, version, number)
+        request = plan["request"]
+        if request.get("repository_commit") != sha or request.get("production") is not True:
             raise ValueError("Plan differs from this production source and attempt")
-        from .planner import require_coverage
-        require_coverage(plan)
-        rows = plan["jobs"]
-        if any(row.get("yaml") != version for row in rows):
-            raise ValueError("Plan contains a different version")
-        names = select_artifacts(rows, history, number, listing)
-        workers = effective_workers(history, number, rows)
-        by_id = {row["id"]: row for row in rows}
-        records = {}
-        for variant, name in names.items():
-            row = by_id[variant]
-            attempt, job = workers[variant]
-            distribution, = [a for a in listing if a.get("name") == name and not a.get("expired")]
-            records[variant] = worker_evidence(
-                run_id, row, plan_file_path=file, plan_attempt=number, attempt=attempt,
-                repository_commit=sha, job=job, distribution=distribution, artifacts=listing)
+        records = verify_workers(plan["jobs"],history,number,listing,run_id=run_id,
+                                 plan_file_path=file,repository_commit=sha)
         if dest.exists() and any(dest.iterdir()):
             raise ValueError("Artifact destination must be empty")
         dest.mkdir(parents=True, exist_ok=True)
-        for variant, name in names.items():
-            with TemporaryDirectory(prefix="ffbuild-worker-") as scratch:
-                folder = Path(scratch)
-                github.download_artifact(run_id, name, folder)
-                if variant in records:
-                    from .acceptance import verify_payload
-                    verify_payload(records[variant], folder)
-                if not (folder / (variant + ".var.yaml")).is_file():
-                    raise ValueError("Worker artifact differs from planned identity")
-                for src in folder.iterdir():
-                    if not src.is_file() or src.is_symlink() or not (src.name.endswith(".zip") or src.name.endswith(".var.yaml")):
-                        raise ValueError("Unexpected worker artifact layout")
-                    target = dest / src.name
-                    if target.exists():
-                        raise ValueError("Overlapping worker assets")
-                    shutil.move(str(src), str(target))
+        for record in records.values():
+            download_verified_payload(record,dest)
         from .worker_reuse import recover
         recover(plan.get("reuse", []), dest)
         plan_path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")

@@ -66,7 +66,8 @@ class NativeRecipeCache(unittest.TestCase):
             ffmpeg.rename(direct)
             cache = root / "cache"
             marker = markers / "recipe-fixture-dep"
-            job = dict(yaml="8.1.3", port="ffmpeg", tester_port="ffmpeg-tester", package="ffmpeg[extra]", triplet="x64-windows")
+            from native_fixture import scan_fixture
+            job = scan_fixture(version="8.1.3",targets=(Target("ffmpeg[base]","x64-windows",("base",)),))["jobs"][0]
             with patch.object(dependency_cache, "ROOT", root), patch.object(native_build, "ROOT", root), patch.object(ffvcpkg, "ROOT", root):
                 dependency_cache.prepare_profiles(dep, job["triplet"], profiles[job["triplet"]], cache=cache,
                     env=env, install_root=root/"seed-roots")

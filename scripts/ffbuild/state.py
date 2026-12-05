@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 
-from .compliance import PACKAGE_FORMAT_VERSION
 from . import catalog
-from .identity import record_release_tag, release_order, public_version, archive_name, expected_asset_kinds, source_pin_key
+from .identity import (PACKAGE_FORMAT_VERSION, record_release_tag, release_order,
+                       public_version, require_archive_names, build_key,
+                       validate_dated_record)
 from .versions import ROOT
 
 
@@ -19,14 +19,14 @@ class PublishedState:
         self.directory = directory if directory is not None else ROOT / "data"
         self._catalog = None
         self._shards = {}
-        self._abi = {}
+        self._builds = {}
         self._latest = {}
 
     def refresh(self) -> None:
         """Reload local DB after an external synchronization."""
         self._catalog = None
         self._shards.clear()
-        self._abi.clear()
+        self._builds.clear()
         self._latest.clear()
 
     def _catalog_shards(self, name: str):
@@ -43,7 +43,7 @@ class PublishedState:
             yield kind, key, self._shards[identity]
 
     def _catalog_lookup(self, name: str):
-        if name in self._abi:
+        if name in self._builds:
             return
         lookup = {}
         latest = None
@@ -55,49 +55,37 @@ class PublishedState:
                 if latest is None or release_order(release["date"], release["tag"]) > release_order(latest["release_date"], record_release_tag(latest["variants"][0])):
                     latest = {"release_date": release["date"], "variants": rows}
                 for row in rows:
-                    if row.get("package_format") != PACKAGE_FORMAT_VERSION:
+                    if (row.get("package_format") != PACKAGE_FORMAT_VERSION
+                            or not row.get("recipe_hash") or not row.get("source_pin")):
                         continue
                     try:
-                        kinds = expected_asset_kinds(row["linkage"], PACKAGE_FORMAT_VERSION)
-                        if set(row["assets"]) != kinds or any(
-                            asset["file"] != archive_name(row, kind=k)
-                            for k, asset in row["assets"].items()):
-                            continue
+                        require_archive_names(row)
                     except (KeyError, ValueError):
                         continue
-                    field = "recipe_hash" if "recipe_hash" in row else "abi_hash"
-                    identity = (field, row["version"], row["triplet"], row[field], row.get("source_commit"), row.get("validation_hash"), source_pin_key(row.get("source_pin")))
+                    identity = build_key(row)
                     old = lookup.get(identity)
-                    if old is not None and (old["linkage"], old["license"]) != (row["linkage"], row["license"]):
-                        raise ValueError("One native ABI maps to different public slots")
                     if old is None or release_order(row["publication_date"], record_release_tag(row)) > release_order(old["publication_date"], record_release_tag(old)):
                         lookup[identity] = row
-        self._abi[name] = lookup
+        self._builds[name] = lookup
         self._latest[name] = latest
 
-    def find_abi(self, version: str, triplet: str, abi_hash: str, *,
-                 channel: str | None = None, source_commit: str | None = None) -> dict | None:
-        """Find an indexed, current-format published asset by full native ABI."""
-        if not re.fullmatch(r"[0-9a-f]{64}", abi_hash):
-            raise ValueError("Full native vcpkg ABI required")
-        name = "master" if channel == "master" else version
+    def find_build(self, row: dict) -> dict | None:
+        """Find a published build using the same row contract as the planner."""
+        name = public_version(row)
         self._catalog_lookup(name)
-        return self._abi[name].get(("abi_hash", version, triplet, abi_hash, source_commit, None, None))
+        return self._builds[name].get(build_key(row))
 
-    def find_recipe(self, version: str, triplet: str, recipe_hash: str, *,
-                    channel: str | None = None, source_commit: str | None = None,
-                    validation_hash: str | None = None, source_pin: dict | None = None) -> dict | None:
-        name = "master" if channel == "master" else version
-        self._catalog_lookup(name)
-        return self._abi[name].get(("recipe_hash", version, triplet, recipe_hash, source_commit, validation_hash, source_pin_key(source_pin)))
-
-    def master_recipes_match(self, current: dict[tuple[str, str, str], tuple[str, str]]) -> bool:
+    def master_recipes_match(self, current: dict[tuple[str, str, str], str]) -> bool:
         self._catalog_lookup("master")
         latest = self._latest["master"]
-        return bool(latest and current and {
-            (r["triplet"], r["linkage"], r["license"]): (r.get("recipe_hash"), r.get("validation_hash"))
-            for r in latest["variants"] if r.get("package_format") == PACKAGE_FORMAT_VERSION and r.get("source_pin")
-        } == current)
+        if not latest or not current:
+            return False
+        rows = latest["variants"]
+        if any(r.get("package_format") != PACKAGE_FORMAT_VERSION
+               or not r.get("source_pin") or not r.get("recipe_hash") for r in rows):
+            return False
+        return {(r["triplet"], r["linkage"], r["license"]): r["recipe_hash"]
+                for r in rows} == current
 
     def latest_release(self, job: dict) -> dict | None:
         """Find the latest complete dated batch for the public version/channel."""
@@ -105,15 +93,12 @@ class PublishedState:
         self._catalog_lookup(name)
         return self._latest[name]
 
-    def master_recipe_matches(self, current: dict[tuple[str, str, str], str]) -> bool:
-        """Compare the complete normalized native ABI matrix of the latest publication."""
-        self._catalog_lookup("master")
-        latest = self._latest["master"]
-        if not latest or not current:
-            return False
-        previous = {(r["triplet"], r["linkage"], r["license"]): r.get("recipe_abi")
-                    for r in latest["variants"] if r.get("package_format") == PACKAGE_FORMAT_VERSION}
-        return previous == current
 
-    def abi_exists(self, version: str, triplet: str, abi_hash: str) -> bool:
-        return self.find_abi(version, triplet, abi_hash) is not None
+def check_reuse(job: dict, record: dict) -> None:
+    """Validate published reuse without importing publication or GitHub APIs."""
+    validate_dated_record(record)
+    if (build_key(job) != build_key(record)
+            or record["channel"] != ("master" if public_version(job) == "master" else "release")):
+        raise ValueError("Reuse record differs from planned build identity")
+    if record.get("package_format") != PACKAGE_FORMAT_VERSION:
+        raise ValueError("Cannot reuse an undated or outdated distribution")

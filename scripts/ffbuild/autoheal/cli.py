@@ -6,6 +6,8 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from ..identity import file_sha256
+from ..github import write_outputs
 
 import yaml
 
@@ -68,15 +70,12 @@ def main(argv: list[str] | None = None) -> None:
     if args.action == "collect":
         from .collect import collect
         result = collect(args.output)
-        from ..acceptance import sha256
-        outputs = {"main":result["main"],"collection_sha256":sha256(args.output/"collect.json"),
+        outputs = {"main":result["main"],"collection_sha256":file_sha256(args.output/"collect.json"),
                    "versions":len(result["incidents"]),
                    "eligible":sum(i["repairable"] is True for i in result["incidents"]),
                    "main_deferred":str(result["main_deferred"]).lower()}
         if args.github_output:
-            with open(os.environ["GITHUB_OUTPUT"],"a",encoding="utf-8") as stream:
-                for key,value in outputs.items():
-                    stream.write(f"{key}={value}\n")
+            write_outputs(outputs)
         print(json.dumps(outputs))
     elif args.action == "check-worktree":
         from .scope import check_worktree
@@ -122,7 +121,7 @@ def main(argv: list[str] | None = None) -> None:
             record=refresh.review_current(Path.cwd(),args.audit_output)
             outputs={"ready":str(bool(record["binding"]["refresh"])).lower(),
                      "main":record["binding"]["main"],
-                     "audit_sha256":series.file_digest(args.audit_output/"audit.json",audit.MAX_RECORD)}
+                     "audit_sha256":file_sha256(args.audit_output/"audit.json",audit.MAX_RECORD)}
         elif args.check:
             record=refresh.verify_current(Path.cwd(),args.audit_output,args.audit_sha256)
             outputs={"ready":str(bool(record["binding"]["refresh"])).lower()}
@@ -130,13 +129,12 @@ def main(argv: list[str] | None = None) -> None:
             refresh.deliver_current(Path.cwd(),args.audit_output,args.audit_sha256)
             outputs={"ready":"false"}
         if args.github_output:
-            with open(os.environ["GITHUB_OUTPUT"],"a",encoding="utf-8") as stream:
-                for key,value in outputs.items():
-                    stream.write(f"{key}={value}\n")
+            write_outputs(outputs)
         print(json.dumps(outputs))
     else:
         from ..versions import ROOT
-        from . import github, audit, series
+        from .. import github
+        from . import audit, series
         from .workspace import bind_collection, prepare_collected
         if args.action=="prepare":
             outputs=prepare_collected(args.collection,args.collection_sha256)
@@ -149,7 +147,7 @@ def main(argv: list[str] | None = None) -> None:
                 record=audit.run(ROOT,workspace,args.output,args.audit_output,
                                         repo=github.repository(),logs=args.logs)
                 outputs={"approved":str(bool(record["approved"])).lower(),
-                         "audit_sha256":series.file_digest(args.audit_output/"audit.json",audit.MAX_RECORD)}
+                         "audit_sha256":file_sha256(args.audit_output/"audit.json",audit.MAX_RECORD)}
             elif args.action=="audit-gate":
                 record=audit.verify(ROOT,workspace,args.output,args.audit_output,
                                            repo=github.repository(),expected_digest=args.audit_sha256)
@@ -159,7 +157,5 @@ def main(argv: list[str] | None = None) -> None:
                 deliver(ROOT,workspace,args.output,args.audit_output,expected_digest=args.audit_sha256)
                 outputs={}
         if args.github_output:
-            with open(os.environ["GITHUB_OUTPUT"],"a",encoding="utf-8") as stream:
-                for key,value in outputs.items():
-                    stream.write(f"{key}={value}\n")
+            write_outputs(outputs)
         print(json.dumps(outputs))

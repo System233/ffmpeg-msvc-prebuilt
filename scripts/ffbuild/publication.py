@@ -15,7 +15,8 @@ from pathlib import Path
 
 import yaml
 
-from .identity import record_release_tag, archive_name, variant_name, date_suffix, audit_name, expected_asset_kinds
+from .identity import record_release_tag, archive_name, date_suffix, audit_name, validate_dated_record, require_planned_metadata, require_archive_names, file_sha256
+from .state import PublishedState, check_reuse
 from .store import release_index
 from .symbols import verify_symbols, verify_debug_layout
 from . import catalog
@@ -256,7 +257,7 @@ def _confirm_asset(tag: str, file: Path, existing: dict, *, verified: dict | Non
     digest = existing.get("digest")
     if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise ValueError(f"Missing or invalid Release asset digest: {file.name}")
-    expected = "sha256:" + _digest(file) if verified is None else verified["digest"]
+    expected = "sha256:" + file_sha256(file) if verified is None else verified["digest"]
     if digest != expected:
         raise ValueError(f"Immutable Release asset content differs: {file.name}")
 
@@ -279,7 +280,7 @@ def _release_assets(tag: str, files: list[Path], *, upstream_version: str,
     # Callers with records have already checked these exact local archives.
     verified = ({asset["file"]: asset for record in records for asset in record["assets"].values()}
                 if records is not None else
-                {file.name: {"size": file.stat().st_size, "digest": "sha256:" + _digest(file)} for file in files})
+                {file.name: {"size": file.stat().st_size, "digest": "sha256:" + file_sha256(file)} for file in files})
     if set(verified) != wanted:
         raise ValueError("Verified release asset set differs from local files")
     for file in files:
@@ -397,11 +398,6 @@ def _push_data(checkout: Path) -> None:
     commit_catalog(checkout, "ffbuild: index content-addressed releases")
 
 
-def _digest(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
 def _verify_public_members(public: zipfile.ZipFile, record: dict, *, kind: str) -> set[str]:
     path = Path(public.filename)
     summary = record["compliance"]
@@ -446,7 +442,7 @@ def _verify_public_members(public: zipfile.ZipFile, record: dict, *, kind: str) 
 def _verify_compliance_archive(path: Path, record: dict, audit_file: Path, *, producer_commit: str | None = None) -> bool:
     """Revalidate original installed evidence and reproduce public license files."""
     summary = record["compliance"]
-    if not audit_file.is_file() or _digest(audit_file) != summary.get("audit_sha256"):
+    if not audit_file.is_file() or file_sha256(audit_file) != summary.get("audit_sha256"):
         raise ValueError("Missing or invalid internal license audit archive")
     with zipfile.ZipFile(path) as public, zipfile.ZipFile(audit_file) as archive:
         names = set(archive.namelist())
@@ -461,9 +457,9 @@ def _verify_compliance_archive(path: Path, record: dict, audit_file: Path, *, pr
             raise ValueError("Fresh artifact source recipes differ from the production build commit")
         if provenance.get("assets") != record["assets"]:
             raise ValueError("Audit evidence does not bind the distribution assets")
-        if not record.get("recipe_hash") and record.get("abi_hash") and hashlib.sha256(archive.read("native/share/ffmpeg/vcpkg_abi_info.txt")).hexdigest() != record["abi_hash"]:
+        if record.get("abi_hash") and hashlib.sha256(archive.read("native/share/ffmpeg/vcpkg_abi_info.txt")).hexdigest() != record["abi_hash"]:
             raise ValueError("Audit native ABI input differs")
-        for field in ("recipe_hash", "abi_hash", "validation_hash", "triplet", "features", "variant_id", "package_spec"):
+        for field in ("recipe_hash", "abi_hash", "triplet", "features", "variant_id", "package_spec"):
             if field in record and provenance.get(field) != record[field]:
                 raise ValueError(f"Archive provenance differs on {field}: {path.name}")
         if record.get("release_date") and provenance.get("release_date") != record["release_date"]:
@@ -553,52 +549,17 @@ def _verify_compliance_archive(path: Path, record: dict, audit_file: Path, *, pr
 
 
 
-def _validate_dated_record(record: dict) -> None:
-    if not record.get("release_date"):
-        raise ValueError("Native dated release metadata is required")
-    field = "recipe_hash" if "recipe_hash" in record else "abi_hash"
-    identity = record.get(field)
-    if not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity):
-        raise ValueError("Release requires a full build identity")
-    if "revision" in record or record.get("channel") not in ("master", "release"):
-        raise ValueError("Invalid dated release identity")
-    if record.get("license") not in ("gpl", "lgpl") or record.get("port") != "ffmpeg":
-        raise ValueError("Invalid native package or license")
-    expected = variant_name(record["version"], 0, record["triplet"],
-                            record["linkage"], record["license"], **{field: identity})
-    if expected != record.get("variant_id"):
-        raise ValueError("Dated record disagrees with native variant identity")
-    if record.get("arch") != record["triplet"].split("-")[0]:
-        raise ValueError("Dated record disagrees with architecture")
-    date_suffix(record["release_date"])
-    if record.get("publication_date"):
-        date_suffix(record["publication_date"])
-        if record["publication_date"] < record["release_date"]:
-            raise ValueError("Publication date predates archive date")
-    if record["channel"] == "master":
-        if not re.fullmatch(r"[0-9a-f]{40}", record.get("source_commit", "")):
-            raise ValueError("Master requires the full pinned upstream commit")
-    elif not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", record["version"]):
-        raise ValueError("Tagged release requires a numeric upstream version")
-
-
 def _verify_distribution(record: dict, directory: Path, *, reused: bool = False, producer_commit: str | None = None) -> None:
     # Fresh artifacts always need the full CI evidence. Previously published
     # assets are trusted only by the current-format Data index and exact bytes.
     if int(record.get("package_format", 0)) != PACKAGE_FORMAT_VERSION or (not reused and not record.get("compliance")):
         raise ValueError("Missing required license evidence")
     if record.get("release_date"):
-        _validate_dated_record(record)
-    expected = expected_asset_kinds(record["linkage"], PACKAGE_FORMAT_VERSION)
-    if set(record["assets"]) != expected:
-        raise ValueError("Unexpected distribution asset types")
-    for kind, asset in record["assets"].items():
-        if record.get("release_date") and asset["file"] != archive_name(record, kind=kind):
-            raise ValueError(f"Invalid dated archive name: {asset['file']}")
-        if Path(asset["file"]).name != asset["file"]:
-            raise ValueError("Invalid asset filename")
+        validate_dated_record(record)
+    require_archive_names(record)
+    for asset in record["assets"].values():
         path = directory / asset["file"]
-        if not path.is_file() or path.stat().st_size != asset["size"] or "sha256:" + _digest(path) != asset["digest"]:
+        if not path.is_file() or path.stat().st_size != asset["size"] or "sha256:" + file_sha256(path) != asset["digest"]:
             raise ValueError(f"Distribution asset digest or size mismatch: {asset['file']}")
     if reused:
         return
@@ -617,24 +578,6 @@ def _verify_distribution(record: dict, directory: Path, *, reused: bool = False,
             verify_symbols(binary.namelist(), debug.namelist(), binary.read, debug.read)
 
 
-def _check_reuse(job: dict, record: dict) -> None:
-    for field in ("version", "triplet", "linkage", "license", "recipe_hash" if "recipe_hash" in job else "abi_hash"):
-        if job[field] != record.get(field):
-            raise ValueError(f"Reuse record differs from planned {field}")
-    if job.get("validation_hash") != record.get("validation_hash"):
-        raise ValueError("Reuse record differs from planned validation identity")
-    if job.get("source_pin") != record.get("source_pin"):
-        raise ValueError("Reuse record differs from exact source pin")
-    _validate_dated_record(record)
-    if int(record.get("package_format", 0)) != PACKAGE_FORMAT_VERSION:
-        raise ValueError("Cannot reuse an undated or outdated distribution")
-    if record["channel"] != ("master" if job.get("yaml") == "master" else "release"):
-        raise ValueError("Reuse record differs from planned channel")
-    if job.get("source_ref") and job["source_ref"] != record.get("source_commit"):
-        raise ValueError("Reuse record differs from planned source commit")
-
-
-
 def _fetch_reused(record: dict, directory: Path) -> None:
     source_tag = record_release_tag(record)
     for asset in record["assets"].values():
@@ -650,8 +593,8 @@ def _fetch_reused(record: dict, directory: Path) -> None:
 
 def _promoted_commit(job: dict, promotion: dict, record: dict, directory: Path) -> str:
     """Bind every original byte and the producer commit before archive validation."""
-    from .acceptance import target_identity, sha256
-    from .autoheal.models import commit_sha
+    from .acceptance import target_identity
+    from .identity import commit_sha
     evidence = promotion["worker"]["record"]
     if (evidence["target"] != target_identity(job) or evidence["variant"] != job["id"]):
         raise ValueError("Promoted worker identity differs from plan")
@@ -662,7 +605,7 @@ def _promoted_commit(job: dict, promotion: dict, record: dict, directory: Path) 
              *(a["file"] for a in record["assets"].values())}
     if (set(evidence["files"]) != files or any(
             Path(name).name != name or not (directory/name).is_file()
-            or (directory/name).is_symlink() or sha256(directory/name) != evidence["files"][name]
+            or (directory/name).is_symlink() or file_sha256(directory/name) != evidence["files"][name]
             for name in files)):
         raise ValueError("Promoted worker payload differs from evidence")
     return commit_sha(evidence["repository_commit"])
@@ -677,6 +620,9 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
         from .planner import require_coverage
         plan = json.loads(expected_plan.read_text(encoding="utf-8"))
         require_coverage(plan)
+        from .identity import require_recipe_target
+        for row in [*plan["jobs"], *(entry["job"] for entry in plan.get("reuse", []))]:
+            require_recipe_target(row)
         promoted = {entry["job"]["id"]: entry for entry in plan.get("reuse", []) if "worker" in entry}
     records = {}
     for metadata in sorted(artifacts_dir.glob("*.var.yaml")):
@@ -685,8 +631,8 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
             raise ValueError(f"Invalid FFmpeg variant: {metadata}")
         if record.get("license") == "nonfree":
             raise ValueError("Nonfree FFmpeg artifacts must never be redistributed")
-        if not record.get("release_date") or not (record.get("recipe_hash") or record.get("abi_hash")):
-            raise ValueError("Native dated release metadata is required")
+        if not record.get("release_date") or not record.get("recipe_hash") or not record.get("source_pin"):
+            raise ValueError("Native dated release metadata requires recipe and source pin")
         if record.get("abi_hash"):
             abi = record["abi_hash"]
             if (not isinstance(abi, str) or len(abi) != 64
@@ -714,30 +660,11 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
         for job in planned:
             promotion = promoted.get(job["id"])
             source_date = promotion["worker"]["release_date"] if promotion else job["release_date"]
-            for field in ("version", "recipe_hash", "abi_hash", "validation_hash", "source_pin", "port"):
-                if job.get(field) and job[field] != records[job["id"]].get(field):
-                    raise ValueError(f"Build Plan and artifact disagree on {field}: {job['id']}")
             record = records[job["id"]]
-            if source_date != record.get("release_date"):
-                raise ValueError("Build Plan and artifact disagree on original build date")
+            require_planned_metadata(record,job,release_date=source_date)
             if promotion:
-                # Already validated against the producer record and exact
-                # original payload before opening the compliance archive.
+                # Original archive date/bytes are immutable.
                 record["publication_date"] = job["release_date"]
-            for field in ("triplet", "features", "license", "linkage"):
-                if field in job and job[field] != record.get(field):
-                    raise ValueError(f"Build Plan and artifact disagree on {field}: {job['id']}")
-            if job.get("recipe_abi") != record.get("recipe_abi"):
-                raise ValueError("Build Plan and artifact disagree on Master recipe ABI")
-            if job.get("package") and job["package"] != record.get("package_spec"):
-                raise ValueError(f"Build Plan and artifact disagree on package spec: {job['id']}")
-            if job.get("release_date"):
-                if record.get("channel") != ("master" if job.get("yaml") == "master" else "release"):
-                    raise ValueError("Build Plan and artifact disagree on channel")
-                if job.get("source_ref") and job["source_ref"] != record.get("source_commit"):
-                    raise ValueError("Build Plan and artifact disagree on source commit")
-                if job.get("expected_variants") != record.get("expected_variants"):
-                    raise ValueError("Build Plan and artifact disagree on matrix size")
 
         if set(records) - {job["id"] for job in planned}:
             raise ValueError("Unplanned build artifacts")
@@ -745,12 +672,10 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
             if "worker" in entry:
                 continue
             job, source = entry["job"], entry["record"]
-            _check_reuse(job, source)
+            check_reuse(job, source)
             # Original archive name/date and SHA remain unchanged.
             target = dict(release_index(source), publication_date=job["release_date"],
                           expected_variants=job.get("expected_variants", 0))
-            if "recipe_abi" in job:
-                target["recipe_abi"] = job["recipe_abi"]
             reused.append((source, target))
 
     groups: dict[str, list[dict]] = {}
@@ -779,18 +704,19 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
     if expected_plan is not None and plan.get("request") is not None and not production:
         raise ValueError("CI publication requires explicit production authorization")
     if production:
-        from .autoheal.models import commit_sha
+        from .identity import commit_sha
         from .release_trigger import snapshot
         from .identity import public_version
         request = plan.get("request") if expected_plan is not None else None
-        event_name = os.environ.get("GITHUB_EVENT_NAME")
-        # Reusable version workflows inherit the Build All caller's event.
-        # Only its source-bound automatic mode may publish a main push.
-        automatic_push = (event_name == "push" and
-                          os.environ.get("GITHUB_WORKFLOW") == "Build All" and
-                          os.environ.get("FFBUILD_AUTOMATIC", "") == os.environ.get("GITHUB_SHA"))
-        if (os.environ.get("GITHUB_REF") != "refs/heads/main" or
-                (event_name not in ("workflow_dispatch", "schedule") and not automatic_push) or
+        from . import github
+        try:
+            caller = github.workflow_path(os.environ)
+            authorized = github.production_context(os.environ,caller=caller)
+            automatic = github.automatic_commit(os.environ,caller=caller)
+        except ValueError as exc:
+            raise ValueError("Publication differs from verified production request") from exc
+        if (not authorized or
+                (caller == github.MASTER_WORKFLOW and (not request or request.get("yaml")!="master")) or
                 not request or request.get("production") is not True or
                 request.get("yaml") != os.environ.get("FFBUILD_PUBLISH_VERSION") or
                 request.get("date") != os.environ.get("FFBUILD_PUBLISH_DATE") or
@@ -832,16 +758,9 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
         raise ValueError("A complete native build plan is required for dated publication")
     # Plan-time data is not enough: retention or concurrent publication may
     # have changed the current data checkout before the publisher acquired its lock.
-    from .state import PublishedState
     current_state = PublishedState(directory=data_dir)
     for source, _ in reused:
-        field = "recipe_hash" if "recipe_hash" in source else "abi_hash"
-        lookup = current_state.find_recipe if field == "recipe_hash" else current_state.find_abi
-        options = {"channel": source["channel"], "source_commit": source.get("source_commit")}
-        if field == "recipe_hash":
-            options["validation_hash"] = source.get("validation_hash")
-            options["source_pin"] = source.get("source_pin")
-        current = lookup(source["version"], source["triplet"], source[field], **options)
+        current = current_state.find_build(source)
         if current != source:
             raise ValueError("Reusable variant changed or disappeared from current data")
     with tempfile.TemporaryDirectory(prefix="ffbuild-reuse-") as scratch:
@@ -859,7 +778,7 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
             commit = request["repository_commit"]
             if git("rev-parse", "HEAD") != commit:
                 raise ValueError("Publication checkout differs from verified build")
-            if not automatic_publication_allowed(request["yaml"], os.environ.get("FFBUILD_AUTOMATIC", "")):
+            if not automatic_publication_allowed(request["yaml"], automatic):
                 print(f"Skipping publication of superseded automatic version: {request['yaml']}")
                 return []
             tag, exists = publication_tag_candidate(request["yaml"], request["date"], commit, batch)
@@ -892,7 +811,7 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
 def recover_index(tag: str, data_dir: Path) -> None:
     """Recover a published Release's exact catalog row without a compiler or CI ZIPs."""
     from .release_trigger import parse_tag, git
-    from .autoheal.models import commit_sha
+    from .identity import commit_sha
     version, day = parse_tag(tag)
     if os.environ.get("GITHUB_REF") != "refs/heads/main":
         raise ValueError("Index recovery is restricted to main")
@@ -954,7 +873,7 @@ def recover_index(tag: str, data_dir: Path) -> None:
                 downloaded = Path(scratch) / name
                 if not downloaded.is_file() or downloaded.stat().st_size != a["size"]:
                     raise ValueError("Recovery asset missing or truncated")
-                digest = "sha256:" + _digest(downloaded)
+                digest = "sha256:" + file_sha256(downloaded)
         if digest != a["digest"]:
             raise ValueError("Recovery asset digest mismatch")
     catalog.register_release(data_dir, rows, urls=_download_urls(found, set(expected)))

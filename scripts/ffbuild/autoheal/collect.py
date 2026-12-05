@@ -9,20 +9,19 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.parse import urlencode
 
-from . import github
-from .models import commit_sha, version_name
+from .. import github
+from ..identity import commit_sha, version_name, file_sha256
 from .policy import classify
-from .scope import check_pr
-from ..acceptance import target_identity, sha256
-from ..planner import require_coverage
+from .scope import verify_pr_merge
+from ..acceptance import target_identity
+from ..planner import plan_file, plan_files, read_version_plan
 from ..release_trigger import automatic_pr, snapshot
-from ..run_artifacts import effective_workers, plan_artifact, worker_evidence
+from ..run_artifacts import current_workers, plan_artifact, worker_evidence
 from ..targets import load_targets, require_complete_targets
-from ..worker_reuse import WORKFLOWS, trusted_main_run, verify_reuse
+from ..worker_reuse import trusted_main_run, verify_reuse
+from ..github import PRODUCTION_WORKFLOWS, VALIDATE_WORKFLOW, production_workflow
 
-VALIDATE = ".github/workflows/validate.yml"
 LOOKBACK_DAYS = 7
 LOG_LIMIT = 128 * 1024 * 1024
 
@@ -31,21 +30,14 @@ def production_request(run: dict, plan: dict | None) -> dict | None:
     """Bind a main-branch production run to its exact plan and source pin."""
     from ..identity import date_suffix
     from ..release_trigger import snapshot
-    event = run.get("event")
-    if (run.get("head_branch") != "main" or
-            (run.get("name"), event) not in {
-                ("Build Release", "workflow_dispatch"),
-                ("Build Master", "workflow_dispatch"),
-                ("Build Master", "schedule"),
-                ("Build All", "push"),
-                ("Build All", "workflow_dispatch")} or not plan):
+    if run.get("head_branch") != "main" or not production_workflow(run) or not plan:
         return None
     request = plan.get("request")
     if not isinstance(request, dict) or request.get("production") is not True:
         return None
     try:
         version = version_name(request["yaml"])
-        if run.get("name") == "Build Master" and version != "master":
+        if run["path"] == github.MASTER_WORKFLOW and version != "master":
             return None
         if commit_sha(request["repository_commit"]) != commit_sha(run["head_sha"]):
             return None
@@ -81,25 +73,6 @@ def _git(*args: str) -> str:
     return subprocess.check_output(["git", *args], text=True).strip()
 
 
-def _runs(workflow: str, **filters) -> list[dict]:
-    name = workflow.rsplit("/", 1)[-1]
-    rows = []
-    # The filtered Actions endpoint exposes at most 1000 runs. Never silently
-    # interpret a truncated history as the complete current repair set.
-    for page in range(1, 11):
-        query = urlencode(dict(filters, per_page=100, page=page))
-        result = github.api(f"repos/{github.repository()}/actions/workflows/{name}/runs?{query}")
-        batch = result["workflow_runs"]
-        if not isinstance(batch, list) or len(batch) > 100:
-            raise ValueError("Invalid workflow run listing")
-        rows.extend(batch)
-        if len(batch) < 100 or len(rows) >= int(result["total_count"]):
-            break
-    if len(rows) < int(result["total_count"]):
-        raise ValueError("Workflow history exceeds collection window; narrow the discovery scope")
-    return sorted(rows, key=lambda r: (r.get("created_at", ""), int(r["id"])), reverse=True)
-
-
 def discover() -> tuple[list[dict], dict[str, list[dict]], list[tuple[dict, dict]]]:
     """Read recent production runs and the latest CI of every authorized open PR."""
     repo = github.repository()
@@ -116,7 +89,7 @@ def discover() -> tuple[list[dict], dict[str, list[dict]], list[tuple[dict, dict
         for target in selected:
             opened.setdefault(target, []).append(pr)
         head = commit_sha(pr["head"]["sha"])
-        candidates = _runs(VALIDATE, event="pull_request", head_sha=head)
+        candidates = github.workflow_runs(VALIDATE_WORKFLOW, event="pull_request", head_sha=head)
         matching = [r for r in candidates if r.get("head_sha") == head
                     and any(p.get("number") == pr["number"] for p in r.get("pull_requests", []))]
         if matching and matching[0].get("status") == "completed":
@@ -126,8 +99,8 @@ def discover() -> tuple[list[dict], dict[str, list[dict]], list[tuple[dict, dict
                  if all(len(opened[v]) == 1 for v in automatic_pr(pr,repo))]
     since = (datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)).date().isoformat()
     runs = []
-    for workflow in WORKFLOWS:
-        runs.extend(_runs(workflow, branch="main", created=">=" + since))
+    for workflow in PRODUCTION_WORKFLOWS:
+        runs.extend(github.workflow_runs(workflow, branch="main", created=">=" + since))
     # Run order is creation order, not completion time. Older long-running
     # jobs may finish after a newer run has already resolved the incident.
     return sorted(runs, key=lambda r: (r.get("created_at", ""), int(r["id"])), reverse=True), opened, proposals
@@ -135,7 +108,7 @@ def discover() -> tuple[list[dict], dict[str, list[dict]], list[tuple[dict, dict
 
 def pr_authorized(run: dict, pr: dict, main: str) -> dict[str,bool] | None:
     repo = github.repository()
-    if (run.get("path") != VALIDATE or run.get("event") != "pull_request"
+    if (run.get("path") != VALIDATE_WORKFLOW or run.get("event") != "pull_request"
             or run.get("status") != "completed"
             or (run.get("repository") or {}).get("full_name", "").lower() != repo.lower()
             or (run.get("head_repository") or {}).get("full_name", "").lower() != repo.lower()
@@ -148,21 +121,13 @@ def pr_authorized(run: dict, pr: dict, main: str) -> dict[str,bool] | None:
 
 def authorize_pr_plan(run: dict, pr: dict, plan: dict, main: str, authorized: dict[str,bool]) -> bool:
     request = plan.get("request") or {}
-    if request.get("pr_base") != main or request.get("production") is not False:
+    if (request.get("pr_base") != main or request.get("production") is not False
+            or request.get("pr_head") != pr["head"]["sha"] or request.get("yaml") not in authorized):
         return False
     head = commit_sha(pr["head"]["sha"])
     merge = commit_sha(request["repository_commit"])
-    # Only Git objects, not code from a candidate, are read here.
-    _git("fetch", "--no-tags", "origin", head, merge)
-    if _git("rev-list", "--parents", "-n", "1", merge).split() != [merge, main, head]:
-        return False
-    if _git("merge-tree","--write-tree",main,head) != _git("rev-parse",merge+"^{tree}"):
-        return False
-    target = version_name(request["yaml"])
-    if target not in authorized:
-        return False
-    check_pr(authorized, main, head, Path.cwd())
-    check_pr(authorized, main, merge, Path.cwd())
+    _git("fetch","--no-tags","origin",head,merge)
+    verify_pr_merge(Path.cwd(),main,head,merge,authorized)
     return True
 
 
@@ -182,43 +147,32 @@ def read_plans(run: dict, *, directory: Path | None = None) -> tuple[int, dict, 
         github.download_artifact(run_id, artifact["name"], folder)
         plans = {}
         diagnostics = []
-        for file in sorted((folder/"versions").glob("*/ffbuild-plan.json")):
+        for file in plan_files(folder):
             try:
                 version = version_name(file.parent.name)
-                if (file.is_symlink() or file.parent.is_symlink() or
-                        not file.resolve().is_relative_to(folder.resolve()) or file.stat().st_size > 8_000_000):
-                    raise ValueError("Unsafe or oversized build plan")
-                plan = json.loads(file.read_text(encoding="utf-8"))
-                request = plan.get("request") or {}
-                if (plan.get("schema") != 3 or plan.get("blocked") or "required" not in plan
-                        or request.get("yaml") != version
-                        or not retry_plan_bound_to_run(request, run, generation)):
+                plan = read_version_plan(folder, version, generation)
+                request = plan["request"]
+                if not retry_plan_bound_to_run(request, run, generation):
                     raise ValueError("Plan is not bound to the current run")
-                require_coverage(plan)
                 require_complete_targets(plan["required"], version=version, targets=load_targets())
                 for row in plan["required"]:
                     target_identity(row)
-                    if row["release_date"] != request["date"]:
-                        raise ValueError("Plan target date differs")
                 plans[version] = plan
             except (ValueError, KeyError, TypeError, OSError) as exc:
                 diagnostics.append({"run_id":run_id, "version":file.parent.name, "reason":str(exc)})
     return generation, artifact, history, plans, listing, diagnostics
 
 
-def current_targets(version: str, request: dict, state, scratch: Path) -> dict:
-    """Use the existing offline planner, with the failed Master source pin."""
-    from ..recipe import overlay_identity
-    from ..recipe_plan import make_version_plan
+def current_targets(version: str, request: dict, scratch: Path) -> dict:
+    """Compile the current target matrix without planning or querying state."""
+    from ..recipe import VersionRecipe
     from ..versions import has_source, versions
     if version != "master" and (version not in versions() or not has_source(version)):
         return {}
-    if version == "master":
-        snapshot({k: request[k] for k in ("ref", "commit", "sha512")})
-    plan, _ = make_version_plan(version, request=request, targets=load_targets(),
-                                state=state, force=True, destination=scratch,
-                                overlays=overlay_identity())
-    return {target_identity(row): row for row in plan["required"]}
+    pin = snapshot({k: request[k] for k in ("ref", "commit", "sha512")}) if version == "master" else None
+    rows, _ = VersionRecipe(version, scratch).materialize(
+        targets=load_targets(), date=request["date"], snapshot=pin)
+    return {target_identity(row): row for row in rows}
 
 
 def _artifact_logs(run_id: int, name: str, dest: Path) -> list[Path]:
@@ -258,7 +212,7 @@ def _job_log(job_id: int, dest: Path) -> Path:
 
 
 def capture(run_id: int, attempt: int, row: dict, job: dict, artifacts: list[dict],
-            root: Path) -> dict:
+            root: Path, *, commit: str | None = None) -> dict:
     dest = root/"logs"/str(run_id)/str(attempt)/str(job["id"])
     files = []
     warnings = []
@@ -281,9 +235,9 @@ def capture(run_id: int, attempt: int, row: dict, job: dict, artifacts: list[dic
     # Classification is diagnostic, not a claim of a common root cause.
     # Read all retained text within the per-artifact budget.
     log = "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in files)
-    phase, reason, eligible = classify(job, log)
+    phase, reason, eligible = classify(job, log, commit=commit)
     return {"phase": phase, "classification": reason, "repairable": eligible,
-            "logs": [{"path": p.relative_to(root).as_posix(), "sha256": sha256(p)}
+            "logs": [{"path": p.relative_to(root).as_posix(), "sha256": file_sha256(p)}
                      for p in files], "warnings": warnings,
             "diagnostic": "\n".join(log.splitlines()[-20:])[-2000:]}
 
@@ -318,20 +272,20 @@ def observations(run: dict, pr: dict | None, main: str, opened: dict,
             if pr is None:
                 if version in opened or version in blocked_versions or not production_request(run, plan):
                     continue
-                if run.get("name") == "Build All":
+                if run.get("path") == github.ALL_WORKFLOW:
                     from ..release_trigger import maintained_stable_versions
                     if version != "master" and version not in maintained_stable_versions():
                         continue
                 key = (version, request.get("ref"), request.get("commit"), request.get("sha512"))
                 if key not in recipe_cache:
-                    recipe_cache[key] = current_targets(version, request, state, scratch)
+                    recipe_cache[key] = current_targets(version, request, scratch)
                 current = recipe_cache[key]
                 if set(current) != {target_identity(row) for row in plan["required"]}:
                     continue
             else:
                 if version not in selected or not authorize_pr_plan(run, pr, plan, main, selected):
                     continue
-            workers = effective_workers(history, generation, plan["jobs"])
+            workers = current_workers(history, generation, plan["jobs"])
             reused = {e["job"]["id"]: e for e in plan["reuse"]}
             reusable_workers = [e for e in plan["reuse"] if "worker" in e]
             reuse_verified = True
@@ -342,11 +296,7 @@ def observations(run: dict, pr: dict | None, main: str, opened: dict,
                 diagnostics.append({"run_id":run["id"], "version":version, "reason":str(exc)})
             for row in plan["required"]:
                 identity = target_identity(row)
-                published = state.find_recipe(
-                    row["version"], row["triplet"], row["recipe_hash"],
-                    channel="master" if version == "master" else "release",
-                    source_commit=row.get("source_ref") or None,
-                    validation_hash=row["validation_hash"], source_pin=row.get("source_pin"))
+                published = state.find_build(row)
                 worker = workers.get(row["id"])
                 evidence = {"generation":generation, "plan_artifact":{k:artifact[k] for k in ("name","id","digest") if k in artifact},
                             "plan":plan, "row":row, "artifacts":listing}
@@ -362,13 +312,10 @@ def observations(run: dict, pr: dict | None, main: str, opened: dict,
                     attempt, job = worker
                     if job["conclusion"] == "success":
                         try:
-                            distribution = [a for a in listing if a.get("name")==f"{row['id']}-a{attempt}" and not a.get("expired")]
-                            if len(distribution)!=1:
-                                raise ValueError("Successful worker distribution is unavailable")
                             record = worker_evidence(int(run["id"]), row,
-                                plan_file_path=directory/"versions"/version/"ffbuild-plan.json",
+                                plan_file_path=plan_file(directory,version),
                                 plan_attempt=generation, attempt=attempt, repository_commit=request["repository_commit"],
-                                job=job, distribution=distribution[0], artifacts=listing)
+                                job=job, artifacts=listing)
                         except (ValueError, KeyError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
                             diagnostics.append({"run_id":run["id"], "version":version, "reason":str(exc)})
                             yield version, identity, dict(evidence, outcome="pending")
@@ -391,7 +338,7 @@ def active_scope(runs: list[dict], main: str, diagnostics: list) -> tuple[bool, 
     for run in runs:
         if (run.get("status") == "completed" or run.get("head_branch") != "main"
                 or run.get("head_sha") != main
-                or run.get("event") not in WORKFLOWS.get(run.get("path"), ())):
+                or not production_workflow(run)):
             continue
         try:
             loaded = read_plans(run)
@@ -459,7 +406,7 @@ def collect(destination: Path, *, state=None) -> dict:
                 path = destination/"plans"/str(run["id"])/str(observation["generation"])/(version+".json")
                 if path not in plan_digests:
                     write(path, observation["plan"])
-                    plan_digests[path] = sha256(path)
+                    plan_digests[path] = file_sha256(path)
                 source["plan"] = path.relative_to(destination).as_posix()
                 source["plan_sha256"] = plan_digests[path]
                 if observation["outcome"] in ("success", "reused", "published"):
@@ -469,7 +416,8 @@ def collect(destination: Path, *, state=None) -> dict:
                     continue
                 job, attempt = observation["job"], observation["attempt"]
                 try:
-                    entry = capture(int(run["id"]), attempt, row, job, observation["artifacts"], destination)
+                    entry = capture(int(run["id"]), attempt, row, job, observation["artifacts"], destination,
+                                    commit=source["request"]["repository_commit"])
                 except (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
                     entry = {"phase":"unknown", "classification":"insufficient_evidence",
                              "repairable":False, "logs":[], "warnings":[str(exc)], "diagnostic":""}

@@ -5,7 +5,8 @@ import re
 
 from .identity import normalize_version
 from .markdown import render_template
-from .autoheal.models import version_name, commit_sha
+from .identity import version_name, commit_sha, UPSTREAM_URL, LICENSES
+from .native_platform import PE_MACHINE
 
 def release_message(tag: str, version: str, *, snapshot: bool = False,
                     records: list[dict] | None = None, asset_urls: dict[str, str] | None = None,
@@ -24,8 +25,8 @@ def release_message(tag: str, version: str, *, snapshot: bool = False,
         title += " — " + day + (" " + rev[0] if rev else "")
     downloads = ""
     if records:
-        arch_order = ("x86", "x64", "arm", "arm64")
-        licenses_order = ("lgpl", "gpl", "nonfree")
+        arch_order = tuple(t.removesuffix("-windows") for t in PE_MACHINE)
+        licenses_order = LICENSES
         architectures = sorted({r["triplet"].removesuffix("-windows") for r in records},
                                key=arch_order.index)
         licenses = sorted({r["license"] for r in records}, key=licenses_order.index)
@@ -75,11 +76,11 @@ def release_message(tag: str, version: str, *, snapshot: bool = False,
         source = (records or [{}])[0].get("source_commit")
         if source:
             source = commit_sha(source)
-            source_line = f"**Source:** [FFmpeg {version}](https://github.com/FFmpeg/FFmpeg/commit/{source}) ({source[:12]})"
+            source_line = f"**Source:** [FFmpeg {version}]({UPSTREAM_URL}/commit/{source}) ({source[:12]})"
         else:
             source_line = f"**Source:** FFmpeg {version} (Master snapshot)"
     else:
-        source_line = f"**Source:** [FFmpeg n{version}](https://github.com/FFmpeg/FFmpeg/tree/n{version})"
+        source_line = f"**Source:** [FFmpeg n{version}]({UPSTREAM_URL}/tree/n{version})"
     build = ""
     if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) and re.fullmatch(r"[1-9][0-9]*", run_id):
         url = f"https://github.com/{repo}/actions/runs/{run_id}"

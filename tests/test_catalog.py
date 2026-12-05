@@ -13,14 +13,19 @@ from ffbuild.identity import archive_name, variant_name
 from ffbuild.state import PublishedState
 
 
-def record(version="9.1", when="2026-11-25", arch="x64", channel="release", commit=None):
+def record(version="9.1", when="2026-11-25", arch="x64", channel="release", commit=None, *, legacy=False):
     row = {"version": version, "release_date": when, "channel": channel,
            "triplet": arch + "-windows", "linkage": "static", "license": "lgpl",
            "abi_hash": "a" * 64, "package_format": 1, "expected_variants": 1,
            "features": ["base"], "dependencies": ["zlib"], "compliance": {"private": True}}
     if commit:
         row["source_commit"] = commit
-    row["variant_id"] = variant_name(version, 0, row["triplet"], "static", "lgpl", abi_hash=row["abi_hash"])
+    if legacy:
+        row["variant_id"] = variant_name(version, 0, row["triplet"], "static", "lgpl", abi_hash=row["abi_hash"])
+    else:
+        row.update(recipe_hash="a"*64,source_pin={"repository":"ffmpeg/ffmpeg",
+                    "ref":commit or "n"+version,"sha512":"d"*128})
+        row["variant_id"] = variant_name(version,0,row["triplet"],"static","lgpl",recipe_hash=row["recipe_hash"])
     row["assets"] = {"binary": {"file": archive_name(row), "size": 100, "digest": "sha256:" + "b" * 64}}
     return row
 
@@ -107,8 +112,7 @@ class CatalogTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "asset set"):
                 catalog.load_shard(root, "releases", "9.1")
             catalog.write_json(path, original)
-            self.assertEqual(row["assets"], PublishedState(directory=root).find_abi(
-                "9.1", row["triplet"], row["abi_hash"])["assets"])
+            self.assertEqual(row["assets"], PublishedState(directory=root).find_build(row)["assets"])
 
     def test_legacy_lgpl_notice_scope_and_validation(self):
         import copy
@@ -149,8 +153,7 @@ class CatalogTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "historical LGPL notice"):
                     catalog.load_shard(dest, "releases", "9.1")
             catalog.write_json(path, current)
-            self.assertIsNotNone(PublishedState(directory=dest).find_abi(
-                "9.1", "x64-windows", "a" * 64))
+            self.assertIsNotNone(PublishedState(directory=dest).find_build(record()))
 
     def test_lookup_reads_only_requested_shard_once(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -160,10 +163,10 @@ class CatalogTests(unittest.TestCase):
             state = PublishedState(directory=root)
             with patch("ffbuild.catalog.load_shard", wraps=catalog.load_shard) as load,                  patch.object(Path, "rglob", side_effect=AssertionError("Global scan forbidden")):
                 for _ in range(20):
-                    self.assertEqual("a" * 64, state.find_abi("9.1", "x64-windows", "a" * 64)["abi_hash"])
+                    self.assertEqual("a" * 64, state.find_build(record())["recipe_hash"])
                 self.assertEqual(1, load.call_count)
                 self.assertEqual(("releases", "9.1"), load.call_args.args[1:])
-                self.assertIsNone(state.find_abi("6.0", "x64-windows", "a" * 64))
+                self.assertIsNone(state.find_build(record("6.0")))
                 self.assertEqual(1, load.call_count)
             self.assertEqual(4, len(list(root.rglob("*.json"))))
             self.assertNotIn("features", (root / "releases/9.1.json").read_text())
@@ -178,34 +181,32 @@ class CatalogTests(unittest.TestCase):
             catalog.register_release(root, [newer])
             self.assertEqual([2027, 2026], catalog.manifest(root)["master"])
             state = PublishedState(directory=root)
-            found = state.find_abi(old["version"], old["triplet"], old["abi_hash"],
-                                   channel="master", source_commit="a" * 40)
+            found = state.find_build(old)
             self.assertEqual("2026-12-31", found["release_date"])
             self.assertEqual("2027-01-01", found["publication_date"])
             self.assertEqual(old["assets"], found["assets"])
-            self.assertIsNone(state.find_abi(old["version"], old["triplet"], old["abi_hash"],
-                                             channel="master", source_commit="b" * 40))
+            self.assertIsNone(state.find_build(record(old["version"],channel="master",commit="b"*40)))
 
-    def test_master_recipe_abi_tracks_latest_successful_publication(self):
+    def test_historical_master_recipe_abi_cannot_satisfy_modern_recipe(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
-            old=record("9.2-dev-42-gabcdef","2026-12-30",channel="master",commit="a"*40)
+            old=record("9.2-dev-42-gabcdef","2026-12-30",channel="master",commit="a"*40,legacy=True)
             slot=(old["triplet"],old["linkage"],old["license"])
             wanted={slot:"e"*64}
             catalog.register_release(root,[old])
             state=PublishedState(directory=root)
-            self.assertFalse(state.master_recipe_matches(wanted))
+            self.assertFalse(state.master_recipes_match(wanted))
             new=dict(old,publication_date="2026-12-31",recipe_abi="e"*64)
             catalog.register_release(root,[new])
             state.refresh()
-            self.assertTrue(state.master_recipe_matches(wanted))
-            self.assertFalse(state.master_recipe_matches({slot:"f"*64}))
-            self.assertFalse(state.master_recipe_matches(dict(wanted,invalid="a"*64)))
+            self.assertFalse(state.master_recipes_match(wanted))
+            self.assertFalse(state.master_recipes_match({slot:"f"*64}))
+            self.assertFalse(state.master_recipes_match(dict(wanted,invalid="a"*64)))
             latest=state.latest_release({"yaml":"master","version":old["version"]})
             self.assertEqual("e"*64,latest["variants"][0]["recipe_abi"])
             self.assertEqual(old["abi_hash"],latest["variants"][0]["abi_hash"])
             with self.assertRaisesRegex(ValueError,"Master recipe ABI"):
-                catalog.release_from_records([dict(record(),recipe_abi="e"*64)])
+                catalog.release_from_records([dict(record(legacy=True),recipe_abi="e"*64)])
             with self.assertRaisesRegex(ValueError,"Master recipe ABI"):
                 catalog.release_from_records([dict(new,recipe_abi="invalid")])
 
@@ -254,7 +255,7 @@ class CatalogTests(unittest.TestCase):
             index.write_bytes(good)
             index.unlink()
             with self.assertRaisesRegex(ValueError, "Missing release catalog"):
-                PublishedState(directory=root).find_abi("9.1", "x64-windows", "a"*64)
+                PublishedState(directory=root).find_build(record())
 
     def test_git_staging_is_index_only_even_without_master_shard(self):
         with tempfile.TemporaryDirectory() as tmp:

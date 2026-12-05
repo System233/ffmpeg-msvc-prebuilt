@@ -117,7 +117,7 @@ class HashAndStateTests(unittest.TestCase):
         self.assertEqual((lgpl["license"], lgpl["linkage"]), (base["license"], base["linkage"]))
         self.assertNotEqual(lgpl["features"], base["features"])
 
-    def test_legacy_recipe_hash_is_not_a_native_abi(self):
+    def test_historical_archive_is_not_a_modern_recipe(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             from ffbuild import catalog
@@ -127,7 +127,8 @@ class HashAndStateTests(unittest.TestCase):
                     "tag": "ffmpeg-8.1.3-r3", "date": "2026-11-25",
                     "variants": {"x64-windows-static-lgpl": {"binary": {
                         "file": "archive.zip", "size": 1, "sha256": "b"*64, "url": "https://example.org/archive.zip"}}}}]})
-            self.assertIsNone(PublishedState(directory=root).find_abi("8.1.3", "x64-windows", "a"*64))
+            job=scan_fixture(version="8.1.3",targets=(Target("ffmpeg[all-lgpl,static]","x64-windows",("all-lgpl","static")),))["jobs"][0]
+            self.assertIsNone(PublishedState(directory=root).find_build(job))
 
     def test_master_and_stable_builds_do_not_share_source(self):
         jobs = scan_fixture(selected_versions=["8.1.3","master"], snapshot={

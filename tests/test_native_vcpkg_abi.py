@@ -13,7 +13,8 @@ import yaml
 
 from ffbuild.identity import variant_name
 from ffbuild.targets import build_requests
-from ffbuild.package import _verify_native_package_abi, package_job
+from ffbuild.package import package_job
+from native_fixture import recipe_fixture
 from ffbuild.planner import plan_builds
 from ffbuild.port import ffmpeg_port_name, generate_port
 from ffbuild.state import PublishedState
@@ -84,79 +85,43 @@ class VersionedPorts(unittest.TestCase):
 
 
 class NativePublication(unittest.TestCase):
-    def test_real_vcpkg_abi_inputs_are_required_at_packaging(self):
+    def test_abi_only_plan_and_package_are_rejected(self):
+        jobs,_=build_requests(version="8.1.3",targets=(Target("ffmpeg[base]","x64-windows",("base",)),))
+        job=jobs[0]
+        job.update(abi_hash="a"*64,id=variant_name(job["version"],0,job["triplet"],
+            job["linkage"],job["license"],abi_hash="a"*64))
         with tempfile.TemporaryDirectory() as tmp:
-            package = Path(tmp)
-            native = 'f' * 64
-            with self.assertRaisesRegex(FileNotFoundError, "ABI inputs missing"):
-                _verify_native_package_abi(package, 'ffmpeg-8-1-3', native)
-            metadata = package / 'share' / 'ffmpeg' / 'vcpkg_abi_info.txt'
-            metadata.parent.mkdir(parents=True)
-            metadata.write_text('the actual ABI inputs', encoding='utf-8')
-            with self.assertRaisesRegex(ValueError, "differs from planned"):
-                _verify_native_package_abi(package, 'ffmpeg', native)
-            import hashlib
-            actual = hashlib.sha256(metadata.read_bytes()).hexdigest()
-            _verify_native_package_abi(package, 'ffmpeg', actual)
+            root=Path(tmp)
+            with self.assertRaises(ValueError):
+                plan_builds({"schema":3,"jobs":[job]},force=True,state=PublishedState(directory=root/"data"))
+            with self.assertRaisesRegex(ValueError,"recipe identity"):
+                package_job(root,job,root/"output")
 
-    def test_packaging_and_data_dedup_use_only_native_abi(self):
-        requests, blocked = build_requests(
-            version='8.1.3',
-            targets=(Target('ffmpeg[base]', 'x64-windows', ('base',)),))
-        self.assertFalse(blocked)
-        job = requests[0]
-        abi = 'a' * 64
-        job['abi_hash'] = abi
-        job['id'] = variant_name(job['version'], 0, job['triplet'],
-                                 job['linkage'], job['license'], abi_hash=abi)
-        scan = {'schema': 3, 'jobs': [job]}
+
+    def test_modern_build_rejects_observed_abi_as_input_and_never_reuses_abi_only_catalog(self):
+        from ffbuild.native_build import load_job
+        from native_fixture import scan_fixture, release_record
+        job=scan_fixture(version="8.1.3",targets=(Target("ffmpeg[base]","x64-windows",("base",)),))["jobs"][0]
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            package = root / 'package'
-            (package / 'bin').mkdir(parents=True)
-            (package / 'lib').mkdir()
-            (package / 'include').mkdir()
-            copyright = package / 'share' / job['port'] / 'copyright'
-            copyright.parent.mkdir(parents=True)
-            copyright.write_text(
-                'GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n',
-                encoding='utf-8')
-            (copyright.parent / 'vcpkg_abi_info.txt').write_text(
-                'native ABI inputs for this simulated built package', encoding='utf-8')
-            import hashlib
-            actual_abi = hashlib.sha256(
-                (copyright.parent / 'vcpkg_abi_info.txt').read_bytes()).hexdigest()
-            job['abi_hash'] = actual_abi
-            job['id'] = variant_name(job['version'], 0, job['triplet'],
-                                     job['linkage'], job['license'], abi_hash=actual_abi)
-            (package / 'bin' / 'ffmpeg.exe').write_bytes(b'program')
-            (package / 'lib' / 'avcodec.lib').write_bytes(b'library')
-            (package / 'include' / 'avcodec.h').write_bytes(b'header')
-            (package / 'CONTROL').write_text(
-                f"Package: {job['port']}\nVersion: {job['version']}\n"
-                f"Port-Version: {0}\n\n" +
-                '\n\n'.join('Feature: ' + f for f in job['features'] + ['core']),
-                encoding='utf-8')
-            (package / 'BUILD_INFO').write_text('LibraryLinkage: dynamic\n',
-                                                 encoding='utf-8')
-            from compliance_fixture import make_compliance_fixture
-            installed, source_tree = make_compliance_fixture(root, job, copyright)
-            metadata = package_job(
-                package, job, root / 'assets',
-                installed_root=installed, source_tree=source_tree)
-            record = yaml.safe_load(metadata.read_text(encoding='utf-8'))
-            self.assertEqual(actual_abi, record['abi_hash'])
-            self.assertNotIn('build_hash', record)
-            self.assertNotIn('feature_hash', record)
-            self.assertEqual(1, len(plan_builds(scan, state=PublishedState(
-                directory=root / 'data'))['jobs']))
-            data_path = register_release(root / 'data', [dict(record, expected_variants=1)])
-            self.assertEqual(record["version"] + ".json", data_path.name)
-            self.assertNotIn("revision", record)
-            self.assertTrue(record["assets"]["binary"]["file"].endswith(
-                "-" + job["release_date"][2:].replace("-", "") + ".zip"))
-            self.assertEqual([], plan_builds(scan, state=PublishedState(
-                directory=root / 'data'))['jobs'])
+            root=Path(tmp)
+            legacy=release_record(job)
+            legacy["abi_hash"]=legacy.pop("recipe_hash")
+            legacy.pop("source_pin")
+            legacy["variant_id"]=variant_name(job["version"],0,job["triplet"],job["linkage"],
+                job["license"],abi_hash=legacy["abi_hash"])
+            register_release(root/"data",[legacy])
+            state=PublishedState(directory=root/"data")
+            self.assertEqual([job],plan_builds({"schema":3,"jobs":[job]},state=state)["jobs"])
+            self.assertEqual(legacy["abi_hash"],state.latest_release(job)["variants"][0]["abi_hash"])
+            for key,value in (("abi_hash","a"*64),("recipe_abi","b"*64),("revision",0)):
+                invalid=dict(job,**{key:value})
+                with self.subTest(field=key):
+                    with self.assertRaisesRegex(ValueError,"not recipe inputs"):
+                        plan_builds({"schema":3,"jobs":[invalid]},state=state,force=True)
+                    with mock.patch.dict(os.environ,{"FFBUILD_JOB":json.dumps(invalid)}):
+                        with self.assertRaisesRegex(ValueError,"not recipe inputs"):
+                            load_job("FFBUILD_JOB")
+            self.assertEqual(job,plan_builds({"schema":3,"jobs":[job]},state=state)["jobs"][0])
 
 
     def test_recipe_packaging_and_data_dedup_ignore_observed_abi(self):
@@ -166,9 +131,7 @@ class NativePublication(unittest.TestCase):
         self.assertFalse(blocked)
         job = requests[0]
         abi = 'a' * 64
-        job['recipe_hash'] = abi
-        job['id'] = variant_name(job['version'], 0, job['triplet'],
-                                 job['linkage'], job['license'], recipe_hash=abi)
+        recipe_fixture(job,abi)
         scan = {'schema': 3, 'jobs': [job]}
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -16,11 +16,16 @@ import yaml
 
 from .versions import ROOT
 from .process import run_bounded, PRIVATE_RUNNER_ENV
-from .native_platform import (VS_PLATFORM as _ARCH, PE_MACHINE,
+from .native_platform import (MSVC_GENERATOR, VS_PLATFORM as _ARCH, PE_MACHINE,
                               NATIVE_RUNTIME_TRIPLETS as _NATIVE_RUNTIME, pe_machine, can_execute)
 
 _CONFIGS = ("Release", "Debug")
 _CONSUMER_MODES = ("CONFIG", "MODULE", "LEGACY", "PKGCONFIG", "COMPONENT")
+_PUBLIC_STAGES = (
+    ("binary", _CONFIGS, ("CONFIG", "MODULE", "LEGACY", "PKGCONFIG"), True),
+    ("overlay", _CONFIGS, _CONSUMER_MODES, False),
+    ("removed", ("Debug",), ("CONFIG", "LEGACY"), True),
+)
 
 
 def _run(args, *, cwd=None, env=None):
@@ -138,6 +143,68 @@ def assert_installed_evidence(results, modules, *, linkage, runtime, modes=None)
             required["reason"] = "host_architecture_incompatible"
         if row != required:
             raise ValueError("Unverified independent SDK consumer case: " + row["id"])
+
+
+def public_case_ids(features, *, linkage):
+    """The public archive contract, derived from the plan, not output inventory."""
+    if linkage not in ("shared", "static"):
+        raise ValueError("Invalid SDK linkage")
+    features = set(features)
+    cases = {"cli.ffmpeg.exe", *("cli." + name + ".exe"
+                                for name in ("ffprobe", "ffplay") if name in features)}
+    if linkage == "shared":
+        modules = expected_modules(features)
+        for stage, configs, modes, full_only in _PUBLIC_STAGES:
+            for cfg in configs:
+                for mode in modes:
+                    for target in tester_targets(modules, mode, full_only=full_only, crt=mode=="CONFIG"):
+                        cases.add(f"{stage}.{mode.lower()}.{cfg.lower()}.{target}")
+    return sorted(cases)
+
+
+def assert_report(record, suite: str, row: dict) -> None:
+    """Verify every required native case against the immutable planned target.
+
+    This verifier also runs on Ubuntu: runtime eligibility is checked from
+    the target and evidence, never by probing the verifier's own machine.
+    """
+    if (not isinstance(record, dict) or set(record) !=
+            {"schema", "suite", "passed", "runtime_skipped", "results"}
+            or record["schema"] != 1 or record["suite"] != suite
+            or record["passed"] is not True or suite not in
+            ("verify-sdk", "verify-installed-sdk")):
+        raise ValueError("Incomplete SDK validation: " + suite)
+    if row["triplet"] not in PE_MACHINE or row["linkage"] not in ("shared", "static"):
+        raise ValueError("Invalid SDK target")
+    modules = expected_modules(row["features"])
+    results = record["results"]
+    expected = (public_case_ids(row["features"], linkage=row["linkage"])
+                if suite == "verify-sdk" else installed_case_ids(modules, linkage=row["linkage"]))
+    if (not isinstance(results, list) or not all(isinstance(r, dict) and
+            isinstance(r.get("id"), str) for r in results) or
+            sorted(r["id"] for r in results) != expected):
+        raise ValueError("Incomplete SDK validation case set: " + suite)
+    if any(r.get("runtime") not in ("passed","skipped") for r in results):
+        raise ValueError("Invalid SDK runtime status")
+    runtimes = {r["runtime"] for r in results}
+    if runtimes not in ({"passed"}, {"skipped"}):
+        raise ValueError("Invalid or inconsistent SDK runtime results")
+    runtime, = runtimes
+    if runtime == "skipped" and row["triplet"] in _NATIVE_RUNTIME:
+        raise ValueError("Required native SDK runtime was skipped")
+    skipped = len(results) if runtime == "skipped" else 0
+    if type(record["runtime_skipped"]) is not int or record["runtime_skipped"] != skipped:
+        raise ValueError("Incorrect SDK runtime skip count")
+    for result in results:
+        required = {"id": result["id"], "runtime": runtime}
+        if result["id"].startswith("cli."):
+            required["binary_inspection"] = "passed"
+        else:
+            required.update(configure="passed", compile_link="passed")
+        if runtime == "skipped":
+            required["reason"] = "host_architecture_incompatible"
+        if result != required:
+            raise ValueError("Unverified SDK case: " + result["id"])
 
 
 def _assert_selection(build: Path, config: str, selected: Path, *, modules=None, linkage="shared"):
@@ -327,6 +394,8 @@ def _assert_windows_sdk(build: Path, sdk: str, targets: set[str]) -> None:
 def _consumer_binaries(build: Path, cfg: str, expected: set[str], *, env):
     output = build / cfg
     _remove_tree(output)
+    if output.exists():
+        raise ValueError("Cannot verify fresh consumer output after failed cleanup")
     # Let the native build tool schedule every target. Do not impose a
     # compiler worker count or an execution deadline.
     _run(["cmake", "--build", build, "--config", cfg, "--clean-first",
@@ -446,7 +515,7 @@ def _consumer_suite(prefix, root, *, triplet, generator, modules, linkage,
 
 
 def validate_installed(prefix: Path, *, triplet: str, linkage: str, features=(),
-                       generator="Visual Studio 17 2022", pkgconf: Path,
+                       generator=MSVC_GENERATOR, pkgconf: Path,
                        modes=None):
     """Test an actual full vcpkg installation from outside its toolchain."""
     if os.name != "nt" or triplet not in _ARCH or linkage not in ("static", "shared"):
@@ -469,7 +538,7 @@ def validate_installed(prefix: Path, *, triplet: str, linkage: str, features=(),
 
 
 def validate_archives(binary: Path, debug: Path | None, *, triplet: str,
-                      generator: str = "Visual Studio 17 2022", pkgconf: Path | None = None,
+                      generator: str = MSVC_GENERATOR, pkgconf: Path | None = None,
                       features=()):
     """Compile/link the extracted SDK; run only on a compatible Windows host."""
     if os.name != "nt" or triplet not in _ARCH:
@@ -510,35 +579,36 @@ def validate_archives(binary: Path, debug: Path | None, *, triplet: str,
         if not pkgconf:
             raise ValueError("Public shared SDK acceptance requires native pkgconf")
         _verify_pkgconfig(pkgconf, prefix, prefix)
-        # All interfaces tested with Binary alone; keep the complete
-        # per-module matrix for the overlay stage, and CRT coverage in both.
-        results += _consumer_suite(prefix, build, triplet=triplet, generator=generator,
-                                   modules=modules, linkage="shared", pkgconf=pkgconf,
-                                   stage="binary", configs=_CONFIGS, native=False,
-                                   selected=dict.fromkeys(_CONFIGS, prefix), full_only=True, crt=True,
-                                   modes=("CONFIG", "MODULE", "LEGACY", "PKGCONFIG"), execute=execute)
-        _extract(debug, prefix, omit_symbols=True)
-        if _sdk_modules(prefix / "debug", required=features) != modules:
-            raise ValueError("Public Debug module inventory differs from Binary")
-        _verify_pkgconfig(pkgconf, prefix, prefix / "debug")
-        results += _consumer_suite(prefix, build, triplet=triplet, generator=generator,
-                                   modules=modules, linkage="shared", pkgconf=pkgconf,
-                                   stage="overlay", configs=_CONFIGS, native=False,
-                                   selected={"Release": prefix, "Debug": prefix / "debug"}, crt=True, execute=execute)
-        shutil.rmtree(prefix / "debug")
-        results += _consumer_suite(prefix, build, triplet=triplet, generator=generator,
-                                   modules=modules, linkage="shared", pkgconf=pkgconf,
-                                   stage="removed", configs=("Debug",), native=False,
-                                   selected={"Debug": prefix}, modes=("CONFIG", "LEGACY"), full_only=True, crt=True,
-                                   execute=execute)
+        for stage, configs, modes, full_only in _PUBLIC_STAGES:
+            selected = dict.fromkeys(configs, prefix)
+            if stage == "overlay":
+                _extract(debug, prefix, omit_symbols=True)
+                if _sdk_modules(prefix / "debug", required=features) != modules:
+                    raise ValueError("Public Debug module inventory differs from Binary")
+                _verify_pkgconfig(pkgconf, prefix, prefix / "debug")
+                selected["Debug"] = prefix / "debug"
+            elif stage == "removed":
+                shutil.rmtree(prefix / "debug")
+            results += _consumer_suite(
+                prefix, build / stage, triplet=triplet, generator=generator,
+                modules=modules, linkage="shared", pkgconf=pkgconf, stage=stage,
+                configs=configs, native=False, selected=selected, full_only=full_only,
+                crt=True, modes=modes, execute=execute)
         return results
 
 
-def validate_directory(directory: Path, *, generator: str = "Visual Studio 17 2022", pkgconf: Path | None = None):
+def validate_directory(directory: Path, *, generator: str = MSVC_GENERATOR,
+                       pkgconf: Path | None = None, expected_job: dict | None = None):
     records = sorted(directory.glob("*.var.yaml"))
     if len(records) != 1:
         raise ValueError("SDK validation requires exactly one Worker distribution")
     row = yaml.safe_load(records[0].read_text(encoding="utf-8"))
+    if expected_job is not None:
+        from .identity import require_planned_metadata, require_archive_names
+        if records[0].name != expected_job["id"]+".var.yaml":
+            raise ValueError("SDK distribution metadata differs from planned target")
+        require_planned_metadata(row,expected_job)
+        require_archive_names(row)
     assets = row["assets"]
     binary = directory / assets["binary"]["file"]
     debug = directory / assets["debug"]["file"] if row["linkage"] == "shared" else None

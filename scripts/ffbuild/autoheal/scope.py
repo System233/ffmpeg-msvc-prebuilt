@@ -6,7 +6,7 @@ from pathlib import Path
 
 import yaml as pyyaml
 
-from .models import version_name
+from ..identity import version_name, commit_sha, UPSTREAM_REPOSITORY
 
 
 def _patch_list(document: object) -> set[str]:
@@ -49,7 +49,7 @@ def _tree(root: Path, revision: str, dest: Path) -> None:
 def version_recipe_changed(target: str, base: str, head: str, root: Path) -> bool:
     """Compare resolved version declarations and the bytes of their referenced patches."""
     import tempfile
-    from .models import commit_sha
+    from ..identity import commit_sha
     from ..spec import read_spec
     target = version_name(target)
     base, head = commit_sha(base), commit_sha(head)
@@ -127,7 +127,7 @@ def _rules(authorized: dict[str, bool], changed: list[tuple[str, str]], before: 
         cfg, _ = read_spec(target,directory=after/"ffmpeg")
         if target != "master":
             source = cfg.get("source",{})
-            if (source.get("method") != "git" or source.get("repo") != "ffmpeg/ffmpeg"
+            if (source.get("method") != "git" or source.get("repo") != UPSTREAM_REPOSITORY
                     or source.get("ref") not in ("n${VERSION}", "n"+target)
                     or not re.fullmatch("[0-9a-f]{128}",str(source.get("sha512","")))):
                 raise ValueError("Target must retain a pinned upstream FFmpeg stable source")
@@ -167,9 +167,21 @@ def _regular_git_modes(root: Path, *args: str) -> None:
             raise ValueError("Only non-executable regular files may be changed")
 
 
+def verify_pr_merge(root: Path, base: str, head: str, merge: str,
+                    authorized: dict[str,bool]) -> list[str]:
+    base,head,merge = map(commit_sha,(base,head,merge))
+    parents = _git(root,"rev-list","--parents","-n","1",merge).decode().split()
+    if parents != [merge,base,head]:
+        raise ValueError("PR merge commit does not match the recorded base and head")
+    if _git(root,"merge-tree","--write-tree",base,head).strip() != _git(root,"rev-parse",merge+"^{tree}").strip():
+        raise ValueError("PR merge tree does not match the recorded base and head")
+    check_pr(authorized,base,head,root)
+    return check_pr(authorized,base,merge,root)
+
+
 def check_pr(authorized: dict[str,bool], base: str, head: str, root: Path) -> list[str]:
     import tempfile
-    from .models import commit_sha
+    from ..identity import commit_sha
     base, head = commit_sha(base), commit_sha(head)
     merge_base = _git(root, "merge-base", base, head).decode().strip()
     delta = _delta(root, merge_base, head)
@@ -185,7 +197,7 @@ def check_worktree(authorized: dict[str,bool], base: str, root: Path, *,
                    allow_empty: bool = False) -> list[str]:
     """Check current candidate, including uncommitted and newly created files."""
     import tempfile
-    from .models import commit_sha
+    from ..identity import commit_sha
     base = commit_sha(base)
     delta = dict((path, status) for status, path in _delta(root, base))
     staged = _delta(root, "--cached", base)
@@ -228,7 +240,7 @@ def check_series(base: str, head: str, authorized: dict[str, bool], root: Path) 
     """
     import hashlib
     import tempfile
-    from .models import commit_sha
+    from ..identity import commit_sha
     from ..spec import read_spec, load_recipe, validate_repair_declaration
     from .audit import check_source_patches
 

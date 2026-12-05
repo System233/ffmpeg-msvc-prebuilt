@@ -16,6 +16,7 @@ import shutil
 from pathlib import Path
 
 from .spec import FeatureSet, _items, read_spec, resolve_features
+from .identity import UPSTREAM_REPOSITORY, RELEASE_VERSION
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,7 +25,7 @@ def ffmpeg_port_name(version: str) -> str:
     """Unique generated directory name, NOT a vcpkg package identity."""
     if version == "master":
         return "ffmpeg-master"
-    if not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", version):
+    if not RELEASE_VERSION.fullmatch(version):
         raise ValueError(f"Invalid FFmpeg version for vcpkg Port: {version!r}")
     return "ffmpeg-" + version.replace(".", "-")
 
@@ -61,7 +62,7 @@ def manifest_for(config: dict, spec: FeatureSet, version: str,
             node["dependencies"] = external
         output[name] = node
     return {
-        "name": package_name, "version": version,
+        "name": package_name, ("version-string" if version == "master" else "version"): version,
         "description": f"FFmpeg {version} build for MSVC",
         "homepage": "https://ffmpeg.org", "license": None,
         "dependencies": list(spec.host_packages),
@@ -116,24 +117,27 @@ def generate_port(config_name: str, *, destination: Path, ref: str = "",
                   source_root: Path = ROOT) -> Path:
     """Compile recipe data; always load the build engine from the trusted root."""
     config, _ = read_spec(config_name, directory=source_root / "ffmpeg")
+    from .master import recipe_snapshot
+    recipe_only = (config_name == "master" and
+                   dict(ref=source_version, commit=ref, sha512=sha512) == recipe_snapshot())
     if config_name == "master":
-        if not (source_version and re.fullmatch(r"n?\d+\.\d+[A-Za-z0-9.+-]*", source_version)):
-            raise ValueError("Master requires an upstream describe version")
-        version = source_version.removeprefix("n")
+        if not recipe_only and (not source_version or
+                not re.fullmatch(r"n?\d+\.\d+[A-Za-z0-9.+-]*", source_version)):
+            raise ValueError("Master requires an upstream describe version or the symbolic recipe placeholder")
+        version = "master" if recipe_only else source_version.removeprefix("n")
         if not re.fullmatch(r"[0-9a-f]{40}", ref):
             raise ValueError("Master must be pinned to a full 40-digit commit")
     else:
         version = config_name
     source = config.get("source", {})
+    if source.get("repo", UPSTREAM_REPOSITORY) != UPSTREAM_REPOSITORY:
+        raise ValueError("FFmpeg source repository differs from the build engine")
     source_ref = ref or str(source.get("ref", f"n{version}")).replace("${VERSION}", version)
     checksum = sha512 or source.get("sha512", "")
     if not re.fullmatch(r"[0-9a-f]{128}", checksum):
         raise ValueError(f"FFmpeg {config_name} requires a SHA512 source checksum")
-    recipe_only = config_name == "master" and (source_ref == "0" * 40 or checksum == "0" * 128)
-    if recipe_only:
-        from .master import recipe_snapshot
-        if dict(ref=source_version, commit=source_ref, sha512=checksum) != recipe_snapshot():
-            raise ValueError("Invalid Master recipe-only source identity")
+    if config_name == "master" and not recipe_only and (source_ref == "0" * 40 or checksum == "0" * 128):
+        raise ValueError("Invalid Master recipe-only source identity")
     features = resolve_features(config, config_name if config_name != "master" else version.split("-", 1)[0])
     port_name = ffmpeg_port_name(config_name)
     manifest = manifest_for(config, features, version, "ffmpeg")
@@ -200,6 +204,16 @@ def generate_port(config_name: str, *, destination: Path, ref: str = "",
     options = []
     if recipe_only:
         options.append('message(FATAL_ERROR "Recipe-only Master Port: use a real source snapshot for compilation")')
+        # The placeholder's open-ended Feature graph is suitable for offline
+        # dependency planning, but actual pinned snapshots can select a
+        # different graph. Preserve every conditional declaration so edits
+        # to version bounds or currently excluded Features change the recipe.
+        conditional = {name: info for name, info in config.get("features", {}).items()
+                       if isinstance(info, dict) and info.get("version")}
+        options.append("# Version-conditioned feature policy: " + json.dumps(
+            {"features": conditional, "define": config.get("define", {}),
+             "dep_overrides": config.get("dep_overrides", {})},
+            sort_keys=True, ensure_ascii=True, separators=(",", ":")))
     options.extend([f"set(FFMPEG_VERSION {_cmake(version)})",
                     f"set(FFMPEG_SHA512 {_cmake(checksum)})"])
     for key, value in (("FFMPEG_BASE_OPTIONS", build.get("base_options")),

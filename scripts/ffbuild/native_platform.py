@@ -6,6 +6,8 @@ import os
 import struct
 from pathlib import Path
 
+MSVC_GENERATOR = "Visual Studio 17 2022"
+
 PE_MACHINE = {"x86-windows": 0x14c, "x64-windows": 0x8664,
             "arm-windows": 0x1c4, "arm64-windows": 0xaa64}
 NATIVE_RUNTIME_TRIPLETS = frozenset(("x64-windows", "x86-windows"))

@@ -1,7 +1,6 @@
 """Reuse completed workers from trusted production and scoped PR runs."""
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 from collections import Counter
@@ -9,25 +8,18 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .acceptance import artifact_identity, target_identity, verify_payload
-from .autoheal import github
-from .autoheal.models import commit_sha
-from .planner import require_coverage
+from .acceptance import artifact_identity, target_identity, WorkerEvidence
+from . import github
+from .identity import commit_sha
+from .planner import require_coverage, plan_file, read_version_plan
 from . import run_artifacts
 from .run_artifacts import worker_evidence
-
-
-WORKFLOWS = {
-    ".github/workflows/build-all.yml": {"push", "workflow_dispatch"},
-    ".github/workflows/build-release.yml": {"workflow_dispatch"},
-    ".github/workflows/build-master.yml": {"schedule", "workflow_dispatch"},
-}
 
 
 def trusted_main_run(run: dict, *, allow_active: bool = False) -> bool:
     repo = github.repository().lower()
     if ((run.get("status") != "completed" and not allow_active) or run.get("head_branch") != "main" or
-            run.get("event") not in WORKFLOWS.get(run.get("path"), ()) or
+            not github.production_workflow(run) or
             (run.get("repository") or {}).get("full_name", "").lower() != repo or
             (run.get("head_repository") or {}).get("full_name", "").lower() != repo):
         return False
@@ -47,7 +39,7 @@ def trusted_pr_run(run: dict, *, pr_number: int | None = None,
     """
     from .release_trigger import automatic_pr
     repo = github.repository().lower()
-    if (run.get("path") != ".github/workflows/validate.yml"
+    if (run.get("path") != github.VALIDATE_WORKFLOW
             or run.get("event") != "pull_request"
             or (not allow_active and run.get("status") != "completed")
             or (run.get("repository") or {}).get("full_name", "").lower() != repo
@@ -75,7 +67,7 @@ def ancestor(base: str, head: str) -> bool:
 
 def pr_plan_commit(run: dict, authority: tuple[dict, dict[str,bool]], request: dict) -> str:
     """Verify the actual GitHub merge tree and scope before trusting any record."""
-    from .autoheal.scope import check_pr
+    from .autoheal.scope import verify_pr_merge
     pr, authorized = authority
     head = commit_sha(run["head_sha"])
     base = commit_sha(request["pr_base"])
@@ -92,39 +84,9 @@ def pr_plan_commit(run: dict, authority: tuple[dict, dict[str,bool]], request: d
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     if not ancestor(base, "origin/main"):
         raise ValueError("PR base is not trusted main history")
-    parents = subprocess.check_output(["git", "rev-list", "--parents", "-n", "1", merge],
-                                      text=True).split()
-    if parents != [merge, base, head]:
-        raise ValueError("PR merge commit does not match the recorded base and head")
-    from .autoheal.series import git
-    root = Path.cwd()
-    if git(root,"merge-tree","--write-tree",base,head) != git(root,"rev-parse",merge+"^{tree}"):
-        raise ValueError("PR merge tree does not match the recorded base and head")
-    check_pr(authorized, base, head, Path.cwd())
-    check_pr(authorized, base, merge, Path.cwd())
+    verify_pr_merge(Path.cwd(),base,head,merge,authorized)
     return merge
 
-
-
-def _latest_executions(history: list, variants: set[str], generations: dict) -> dict:
-    """Associate actual worker executions with the Plan that governed them."""
-    latest = {}
-    generation = None
-    for number, _, jobs in history:
-        if number in generations:
-            generation = number
-        seen = set()
-        for job in jobs:
-            name = job.get("name", "").split(" / ")[-1]
-            if not name.startswith("ffbuild-") or name[8:] not in variants:
-                continue
-            variant = name[8:]
-            if variant in seen:
-                raise ValueError("Ambiguous matrix worker job")
-            seen.add(variant)
-            if job.get("conclusion") != "skipped":
-                latest[variant] = (generation, number, job)
-    return latest
 
 
 def load_run(run: dict, wanted: dict[str, dict], *, pr_number: int | None = None,
@@ -157,7 +119,7 @@ def load_run(run: dict, wanted: dict[str, dict], *, pr_number: int | None = None
         return {}
     history = list(run_artifacts.attempts(run_id,current))
     generations = run_artifacts.plan_generations(history, listing)
-    executions = _latest_executions(history, variants, generations)
+    executions = run_artifacts.effective_workers(history, variants, generations)
     result = {}
     for generation, artifact in reversed(list(generations.items())):
         if artifact is None:
@@ -171,14 +133,12 @@ def load_run(run: dict, wanted: dict[str, dict], *, pr_number: int | None = None
             directory = Path(temp)
             github.download_artifact(run_id,artifact["name"],directory)
             for version in sorted({row["yaml"] for row in wanted.values() if row["id"] in workers}):
-                path = directory/"versions"/version/"ffbuild-plan.json"
-                if not path.is_file() or path.is_symlink() or path.stat().st_size > 8_000_000:
+                path = plan_file(directory,version)
+                try:
+                    plan = read_version_plan(directory, version, generation)
+                except (ValueError, KeyError, TypeError, OSError):
                     continue
-                plan = json.loads(path.read_text(encoding="utf-8"))
-                request = plan.get("request") or {}
-                if (plan.get("schema") != 3 or "required" not in plan or plan.get("blocked") or
-                        request.get("yaml") != version or request.get("plan_attempt") != generation):
-                    continue
+                request = plan["request"]
                 if main:
                     if request.get("production") is not True or request.get("repository_commit") != run["head_sha"]:
                         continue
@@ -187,7 +147,6 @@ def load_run(run: dict, wanted: dict[str, dict], *, pr_number: int | None = None
                     if version not in authority[1]:
                         continue
                     source_commit = pr_plan_commit(run, authority, request)
-                require_coverage(plan)
                 for row in plan["jobs"]:
                     if row.get("yaml") != version or "source_pin" not in row or row["id"] not in workers:
                         continue
@@ -197,15 +156,10 @@ def load_run(run: dict, wanted: dict[str, dict], *, pr_number: int | None = None
                     if row["release_date"] > wanted[identity]["release_date"]:
                         continue
                     attempt, job = workers[row["id"]]
-                    name = f"{row['id']}-a{attempt}"
-                    distribution = [a for a in listing if a.get("name") == name and not a.get("expired")]
-                    if (len(distribution) != 1 or not job.get("started_at") or
-                            distribution[0].get("created_at","") < job["started_at"]):
-                        continue
                     try:
                         record = worker_evidence(run_id,row,plan_file_path=path,
                             plan_attempt=generation,attempt=attempt,repository_commit=source_commit,
-                            job=job,distribution=distribution[0],artifacts=listing)
+                            job=job,artifacts=listing)
                     except (ValueError, OSError, RuntimeError, KeyError):
                         continue
                     result[identity] = {"plan_artifact":binding,"record":record,
@@ -214,7 +168,7 @@ def load_run(run: dict, wanted: dict[str, dict], *, pr_number: int | None = None
 
 
 def discover(rows: list[dict], *, current_run: int, pr_number: int | None = None,
-             current_attempt: int = 1, same_run_only: bool = False) -> dict:
+             current_attempt: int = 1, same_run_only: bool = False) -> dict[str, WorkerEvidence]:
     wanted = {target_identity(row):row for row in rows}
     if not wanted:
         return {}
@@ -243,12 +197,11 @@ def discover(rows: list[dict], *, current_run: int, pr_number: int | None = None
     since = (datetime.now(timezone.utc)-timedelta(days=7)).date().isoformat()
     # Scope the bounded listing to relevant workflows. Unrelated Pages,
     # retention and repair runs must not consume the evidence-search budget.
-    from .autoheal.collect import _runs, VALIDATE
     runs = []
-    for workflow in (*WORKFLOWS,VALIDATE):
+    for workflow in (*github.PRODUCTION_WORKFLOWS,github.VALIDATE_WORKFLOW):
         try:
-            runs.extend(_runs(workflow,status="completed",created=">="+since,
-                              **({"branch":"main"} if workflow in WORKFLOWS else {})))
+            runs.extend(github.workflow_runs(workflow,status="completed",created=">="+since,
+                              **({"branch":"main"} if workflow in github.PRODUCTION_WORKFLOWS else {})))
         except (ValueError, KeyError, RuntimeError, OSError) as exc:
             print(f"Warning: prior worker discovery unavailable: {exc}",flush=True)
     for run in sorted(runs,key=lambda r:(r.get("created_at",""),int(r["id"])),reverse=True):
@@ -302,23 +255,7 @@ def verify_reuse(entries: list[dict], *, pr_number: int | None = None) -> None:
 
 def recover(entries: list[dict], dest: Path) -> None:
     """Recheck remote evidence before downloading/promoting any large payload."""
-    import shutil
     verify_reuse(entries)
-    groups = {}
     for entry in entries:
         if "worker" in entry:
-            groups.setdefault(entry["worker"]["record"]["run_id"],[]).append(entry)
-    for run_id, group in groups.items():
-        for entry in group:
-            row, source = entry["job"], entry["worker"]
-            record = source["record"]
-            name = f"{row['id']}-a{record['attempt']}"
-            with TemporaryDirectory(prefix="ffbuild-reused-worker-") as tmp:
-                folder = Path(tmp)
-                github.download_artifact(run_id,name,folder)
-                verify_payload(record,folder)
-                for path in folder.iterdir():
-                    target = dest/path.name
-                    if target.exists():
-                        raise ValueError("Overlapping promoted worker assets")
-                    shutil.move(str(path),str(target))
+            run_artifacts.download_verified_payload(entry["worker"]["record"],dest)

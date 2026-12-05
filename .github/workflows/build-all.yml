@@ -13,52 +13,10 @@ permissions:
   actions: read
   pull-requests: read
 jobs:
-  plan:
-    if: github.event_name == 'push' || github.ref_type == 'branch'
-    runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
-      seeds: ${{ steps.plan.outputs.seeds }}
-      download_key: ${{ steps.plan.outputs.download_key }}
-      download_prefix: ${{ steps.plan.outputs.download_prefix }}
-      parallel: ${{ steps.plan.outputs.parallel }}
-      attempt: ${{ steps.plan.outputs.attempt }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: ./.github/actions/build-plan
-        id: plan
-        env:
-          GH_TOKEN: ${{ github.token }}
-          AUTOMATIC: ${{ github.ref == 'refs/heads/main' && github.sha || '' }}
-          VALIDATION_ONLY: ${{ github.ref != 'refs/heads/main' }}
-          SKIP_PUBLISH: ${{ github.ref != 'refs/heads/main' }}
-  seed:
-    needs: plan
-    if: needs.plan.outputs.seeds != '[]'
-    uses: ./.github/workflows/seed-setup.yml
-    with:
-      seeds: ${{ needs.plan.outputs.seeds }}
-      plan_attempt: ${{ needs.plan.outputs.attempt }}
-      download_key: ${{ needs.plan.outputs.download_key }}
-      download_prefix: ${{ needs.plan.outputs.download_prefix }}
   build:
-    name: build-${{ matrix.version }}
-    needs: [plan, seed]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' }}
-    strategy:
-      fail-fast: false
-      max-parallel: ${{ fromJSON(needs.plan.outputs.parallel) }}
-      matrix:
-        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    uses: ./.github/workflows/build-version.yml
+    if: github.event_name == 'push' || github.ref_type == 'branch'
+    uses: ./.github/workflows/build-release.yml
     with:
-      yaml: ${{ matrix.version }}
-      planned: ${{ toJSON(matrix) }}
-      plan_attempt: ${{ needs.plan.outputs.attempt }}
-      download_key: ${{ needs.plan.outputs.download_key }}
       dry_run: ${{ github.ref != 'refs/heads/main' }}
       skip_publish: ${{ github.ref != 'refs/heads/main' }}
     secrets: inherit

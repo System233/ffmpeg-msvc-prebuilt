@@ -9,6 +9,7 @@ import subprocess
 import tarfile
 from itertools import islice
 from pathlib import Path
+from ..identity import file_sha256, UPSTREAM_REPOSITORY, UPSTREAM_URL
 from tempfile import TemporaryDirectory
 from . import projection, series
 from urllib.request import Request, build_opener, HTTPRedirectHandler, urlopen
@@ -125,7 +126,7 @@ class Context:
             sha = hashlib.sha512()
             size = 0
             # Fixed public upstream URL; no credential is attached. No archive extraction.
-            with urlopen("https://github.com/ffmpeg/ffmpeg/archive/" + ref + ".tar.gz", timeout=60) as response, archive.open("wb") as dest:
+            with urlopen(UPSTREAM_URL + "/archive/" + ref + ".tar.gz", timeout=60) as response, archive.open("wb") as dest:
                 while chunk := response.read(1024 * 1024):
                     size += len(chunk)
                     if size > 100 * 1024 * 1024:
@@ -333,7 +334,7 @@ def _review_group(root: Path, workspace: dict, delivery: dict, report: dict, tex
                 source={"ref":pin.get("ref") or original["source"]["ref"].replace(chr(36)+"{VERSION}",v),
                         "sha512":pin.get("sha512") or original["source"]["sha512"]}
                 for failed in (target["diagnostics"] if target else []):
-                    expected={"repository":"ffmpeg/ffmpeg",**source}
+                    expected={"repository":UPSTREAM_REPOSITORY,**source}
                     if failed["row"]["source_pin"]!=expected:
                         raise ValueError("Collected source pin differs from actual audited baseline")
                 patch=delta(root,entry["parent"],entry["commit"])
@@ -380,7 +381,7 @@ def _approved(delivery: dict, reviews: list[dict]) -> bool:
 
 def _binding(workspace: dict, manifest: dict, directory: Path) -> dict:
     return {"main":workspace["main"],"collection_sha256":workspace["collection_sha256"],
-            "series":manifest,"repair_sha256":series.file_digest(directory/"repair.json",series.MAX_REPAIR),
+            "series":manifest,"repair_sha256":file_sha256(directory/"repair.json",series.MAX_REPAIR),
             "source_snapshots":{v:t["source_snapshot"] for v,t in workspace["targets"].items()}}
 
 
@@ -464,7 +465,7 @@ def verify(root: Path, workspace: dict, candidate: Path, output: Path, *, repo: 
            expected_digest: str) -> dict:
     """Gate before remote write credentials; rederive every approved Git head."""
     file=output/"audit.json"
-    if series.file_digest(file,MAX_RECORD)!=expected_digest:
+    if file_sha256(file,MAX_RECORD)!=expected_digest:
         raise ValueError("Audit artifact differs from trusted producer digest")
     record=json.loads(bounded(file,MAX_RECORD))
     manifest,_=series.replay_repair(root,workspace,candidate)

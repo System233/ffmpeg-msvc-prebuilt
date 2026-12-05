@@ -22,6 +22,7 @@ from ffbuild.publication import publish, _release_assets, _release_api
 from ffbuild.state import PublishedState
 from ffbuild import catalog
 from ffbuild.catalog import register_release
+from native_fixture import recipe_fixture
 
 
 def make_variant(root, date, triplet, linkage, abi_input, *, version="9.1", channel="release"):
@@ -31,11 +32,11 @@ def make_variant(root, date, triplet, linkage, abi_input, *, version="9.1", chan
         "version": version, "release_date": date, "triplet": triplet,
         "port": "ffmpeg", "package": "ffmpeg[base]",
         "features": ["base"], "license": "lgpl", "linkage": linkage,
-        "abi_hash": hashlib.sha256(abi_input).hexdigest(), "expected_variants": 2,
+        "expected_variants": 2,
     }
     if channel == "master":
         job.update(source_ref="a" * 40, ref="n" + version, sha512="b" * 128)
-    job["id"] = variant_name(version, 0, triplet, linkage, "lgpl", abi_hash=job["abi_hash"])
+    recipe_fixture(job,hashlib.sha256(abi_input).hexdigest())
     package = root / "package"
     copyright = package / "share/ffmpeg/copyright"
     copyright.parent.mkdir(parents=True)
@@ -62,8 +63,7 @@ class DatedPublication(unittest.TestCase):
             root = Path(tmp)
             variant = make_variant(root/"build","2026-12-03","x64-windows","static",b"fixture")
             job = variant[0]
-            job.pop("abi_hash")
-            job.update(recipe_hash="a"*64,validation_hash="b"*64,
+            job.update(recipe_hash="a"*64,
                        source_pin={"repository":"ffmpeg/ffmpeg","ref":"n9.1","sha512":_source_provenance(job)["source_sha512"]},
                        expected_variants=1)
             job["id"] = variant_name(job["version"],0,job["triplet"],job["linkage"],job["license"],
@@ -126,10 +126,9 @@ class DatedPublication(unittest.TestCase):
             self.assertEqual(16, len(rows))
             self.assertFalse(blocked)
             for i,row in enumerate(rows):
-                row["abi_hash"] = hashlib.sha256(str(i).encode()).hexdigest()
-                row["id"] = variant_name("9.1",0,row["triplet"],row["linkage"],row["license"],abi_hash=row["abi_hash"])
+                recipe_fixture(row,hashlib.sha256(str(i).encode()).hexdigest())
                 record = dict(row, variant_id=row["id"], channel="release", package_format=1,
-                              package_spec=row["package"])
+                              arch=row["triplet"].split("-")[0],package_spec=row["package"])
                 record["assets"] = {}
                 for kind in (("binary","debug") if row["linkage"]=="shared" else ("binary",)):
                     name = archive_name(record,kind=kind)
@@ -138,11 +137,11 @@ class DatedPublication(unittest.TestCase):
                     record["assets"][kind] = {"file":name,"size":len(payload),"digest":"sha256:"+hashlib.sha256(payload).hexdigest()}
                 (out/(row["id"]+".var.yaml")).write_text(yaml.safe_dump(record),encoding="utf-8")
             plan = root/"plan.json"
-            plan.write_text(json.dumps({"schema":3,"jobs":rows,"reuse":[],"request":request}),encoding="utf-8")
+            plan.write_text(json.dumps({"schema":3,"required":rows,"jobs":rows,"reuse":[],"request":request}),encoding="utf-8")
             env = {"FFBUILD_PUBLISH":"true","FFBUILD_PUBLISH_VERSION":"9.1",
                    "FFBUILD_PUBLISH_DATE":day,"GITHUB_REF":"refs/heads/main",
                    "GITHUB_EVENT_NAME":event_name,"GITHUB_WORKFLOW":workflow,"GITHUB_SHA":commit,
-                   "FFBUILD_AUTOMATIC":commit if workflow == "Build All" else "",
+                   "GITHUB_WORKFLOW_REF":"test/repo/.github/workflows/"+workflow.lower().replace(" ","-")+".yml@refs/heads/main",
                    "GH_TOKEN":"mock","GITHUB_REPOSITORY":"test/repo"}
             actions=[]
             def verified(*args,**kwargs):
@@ -180,13 +179,13 @@ class DatedPublication(unittest.TestCase):
                 if workflow == "Build All":
                     if event_name == "push":
                         for change in (
-                            {"GITHUB_WORKFLOW":"Build Release"},
-                            {"FFBUILD_AUTOMATIC":""},
-                            {"FFBUILD_AUTOMATIC":"b"*40},
+                            {"GITHUB_WORKFLOW_REF":"test/repo/.github/workflows/build-release.yml@refs/heads/main"},
+                            {"GITHUB_WORKFLOW_REF":""},
+                            {"GITHUB_WORKFLOW_REF":"foreign/repo/.github/workflows/build-all.yml@refs/heads/main"},
                             {"GITHUB_REF":"refs/heads/feature"},
                             {"GITHUB_REF":"refs/tags/ffmpeg-9.1"},
                             {"GITHUB_EVENT_NAME":"pull_request"},
-                            {"GITHUB_SHA":"b"*40,"FFBUILD_AUTOMATIC":"b"*40},
+                            {"GITHUB_SHA":"b"*40},
                         ):
                             with self.subTest(change=change), patch.dict(os.environ,change):
                                 with self.assertRaisesRegex(ValueError,"Publication differs"):
@@ -208,7 +207,7 @@ class DatedPublication(unittest.TestCase):
                 with patch.object(release_trigger,"automatic_publication_allowed",return_value=True) as allowed:
                     self.assertEqual(["ffmpeg-9.1-261125R2"],
                         publish(artifacts_dir=out,data_dir=data,expected_plan=plan))
-                    allowed.assert_called_once_with("9.1",env["FFBUILD_AUTOMATIC"])
+                    allowed.assert_called_once_with("9.1",commit if workflow == "Build All" else "")
                 upload.assert_called_once()
                 push_data.assert_called_once()
                 create.assert_called_once()
@@ -681,32 +680,32 @@ class DatedPublication(unittest.TestCase):
             root = Path(tmp)
             master = make_variant(root / "master", "2026-11-25", "x64-windows", "static",
                                   b"master", version="9.1", channel="master")
-            master[0]["recipe_abi"] = "d"*64
+            recipe_fixture(master[0],"d"*64)
             output = root / "assets"
             record = package_variant(master, output)
-            self.assertEqual("d"*64,record["recipe_abi"])
+            self.assertEqual("d"*64,record["recipe_hash"])
             self.assertFalse(record["lts"])
             self.assertEqual("a" * 40, record["source_commit"])
             self.assertEqual("ffmpeg-master-261125", record_release_tag(record))
             self.assertEqual(["ffmpeg-master-261125"], publish(
                 artifacts_dir=output, data_dir=root / "unused", dry_run=True))
             plan=root/"plan.json"
-            plan.write_text(json.dumps({"schema":3,"jobs":[master[0]],"reuse":[]}),encoding="utf-8")
+            plan.write_text(json.dumps({"schema":3,"required":[master[0]],"jobs":[master[0]],"reuse":[]}),encoding="utf-8")
             self.assertEqual(["ffmpeg-master-261125"],publish(
                 artifacts_dir=output,data_dir=root/"unused",expected_plan=plan,dry_run=True))
-            master[0]["recipe_abi"]="e"*64
-            plan.write_text(json.dumps({"schema":3,"jobs":[master[0]],"reuse":[]}),encoding="utf-8")
-            with self.assertRaisesRegex(ValueError,"Master recipe ABI"):
+            master[0]["recipe_hash"]="e"*64
+            plan.write_text(json.dumps({"schema":3,"required":[master[0]],"jobs":[master[0]],"reuse":[]}),encoding="utf-8")
+            with self.assertRaisesRegex(ValueError,"recipe_hash"):
                 publish(artifacts_dir=output,data_dir=root/"unused",expected_plan=plan,dry_run=True)
             data=root/"data"
             catalog.register_release(data,[dict(record,expected_variants=1)])
             state=PublishedState(directory=data)
             newer=dict(master[0],release_date="2026-11-26",expected_variants=1)
-            reused=plan_builds({"schema":3,"jobs":[newer]},state=state)
-            self.assertEqual([],reused["jobs"])
-            self.assertTrue(reused["publication_required"])
-            self.assertEqual("e"*64,reused["reuse"][0]["job"]["recipe_abi"])
-            self.assertEqual("d"*64,reused["reuse"][0]["record"]["recipe_abi"])
+            recipe_fixture(newer,"e"*64)
+            changed=plan_builds({"schema":3,"jobs":[newer]},state=state)
+            self.assertEqual([newer],changed["jobs"])
+            self.assertTrue(changed["publication_required"])
+            self.assertEqual([],changed["reuse"])
             path = output / record["assets"]["binary"]["file"]
             with zipfile.ZipFile(output / audit_name(record)) as archive:
                 self.assertEqual("a" * 40, json.loads(
@@ -806,12 +805,12 @@ class DatedPublication(unittest.TestCase):
                 output=root/linkage/"assets"
                 record=package_variant(make_variant(root/linkage/"build","2026-11-25",
                     "x64-windows",linkage,b"license fixture"),output)
-                actual=publication._digest
+                actual=publication.file_sha256
                 calls=Counter()
                 def counted(path):
                     calls[path.name]+=1
                     return actual(path)
-                with patch.object(publication,"_digest",side_effect=counted), \
+                with patch.object(publication,"file_sha256",side_effect=counted), \
                      patch.object(publication,"distribution_evidence",wraps=publication.distribution_evidence) as evidence:
                     self.assertEqual(["ffmpeg-9.1-261125"],publish(artifacts_dir=output,data_dir=root/"unused",dry_run=True))
                 self.assertEqual({name:1 for name in [audit_name(record),*(asset["file"] for asset in record["assets"].values())]},dict(calls))
@@ -860,7 +859,7 @@ class DatedPublication(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unexpected public archive member: share/zlib"):
                 publish(artifacts_dir=output, data_dir=root / "unused", dry_run=True)
 
-    def test_all_cached_abis_with_different_latest_matrix_publish_without_build(self):
+    def test_all_cached_recipes_with_different_latest_matrix_publish_without_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             data = root / "data"
@@ -884,7 +883,7 @@ class DatedPublication(unittest.TestCase):
             plan = root / "plan.json"
             plan.write_text(json.dumps(result), encoding="utf-8")
             def fetch(source, directory):
-                source_dir = old_dir if source["abi_hash"] == prior["abi_hash"] else common_dir
+                source_dir = old_dir if source["recipe_hash"] == prior["recipe_hash"] else common_dir
                 for asset in source["assets"].values():
                     shutil.copyfile(source_dir / asset["file"], directory / asset["file"])
             with patch.dict(os.environ, {"GH_TOKEN": "mock", "GITHUB_REPOSITORY": "test/repo"}), \

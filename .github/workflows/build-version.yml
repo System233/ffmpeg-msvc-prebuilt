@@ -11,9 +11,6 @@ on:
       plan_attempt:
         type: string
         required: true
-      download_key:
-        type: string
-        required: true
       dry_run:
         type: boolean
         default: false
@@ -40,8 +37,6 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(inputs.planned).jobs }}
-    env:
-      FFBUILD_JOB: ${{ toJSON(matrix) }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -52,30 +47,41 @@ jobs:
         with:
           name: ffbuild-plans-a${{ inputs.plan_attempt }}
           path: build-plan
+      - name: Load immutable worker target and dependency cache
+        id: target
+        env:
+          TARGET_VERSION: ${{ inputs.yaml }}
+          TARGET_ID: ${{ matrix.id }}
+          PLAN_ATTEMPT: ${{ inputs.plan_attempt }}
+        run: python -m ffbuild.ci worker-context
       - name: Restore shared dependency source downloads
         uses: actions/cache/restore@v5
         with:
           path: ${{ steps.config.outputs.downloads_dir }}
-          key: ${{ inputs.download_key }}
-          restore-keys: ffbuild-downloads-${{ steps.config.outputs.vcpkg_tag }}-
+          key: ${{ steps.target.outputs.download_key }}
+          restore-keys: ${{ steps.target.outputs.download_prefix }}
       - name: Restore dependency binaries
         uses: actions/cache/restore@v5
         with:
           path: ${{ steps.config.outputs.cache_dir }}
-          key: ${{ matrix.seed_key }}
-          restore-keys: ffbuild-seed-${{ steps.config.outputs.vcpkg_tag }}-${{ matrix.triplet }}-
+          key: ${{ steps.target.outputs.seed_key }}
+          restore-keys: ${{ steps.target.outputs.seed_prefix }}
       - name: Prepare architecture-specific MSVC host
-        run: python -m ffbuild.ci prepare-host --triplet "${{ matrix.triplet }}"
+        id: prepare-host
+        run: python -m ffbuild.ci prepare-host --triplet "${{ steps.target.outputs.triplet }}"
       - name: Build and test via native vcpkg
         id: native-build
         run: python -m ffbuild.ci worker-build
       - name: Validate independent installed SDK consumers
-        if: ${{ matrix.linkage == 'static' || inputs.skip_release }}
+        id: verify-installed-sdk
+        if: ${{ steps.target.outputs.linkage == 'static' || inputs.skip_release }}
         run: python -m ffbuild.ci verify-installed-sdk --report installed-sdk-tests.json
       - name: Verify and package installed vcpkg result
+        id: worker-package
         if: ${{ !inputs.skip_release }}
         run: python -m ffbuild.ci worker-package
       - name: Validate extracted public SDK and CLI
+        id: verify-sdk
         if: ${{ !inputs.skip_release }}
         run: python -m ffbuild.ci verify-sdk --artifacts-dir Release --report public-sdk-tests.json
       - name: Upload independent SDK acceptance evidence
@@ -117,6 +123,7 @@ jobs:
           retention-days: 5
           compression-level: 0
       - name: Record completed worker acceptance
+        id: record-acceptance
         if: ${{ !inputs.skip_release }}
         env:
           PLAN_ATTEMPT: ${{ inputs.plan_attempt }}
@@ -124,6 +131,7 @@ jobs:
           DISTRIBUTION_DIGEST: ${{ steps.distribution.outputs.artifact-digest }}
         run: python -m ffbuild.acceptance
       - name: Upload compact acceptance record
+        id: upload-acceptance
         if: ${{ !inputs.skip_release }}
         uses: actions/upload-artifact@v6
         with:
@@ -135,7 +143,7 @@ jobs:
         continue-on-error: true
         if: success() || failure()
         with:
-          name: build-logs-a${{ github.run_attempt }}-${{ matrix.yaml }}-${{ matrix.id }}
+          name: build-logs-a${{ github.run_attempt }}-${{ inputs.yaml }}-${{ matrix.id }}
           path: |
             ${{ steps.config.outputs.vcpkg_root }}/buildtrees/**/*.log
             ${{ steps.config.outputs.vcpkg_root }}/buildtrees/**/*.err
@@ -181,7 +189,6 @@ jobs:
         run: python -m ffbuild.run_artifacts --yaml "$TARGET_VERSION" --plan-attempt "$PLAN_ATTEMPT"
       - name: Publish verified single-version Release
         env:
-          FFBUILD_AUTOMATIC: ${{ github.workflow == 'Build All' && github.ref == 'refs/heads/main' && github.sha || '' }}
           GH_TOKEN: ${{ steps.bot.outputs.token }}
           FFBUILD_PUBLISH: "true"
           FFBUILD_PUBLISH_VERSION: ${{ inputs.yaml }}

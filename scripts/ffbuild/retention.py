@@ -117,7 +117,7 @@ def apply_remote_retention(data_dir: Path) -> tuple[int, int]:
     """Delete verified Master prereleases, never refs; commit later."""
     from ffbuild import catalog
     from ffbuild.publication import _release_api, _run
-    from ffbuild.autoheal.github import repository
+    from ffbuild.github import repository
     manifest = catalog.require_manifest(data_dir)
     shards = {}
     candidates = []

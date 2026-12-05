@@ -300,8 +300,8 @@ class ImmutableComplianceUpgradeTests(unittest.TestCase):
             abi_input = copyright.parent / "vcpkg_abi_info.txt"
             abi_input.write_bytes(b"actual native ABI input")
             job["abi_hash"] = hashlib.sha256(abi_input.read_bytes()).hexdigest()
-            job["id"] = variant_name("9.1", 0, "arm64-windows", "static", "lgpl",
-                                      abi_hash=job["abi_hash"])
+            from native_fixture import recipe_fixture
+            recipe_fixture(job,"d"*64)
             (pkg / "CONTROL").write_text(
                 "Package: ffmpeg\nVersion: 9.1\nPort-Version: 0\n"
                 "\nFeature: base\n", encoding="utf-8")

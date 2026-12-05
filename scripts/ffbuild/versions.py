@@ -12,6 +12,7 @@ from typing import Any
 
 from .port import ffmpeg_port_name, generate_port
 from .spec import read_spec, resolve_features
+from .identity import RELEASE_VERSION
 
 ROOT = Path(__file__).resolve().parents[2]
 GENERATED_PORTS = ROOT / "_work" / "ffbuild" / "generated-ports"
@@ -19,7 +20,6 @@ from .native_platform import PE_MACHINE
 
 # Supported binary architectures, not the configured CI selection.
 TRIPLETS = tuple(sorted(PE_MACHINE))
-LICENSE_PROFILES = ("lgpl", "gpl", "nonfree")
 
 
 def source_root() -> Path:
@@ -50,7 +50,7 @@ def has_source(name: str) -> bool:
 def latest_per_family(items: list[str]) -> list[str]:
     latest: dict[str, str] = {}
     for version in items:
-        if not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", version):
+        if not RELEASE_VERSION.fullmatch(version):
             continue
         family = ".".join(version.split(".")[:2])
         if family not in latest or tuple(map(int, version.split("."))) > tuple(map(int, latest[family].split("."))):
@@ -63,7 +63,7 @@ def maintained_versions(items: list[str]) -> list[str]:
     from .identity import is_lts
     latest = {}
     for version in items:
-        if not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", version):
+        if not RELEASE_VERSION.fullmatch(version):
             continue
         number = tuple(map(int, version.split(".")))
         number += (0,) * (3 - len(number))
@@ -172,7 +172,7 @@ def feature_version(name: str, source_version: str | None = None) -> str:
     if not source_version:
         raise ValueError("Master feature resolution requires a pinned source version")
     version = source_version.removeprefix("n").split("-", 1)[0]
-    if not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", version):
+    if not RELEASE_VERSION.fullmatch(version):
         raise ValueError("Invalid pinned Master source version")
     return version
 

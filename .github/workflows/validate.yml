@@ -103,6 +103,7 @@ jobs:
           path: data
           persist-credentials: false
       - name: Verify complete acceptance matrix
+        id: verify-matrix
         if: needs.scope.outputs.versions != ''
         env:
           GH_TOKEN: ${{ github.token }}

@@ -4,6 +4,7 @@ import os
 import subprocess
 import unittest
 from pathlib import Path
+from ffbuild.identity import file_sha256
 from unittest.mock import patch, Mock
 
 from ffbuild.autoheal import audit, build, delivery, projection, series
@@ -68,7 +69,7 @@ class SeriesAuditTests(unittest.TestCase):
         self.assertEqual(self.main,series.git(root,"rev-parse","HEAD"))
         self.assertEqual(refs,series.git(root,"show-ref"))
         self.assertEqual("",series.git(root,"status","--porcelain"))
-        digest=series.file_digest(output/"audit.json",audit.MAX_RECORD)
+        digest=file_sha256(output/"audit.json",audit.MAX_RECORD)
         self.assertEqual(record,audit.verify(root,data,candidate,output,repo=REPO,expected_digest=digest))
         with patch.object(delivery.github,"repository",return_value=REPO), \
              patch.object(delivery,"run") as writer:
@@ -87,7 +88,7 @@ class SeriesAuditTests(unittest.TestCase):
             audit.verify(root,data,candidate,output,repo=REPO,expected_digest=digest)
         with self.assertRaisesRegex(ValueError,"exact reconstructed"):
             audit.verify(root,data,candidate,output,repo=REPO,
-                expected_digest=series.file_digest(output/"audit.json",audit.MAX_RECORD))
+                expected_digest=file_sha256(output/"audit.json",audit.MAX_RECORD))
 
     def test_all_approved_versions_use_one_audit_each(self):
         data,candidate,root,output=self.fixture()

@@ -186,7 +186,7 @@ class NativeValidation(unittest.TestCase):
 
     def test_prepare_multiple_versions_shares_exact_ci_dependency_plan(self):
         from ffbuild.autoheal import repair
-        from ffbuild.recipe_plan import global_dependency_plan
+        from ffbuild.deps import global_dependency_plan
         from ffbuild.targets import ci_setting
         from ffbuild.port import ffmpeg_port_name
         with tempfile.TemporaryDirectory() as tmp:

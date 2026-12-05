@@ -11,13 +11,12 @@ from copy import deepcopy
 from urllib.parse import quote, urlsplit
 
 
-from .identity import archive_name, date_suffix, record_release_tag, variant_name, release_order, ASSET_KINDS, expected_asset_kinds, is_lts, PACKAGE_FORMAT_VERSION, source_pin_key
+from .identity import archive_name, date_suffix, record_release_tag, variant_name, release_order, ASSET_KINDS, expected_asset_kinds, is_lts, PACKAGE_FORMAT_VERSION, source_pin_key, RELEASE_VERSION, SHA256, LINKAGES, LICENSES
+from .native_platform import PE_MACHINE
 
 SCHEMA = 1
 LEGACY_LGPL_NOTE = "legacy-lgpl-licensing"
-VERSION = re.compile(r"\d+\.\d+(?:\.\d+)?")
-SLOT = re.compile(r"(x64|x86|arm|arm64)-windows-(static|shared)-(lgpl|gpl|nonfree)")
-HASH = re.compile(r"[0-9a-f]{64}")
+SLOT = re.compile(r"(?:"+"|".join(map(re.escape,PE_MACHINE))+r")-(?:"+"|".join(LINKAGES)+r")-(?:"+"|".join(LICENSES)+r")")
 TAG = re.compile(r"ffmpeg-[A-Za-z0-9.+_-]+")
 
 
@@ -71,7 +70,7 @@ def manifest(root: Path) -> dict:
     result = read_json(path)
     if (set(result) != {"schema", "releases", "master"} or result["schema"] != SCHEMA
             or not isinstance(result["releases"], list) or not isinstance(result["master"], list)
-            or any(not isinstance(v, str) or not VERSION.fullmatch(v) for v in result["releases"])
+            or any(not isinstance(v, str) or not RELEASE_VERSION.fullmatch(v) for v in result["releases"])
             or any(type(y) is not int or not 2000 <= y <= 2099 for y in result["master"])
             or len(set(result["releases"])) != len(result["releases"])
             or len(set(result["master"])) != len(result["master"])):
@@ -107,7 +106,7 @@ def validate_catalog(root: Path) -> dict:
 
 
 def shard_path(root: Path, kind: str, key: str | int) -> Path:
-    if kind == "releases" and isinstance(key, str) and VERSION.fullmatch(key):
+    if kind == "releases" and isinstance(key, str) and RELEASE_VERSION.fullmatch(key):
         return root / kind / f"{key}.json"
     if kind == "master" and type(key) is int and 2000 <= key <= 2099:
         return root / kind / f"{key}.json"
@@ -179,7 +178,7 @@ def without_download_urls(release: dict) -> dict:
 
 def _variant(record: dict, release_date: str) -> dict:
     identity = record.get("recipe_hash") or record.get("abi_hash")
-    if not isinstance(identity, str) or not HASH.fullmatch(identity):
+    if not isinstance(identity, str) or not SHA256.fullmatch(identity):
         raise ValueError("Invalid catalog build identity")
     fmt = record["package_format"]
     if type(fmt) is not int or fmt != PACKAGE_FORMAT_VERSION:
@@ -192,18 +191,13 @@ def _variant(record: dict, release_date: str) -> dict:
         if record.get("source_commit") and record["source_pin"]["ref"] != record["source_commit"]:
             raise ValueError("Catalog Master pin differs from source commit")
         result["source_pin"] = record["source_pin"]
-    if "validation_hash" in record:
-        if ("recipe_hash" not in record or not isinstance(record["validation_hash"], str)
-                or not HASH.fullmatch(record["validation_hash"])):
-            raise ValueError("Invalid acceptance identity")
-        result["validation_hash"] = record["validation_hash"]
     if "abi_hash" in record:
-        if not HASH.fullmatch(record["abi_hash"]):
+        if not SHA256.fullmatch(record["abi_hash"]):
             raise ValueError("Invalid historical/observed ABI")
         result["abi"] = record["abi_hash"]
     if "recipe_abi" in record:
         recipe = record["recipe_abi"]
-        if record.get("channel") != "master" or not isinstance(recipe, str) or not HASH.fullmatch(recipe):
+        if record.get("channel") != "master" or not isinstance(recipe, str) or not SHA256.fullmatch(recipe):
             raise ValueError("Invalid Master recipe ABI")
         result["recipe_abi"] = recipe
     original = _date(record["release_date"])
@@ -233,7 +227,7 @@ def release_from_records(records: list[dict], *, require_complete: bool = True) 
     if channel not in ("release", "master") or not TAG.fullmatch(tag):
         raise ValueError("Invalid release identity")
     kind, key = ("master", int(when[:4])) if channel == "master" else ("releases", version)
-    if kind == "releases" and not VERSION.fullmatch(version):
+    if kind == "releases" and not RELEASE_VERSION.fullmatch(version):
         raise ValueError("Invalid stable version")
     if require_complete and any(r.get("expected_variants") != len(records) for r in records):
         raise ValueError("Incomplete dated release matrix")
@@ -285,20 +279,17 @@ def load_shard(root: Path, kind: str, key: str | int) -> dict:
         if "commit" in r and not re.fullmatch(r"[0-9a-f]{40}", r["commit"]):
             raise ValueError("Invalid master commit")
         for slot, v in r["variants"].items():
-            if not SLOT.fullmatch(slot) or set(v) - {"abi", "recipe_hash", "validation_hash", "source_pin", "format", "date", "note", "recipe_abi", *ASSET_KINDS}:
+            if not SLOT.fullmatch(slot) or set(v) - {"abi", "recipe_hash", "source_pin", "format", "date", "note", "recipe_abi", *ASSET_KINDS}:
                 raise ValueError("Invalid catalog variant")
             modern = "recipe_hash" in v or "abi" in v
             if modern != ("format" in v) or (modern and (
-                    any(not isinstance(v[k], str) or not HASH.fullmatch(v[k]) for k in ("abi", "recipe_hash") if k in v)
+                    any(not isinstance(v[k], str) or not SHA256.fullmatch(v[k]) for k in ("abi", "recipe_hash") if k in v)
                     or type(v["format"]) is not int or v["format"] != PACKAGE_FORMAT_VERSION)):
                 raise ValueError("Invalid catalog ABI or format")
             if "source_pin" in v:
                 source_pin_key(v["source_pin"])
                 if r.get("commit") and v["source_pin"]["ref"] != r["commit"]:
                     raise ValueError("Catalog Master pin differs from source commit")
-            if "validation_hash" in v and ("recipe_hash" not in v or
-                    not isinstance(v["validation_hash"], str) or not HASH.fullmatch(v["validation_hash"])):
-                raise ValueError("Invalid catalog acceptance identity")
             if modern:
                 expected_tag = "ffmpeg-" + ("master" if kind == "master" else key) + "-" + date_suffix(r["date"])
                 if not re.fullmatch(re.escape(expected_tag) + r"(?:R(?:[2-9]|[1-9][0-9]))?", r["tag"]):
@@ -306,7 +297,7 @@ def load_shard(root: Path, kind: str, key: str | int) -> dict:
                 if kind == "master" and not re.fullmatch(r"[0-9a-f]{40}", r.get("commit", "")):
                     raise ValueError("Native master requires full commit")
             if "recipe_abi" in v and (kind != "master" or "abi" not in v
-                    or not isinstance(v["recipe_abi"], str) or not HASH.fullmatch(v["recipe_abi"])):
+                    or not isinstance(v["recipe_abi"], str) or not SHA256.fullmatch(v["recipe_abi"])):
                 raise ValueError("Invalid catalog Master recipe ABI")
             if "date" in v and (not modern or _date(v["date"]) > r["date"]):
                 raise ValueError("Invalid original asset date")
@@ -359,8 +350,6 @@ def expanded(kind: str, key: str | int, release: dict) -> list[dict]:
                 row["variant_id"] = variant_name(version, 0, triplet, linkage, license_, abi_hash=v["abi"])
         if "source_pin" in v:
             row["source_pin"] = v["source_pin"]
-        if "validation_hash" in v:
-            row["validation_hash"] = v["validation_hash"]
         if "recipe_abi" in v:
             row["recipe_abi"] = v["recipe_abi"]
         result.append(row)

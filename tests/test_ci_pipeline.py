@@ -11,7 +11,7 @@ from ffbuild import ci
 from ffbuild.recipe import rows_for, overlay_identity, tree_hash
 from ffbuild.recipe_plan import workflow_plan, make_version_plan
 from ffbuild.versions import generate_ports, ROOT
-from ffbuild.targets import select_targets
+from ffbuild.targets import select_targets, load_targets
 from ffbuild.state import PublishedState
 from ffbuild.planner import plan_builds
 from ffbuild.dependency_cache import prepare_profiles
@@ -27,11 +27,12 @@ class RecipePlanning(unittest.TestCase):
             rows=rows_for("8.1.3",port,targets=select_targets(arch="x64-windows"),date="2026-12-01")
             register_release(root/"data",[release_record(row) for row in rows])
             state=PublishedState(directory=root/"data")
-            with patch("ffbuild.release_trigger.maintained_targets",return_value=["8.1.3"]), \
+            with patch("ffbuild.recipe_plan.select_targets",return_value=select_targets(arch="x64-windows")), \
+                 patch("ffbuild.release_trigger.maintained_targets",return_value=["8.1.3"]), \
                  patch("ffbuild.recipe_plan.PublishedState",return_value=state), \
-                 patch("ffbuild.recipe_plan.dependency_plan",side_effect=AssertionError("No seed on no-op")):
-                result=workflow_plan({"GITHUB_RUN_ATTEMPT":"1","GITHUB_SHA":"a"*40,"GITHUB_REF":"refs/heads/ci",
-                    "TARGET_ARCH":"x64-windows"}, {},destination=root/"plan")
+                 patch("ffbuild.deps.dependency_plan",side_effect=AssertionError("No seed on no-op")):
+                result=workflow_plan({"GITHUB_RUN_ATTEMPT":"1","GITHUB_SHA":"a"*40,"GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch",
+                    "GITHUB_REPOSITORY":"test/repo","GITHUB_WORKFLOW_REF":"test/repo/.github/workflows/build-all.yml@refs/heads/main"}, {},destination=root/"plan")
             self.assertEqual([], result["matrix"])
             self.assertEqual([], result["seeds"])
             self.assertFalse((root/"plan"/"dependencies").exists())
@@ -39,17 +40,54 @@ class RecipePlanning(unittest.TestCase):
     def test_one_pass_for_multiple_versions_and_recipe_scoped_workers(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
-            with patch("ffbuild.release_trigger.maintained_targets",return_value=["8.1.3","9.1"]), \
+            with patch("ffbuild.recipe_plan.select_targets",return_value=select_targets(arch="x64-windows")), \
+                 patch("ffbuild.release_trigger.maintained_targets",return_value=["8.1.3","9.1"]), \
                  patch("ffvcpkg.command",side_effect=AssertionError("Offline planner invoked vcpkg")):
                 result=workflow_plan({"GITHUB_RUN_ATTEMPT":"1","GITHUB_SHA":"a"*40,"GITHUB_REF":"refs/heads/ci",
-                      "VALIDATION_ONLY":"true","TARGET_ARCH":"x64-windows"}, {},destination=root)
+                      "VALIDATION_ONLY":"true","SKIP_PUBLISH":"true","GITHUB_EVENT_NAME":"workflow_dispatch",
+                      "GITHUB_REPOSITORY":"test/repo","GITHUB_WORKFLOW_REF":"test/repo/.github/workflows/build-all.yml@refs/heads/ci"}, {},destination=root)
             self.assertEqual(2,len(result["matrix"]))
             self.assertEqual(["x64-windows"],[s["triplet"] for s in result["seeds"]])
             for row in result["matrix"]:
                 self.assertEqual(4,len(row["jobs"]))
-                self.assertTrue(all("recipe_hash" in j and "abi_hash" not in j for j in row["jobs"]))
-                self.assertTrue((root/"versions"/row["version"]/"ffbuild-plan.json").is_file())
+                seed, = result["seeds"]
+                self.assertTrue(seed["key"].startswith(seed["prefix"]))
+                self.assertTrue(result["download_key"].startswith(result["download_prefix"]))
+                plan = json.loads((root/"versions"/row["version"]/"ffbuild-plan.json").read_text())
+                self.assertEqual([{"id":job["id"]} for job in plan["jobs"]],row["jobs"])
+                self.assertFalse({"seed_keys","download_key","download_deps"} & plan["request"].keys())
+                for job in plan["jobs"]:
+                    loaded,cache = ci.worker_context(root,row["version"],job["id"],1,"a"*40)
+                    self.assertEqual(job,loaded)
+                    self.assertTrue("recipe_hash" in loaded and "abi_hash" not in loaded)
+                    self.assertEqual((seed["key"],seed["prefix"]),(cache["seed_key"],cache["seed_prefix"]))
+                identifier = row["jobs"][0]["id"]
+                for args in ((row["version"],"unknown",1,"a"*40),
+                             (row["version"],identifier,2,"a"*40),
+                             (row["version"],identifier,1,"b"*40)):
+                    with self.assertRaises(ValueError):
+                        ci.worker_context(root,*args)
             self.assertTrue((root/"dependencies"/"ffmpeg-deps"/"vcpkg.json").is_file())
+            first = result["matrix"][0]
+            identifier = first["jobs"][0]["id"]
+            original = ci.worker_context
+            env = {"TARGET_VERSION":first["version"],"TARGET_ID":identifier,
+                   "PLAN_ATTEMPT":"1","GITHUB_SHA":"a"*40,
+                   "GITHUB_ENV":str(root/"env"),"GITHUB_OUTPUT":str(root/"outputs")}
+            with patch.dict(os.environ,env),patch("ffbuild.ci.worker_context",
+                    side_effect=lambda _,*args: original(root,*args)):
+                ci.main(["worker-context"])
+            emitted = dict(line.split("=",1) for line in (root/"env").read_text().splitlines())
+            job, cache = original(root,first["version"],identifier,1,"a"*40)
+            self.assertEqual({"FFBUILD_JOB":job},{k:json.loads(v) for k,v in emitted.items()})
+            outputs = dict(line.split("=",1) for line in (root/"outputs").read_text().splitlines())
+            self.assertEqual({"triplet":job["triplet"],"linkage":job["linkage"],**cache},outputs)
+            file = root/"dependencies/seed.json"
+            seed_plan = json.loads(file.read_text())
+            seed_plan["seeds"] = []
+            file.write_text(json.dumps(seed_plan))
+            with self.assertRaisesRegex(ValueError,"dependency cache"):
+                original(root,first["version"],identifier,1,"a"*40)
 
     def test_recipe_changes_only_on_project_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -66,26 +104,116 @@ class RecipePlanning(unittest.TestCase):
                 stream.write("\n# changed recipe\n")
             self.assertNotEqual(baseline[0]["recipe_hash"],rows()[0]["recipe_hash"])
 
-    def test_validation_contract_change_invalidates_reuse_not_binary_recipe(self):
+    def test_triplet_declaration_is_direct_recipe_input_without_abi_settings(self):
+        import hashlib
+        from ffbuild.recipe import overlay_identity
         from native_fixture import release_record
         from ffbuild.catalog import register_release
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            port, = generate_ports(["8.1.3"], output=root/"ports")
+            targets = load_targets()
+            def rows():
+                return rows_for("8.1.3",port,targets=targets,date="2026-12-01")
+            baseline = rows()
+            for row in baseline:
+                data = {"port":tree_hash(port), "overlays":overlay_identity(),
+                        "features":row["requested_features"],
+                        "triplet":{"name":row["triplet"],"content":(ROOT/"triplets"/
+                            (row["triplet"]+".cmake")).read_text(encoding="utf-8")}}
+                calculated=hashlib.sha256(json.dumps(data,ensure_ascii=False,sort_keys=True,
+                    separators=(",",":")).encode("utf-8")).hexdigest()
+                self.assertEqual(calculated,row["recipe_hash"])
+            register_release(root/"data",[release_record(r) for r in baseline])
+            state = PublishedState(directory=root/"data")
+            with patch.dict(os.environ,{"ARM_WINDOWS_SDK":"10.0.99999.0",
+                    "VCPKG_INSTALL_OPTIONS":"--unrelated-abi-option",
+                    "VCPKG_FORCE_DOWNLOADED_BINARIES":"0"}):
+                self.assertEqual(baseline,rows())
+                self.assertEqual([],plan_builds({"schema":3,"jobs":rows()},state=state)["jobs"])
+            original = Path.read_text
+            selected = ROOT/"triplets/arm-windows.cmake"
+            def changed(path,*args,**kwargs):
+                value=original(path,*args,**kwargs)
+                return value+"\n# changed triplet\n" if path==selected else value
+            with patch.object(Path,"read_text",changed):
+                actual=rows()
+            self.assertEqual(4,len([r for r in actual if r not in baseline]))
+            self.assertTrue(all(r["triplet"]=="arm-windows" for r in actual if r not in baseline))
+            self.assertEqual(4,len(plan_builds({"schema":3,"jobs":actual},state=state)["jobs"]))
+
+    def test_master_symbolic_recipe_is_independent_of_real_source_version(self):
+        from ffbuild.master import recipe_snapshot
+        from ffbuild.acceptance import target_identity
+        from ffbuild.spec import resolve_features
+        from ffbuild.versions import config
+        from ffbuild.release_trigger import snapshot
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            placeholder=recipe_snapshot()
+            self.assertEqual("master",placeholder["ref"])
+            port,=generate_ports(["master"],output=root/"canonical",master=placeholder)
+            manifest=json.loads((port/"vcpkg.json").read_text(encoding="utf-8"))
+            self.assertEqual("master",manifest["version-string"])
+            self.assertNotIn("version",manifest)
+            self.assertIn('set(FFMPEG_VERSION "master")',(port/"portfile.cmake").read_text(encoding="utf-8"))
+            targets=select_targets(arch="x64-windows")
+            symbolic=rows_for("master",port,targets=targets,date="2026-12-01",snapshot=placeholder)
+            self.assertTrue(all(r["version"]=="master" for r in symbolic))
+            with self.assertRaisesRegex(ValueError,"Recipe-only Master"):
+                plan_builds({"schema":3,"jobs":symbolic},state=Mock(),force=True)
+            with self.assertRaises(ValueError):
+                snapshot(placeholder)
+            state=PublishedState(directory=root/"empty")
+            real=[]
+            for number,pin in enumerate((
+                    {"ref":"n9.1-1-gaaaaaaa","commit":"a"*40,"sha512":"b"*128},
+                    {"ref":"n42.7-99-gccccccc","commit":"c"*40,"sha512":"d"*128})):
+                plan,actual=make_version_plan("master",request={"date":"2026-12-01",**pin},
+                    targets=targets,state=state,force=True,destination=root/str(number),
+                    overlays=overlay_identity())
+                self.assertEqual([r["recipe_hash"] for r in symbolic],
+                                 [r["recipe_hash"] for r in plan["required"]])
+                self.assertEqual(pin["ref"].removeprefix("n"),
+                    json.loads((actual/"vcpkg.json").read_text(encoding="utf-8"))["version"])
+                self.assertEqual(set(resolve_features(config("master"),pin["ref"].removeprefix("n").split("-",1)[0]).definitions),
+                    set(json.loads((actual/"vcpkg.json").read_text(encoding="utf-8"))["features"]))
+                real.append(plan["required"])
+            self.assertNotEqual(target_identity(real[0][0]),target_identity(real[1][0]))
+            # Seed declaration and the offline master scan never resolve HEAD.
+            from ffbuild.cli import main
+            with patch("ffbuild.master.master_metadata",side_effect=AssertionError("unexpected upstream lookup")):
+                main(["scan","master","--target-arch","x64-windows","--generated-root",
+                      str(root/"scan-ports"),"--output",str(root/"scan.json")])
+            self.assertEqual([r["recipe_hash"] for r in symbolic],
+                [r["recipe_hash"] for r in json.loads((root/"scan.json").read_text())["jobs"]])
+
+    def test_ci_and_tester_implementation_do_not_change_recipe_or_schedule_rebuild(self):
+        from native_fixture import release_record
+        from ffbuild.catalog import register_release
+        from ffbuild.recipe import file_hash
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
             port, = generate_ports(["8.1.3"], output=root / "ports")
             targets = select_targets(arch="x64-windows")
-            with patch("ffbuild.recipe.validation_identity", return_value="a"*64):
-                original = rows_for("8.1.3", port, targets=targets, date="2026-12-01")
-            with patch("ffbuild.recipe.validation_identity", return_value="b"*64):
-                changed = rows_for("8.1.3", port, targets=targets, date="2026-12-02")
-            self.assertEqual([r["recipe_hash"] for r in original],
-                             [r["recipe_hash"] for r in changed])
+            def rows():
+                return rows_for("8.1.3",port,targets=targets,date="2026-12-01")
+            original = rows()
             register_release(root/"data", [release_record(row) for row in original])
             state = PublishedState(directory=root/"data")
-            self.assertEqual([], plan_builds({"schema":3,"jobs":original}, state=state)["jobs"])
-            result = plan_builds({"schema":3,"jobs":changed}, state=state)
-            self.assertEqual(4,len(result["jobs"]))
-            self.assertEqual(changed,result["required"])
-            self.assertEqual([],result["reuse"])
+            for relative in (".github/workflows/build-version.yml",
+                             ".github/actions/build-plan/action.yml",
+                             "scripts/ffbuild/sdk_validation.py",
+                             "scripts/ffbuild/recipe_plan.py",
+                             "ports/ffmpeg-tester/CMakeLists.txt",
+                             "ports/ffmpeg-tester/vcpkg.json",
+                             "tests/test_sdk_validation.py"):
+                def changed(path):
+                    return "f"*64 if path.is_relative_to(ROOT) and path.relative_to(ROOT).as_posix()==relative else file_hash(path)
+                with self.subTest(path=relative), patch("ffbuild.recipe.file_hash",side_effect=changed):
+                    actual = rows()
+                    self.assertEqual(original,actual)
+                    self.assertEqual([],plan_builds({"schema":3,"jobs":actual},state=state)["jobs"])
 
     def test_master_catalog_requires_full_source_pin(self):
         from native_fixture import release_record
@@ -112,22 +240,19 @@ class RecipePlanning(unittest.TestCase):
     def test_required_partition_rejects_missing_duplicate_or_modified_rows(self):
         import copy
         from ffbuild.planner import require_coverage
-        rows = [{"id":"a","validation_hash":"a"*64},{"id":"b","validation_hash":"b"*64}]
-        plan = {"required":rows, "jobs":[rows[0]], "reuse":[{"job":rows[1]}]}
+        rows = [{"id":"a","recipe_hash":"a"*64},{"id":"b","recipe_hash":"b"*64}]
+        plan = {"required":rows, "jobs":[rows[0]], "reuse":[{"job":rows[1],"record":{}}]}
         require_coverage(plan)
         for mutate in (lambda p:p["jobs"].clear(),
                        lambda p:p["jobs"].append(p["required"][1]),
-                       lambda p:p["jobs"].__setitem__(0,dict(rows[0],validation_hash="c"*64))):
+                       lambda p:p["jobs"].__setitem__(0,dict(rows[0],recipe_hash="c"*64)),
+                       lambda p:p.pop("required"),
+                       lambda p:p["reuse"][0].update(worker={}),
+                       lambda p:p["reuse"][0].pop("record")):
             broken = copy.deepcopy(plan)
             mutate(broken)
             with self.assertRaises(ValueError):
                 require_coverage(broken)
-
-    def test_worker_rejects_different_validation_contract(self):
-        with patch("ffbuild.recipe.validation_identity", return_value="a"*64):
-            ci.verify_validation_identity({"validation_hash":"a"*64})
-            with self.assertRaisesRegex(ValueError,"acceptance contract"):
-                ci.verify_validation_identity({"validation_hash":"b"*64})
 
     def test_recipe_tree_hash_is_portable_across_checkout_platforms(self):
         from ffbuild.recipe import digest, file_hash
@@ -172,7 +297,8 @@ class RecipePlanning(unittest.TestCase):
             self.assertEqual(4,len(json.loads((root/"plan.json").read_text())["jobs"]))
 
     def test_worker_package_gates_dry_run_before_sdk_upload(self):
-        job={"port":"ffmpeg","triplet":"x64-windows"}
+        from native_fixture import scan_fixture
+        job=scan_fixture(version="8.1.3",targets=select_targets(arch="x64-windows"))["jobs"][0]
         with patch.dict(os.environ,{"VCPKG_ROOT":"root","FFBUILD_JOB":json.dumps(job)}), \
              patch("ffbuild.compliance.find_ffmpeg_source",return_value=Path("source")), \
              patch("ffbuild.package.package_job") as package, \

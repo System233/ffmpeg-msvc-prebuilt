@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import unittest
 from pathlib import Path
+from ffbuild.identity import file_sha256
 from unittest.mock import patch, Mock
 
 from ffbuild.autoheal import audit, delivery, projection, promotion, refresh, scope, series
@@ -151,7 +152,7 @@ class FreshReviewTests(unittest.TestCase):
             self.assertEqual([],record["rejected"])
             self.assertEqual([],record["exact"])
             group,=record["approved"]
-            digest=series.file_digest(out/"audit.json",audit.MAX_RECORD)
+            digest=file_sha256(out/"audit.json",audit.MAX_RECORD)
             self.assertEqual(record,refresh.verify_current(self.root,out,digest))
             writer.assert_not_called()
             # Rehashing an altered record does not authorize a different Git head.
@@ -159,9 +160,9 @@ class FreshReviewTests(unittest.TestCase):
             tampered["approved"][0]["delivery"]["tree"]="f"*40
             (out/"audit.json").write_text(json.dumps(tampered),encoding="utf-8")
             with self.assertRaisesRegex(ValueError,"reconstructed"):
-                refresh.verify_current(self.root,out,series.file_digest(out/"audit.json",audit.MAX_RECORD))
+                refresh.verify_current(self.root,out,file_sha256(out/"audit.json",audit.MAX_RECORD))
             audit.write_record(out,record)
-            digest=series.file_digest(out/"audit.json",audit.MAX_RECORD)
+            digest=file_sha256(out/"audit.json",audit.MAX_RECORD)
             refresh.deliver_current(self.root,out,digest)
             self.assertEqual(group["delivery"]["head"],self.git("ls-remote","origin",
                 "refs/heads/"+pr["head"]["ref"]).split()[0])
@@ -198,7 +199,7 @@ class FreshReviewTests(unittest.TestCase):
             self.assertEqual([],record["rejected"])
             self.assertEqual([],record["approved"])
             self.assertEqual(1,len(record["exact"]))
-            self.assertEqual(record,refresh.verify_current(self.root,out,series.file_digest(out/"audit.json",audit.MAX_RECORD)))
+            self.assertEqual(record,refresh.verify_current(self.root,out,file_sha256(out/"audit.json",audit.MAX_RECORD)))
 
 class PromotionTests(unittest.TestCase):
     setUp=fixture.ProjectionTests.setUp
@@ -207,6 +208,10 @@ class PromotionTests(unittest.TestCase):
     commit_fix=fixture.ProjectionTests.commit_fix
 
     def fixture(self):
+        from ffbuild.versions import ROOT
+        workflow=self.root/".github/workflows/validate.yml"
+        workflow.parent.mkdir(parents=True,exist_ok=True)
+        workflow.write_bytes((ROOT/".github/workflows/validate.yml").read_bytes())
         self.write("master",{"extends":"base","source":{"method":"git","repo":"ffmpeg/ffmpeg",
                     "ref":chr(36)+"{FFMPEG_REF}","head_ref":"master"}})
         self.git("add",".")
@@ -241,11 +246,12 @@ class PromotionTests(unittest.TestCase):
 
     def test_exact_merged_source_pin_and_reject_unverified_plan(self):
         main,merged,pr,record,group,run,jobs,plan,synthetic=self.fixture()
-        with patch.object(promotion.github,"repository",return_value=REPO), \
+        with patch("ffbuild.versions.ROOT",self.root), \
+             patch.object(promotion.github,"repository",return_value=REPO), \
              patch.object(promotion.github,"collection",return_value=[pr]), \
              patch.object(promotion.github,"api",return_value=pr), \
              patch.object(delivery,"approved_for_pr",return_value=(record,group)), \
-             patch("ffbuild.autoheal.collect._runs",return_value=[run]), \
+             patch("ffbuild.github.workflow_runs",return_value=[run]), \
              patch("ffbuild.autoheal.collect.read_plans",return_value=(1,{},[],{"master":plan},[],[])), \
              patch("ffbuild.worker_reuse.trusted_pr_run",return_value=(pr,{"master":False})), \
              patch("ffbuild.worker_reuse.pr_plan_commit",return_value=synthetic), \

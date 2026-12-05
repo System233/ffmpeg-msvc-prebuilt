@@ -1,14 +1,13 @@
 """Transport an Agent-authored, version-scoped linear commit series for review."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import subprocess
 from tempfile import TemporaryDirectory
 from pathlib import Path
 
-from .models import commit_sha
+from ..identity import commit_sha, file_sha256
 from .scope import check_series, check_worktree
 
 MAX_BUNDLE = 16 * 1024 * 1024
@@ -20,13 +19,6 @@ def git(root: Path, *args: str) -> str:
     return subprocess.check_output(
         ["git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null", *args],
         cwd=root, text=True, encoding="utf-8").strip()
-
-
-def file_digest(path: Path, limit: int) -> str:
-    if not path.is_file() or path.is_symlink() or path.stat().st_size > limit:
-        raise ValueError("Missing, unsafe or oversized candidate file")
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def binding(root: Path, base: str, head: str, authorized: dict[str, bool]) -> dict:
@@ -47,7 +39,7 @@ def _write_bundle(root: Path, manifest: dict, output: Path) -> dict:
     git(root,"bundle","create",str(bundle),f"{base}..HEAD")
     if git(root,"bundle","list-heads",str(bundle)).splitlines() != [f"{head} HEAD"]:
         raise ValueError("Candidate bundle must contain only its exact HEAD")
-    manifest["bundle_sha256"] = file_digest(bundle,MAX_BUNDLE)
+    manifest["bundle_sha256"] = file_sha256(bundle,MAX_BUNDLE)
     (output/"series.json").write_text(json.dumps(manifest,indent=2,ensure_ascii=False)+"\n",encoding="utf-8")
     return manifest
 
@@ -113,8 +105,8 @@ def export_repair(root: Path, workspace: dict, output: Path) -> dict:
         report = stage/"repair-report.md"
         report.write_text(description+"\n\nFull independent PR CI: pending.\n",encoding="utf-8")
         record = {"schema":1,"collection_sha256":collection,
-                  "series_sha256":file_digest(stage/"series.json",MAX_MANIFEST),
-                  "report_sha256":file_digest(report,128*1024),
+                  "series_sha256":file_sha256(stage/"series.json",MAX_MANIFEST),
+                  "report_sha256":file_sha256(report,128*1024),
                   "completed":json.loads(redact(json.dumps(feedback))),
                   "unresolved":sorted(set(workspace["targets"])-set(feedback))}
         text = json.dumps(record,indent=2,ensure_ascii=False)+"\n"
@@ -134,14 +126,14 @@ def replay(root: Path, base: str, authorized: dict[str, bool], candidate: Path) 
     Authorization comes from the trusted caller, never the candidate manifest.
     """
     manifest_file = candidate/"series.json"
-    file_digest(manifest_file, MAX_MANIFEST)
+    file_sha256(manifest_file, MAX_MANIFEST)
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     if (not isinstance(manifest,dict) or manifest.get("schema") != 1
             or manifest.get("base") != commit_sha(base)):
         raise ValueError("Candidate series differs from its authorized base")
     head = commit_sha(manifest["head"])
     bundle = (candidate/"candidate.bundle").absolute()
-    if file_digest(bundle, MAX_BUNDLE) != manifest.get("bundle_sha256"):
+    if file_sha256(bundle, MAX_BUNDLE) != manifest.get("bundle_sha256"):
         raise ValueError("Candidate bundle digest differs")
     if git(root, "bundle", "list-heads", str(bundle)).splitlines() != [f"{head} HEAD"]:
         raise ValueError("Candidate bundle contains unexpected refs")
@@ -159,11 +151,11 @@ def replay_repair(root: Path, workspace: dict, directory: Path) -> tuple[dict,di
     if {p.name for p in directory.iterdir()} != {"repair.json","repair-report.md","series.json","candidate.bundle"}:
         raise ValueError("Unexpected repair artifact contents")
     file = directory/"repair.json"
-    file_digest(file,MAX_REPAIR)
+    file_sha256(file,MAX_REPAIR)
     record = json.loads(file.read_text(encoding="utf-8"))
     expected = {"schema":1,"collection_sha256":workspace["collection_sha256"],
-                "series_sha256":file_digest(directory/"series.json",MAX_MANIFEST),
-                "report_sha256":file_digest(directory/"repair-report.md",128*1024)}
+                "series_sha256":file_sha256(directory/"series.json",MAX_MANIFEST),
+                "report_sha256":file_sha256(directory/"repair-report.md",128*1024)}
     if (not isinstance(record,dict) or set(record) != {*expected,"completed","unresolved"}
             or any(record.get(k)!=v for k,v in expected.items())):
         raise ValueError("Repair artifact differs from its collection or series binding")

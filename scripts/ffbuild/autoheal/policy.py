@@ -8,7 +8,6 @@ SYSTEM_STEPS = (
     "prepare architecture", "scan", "generate", "plan", "publish",
     "upload", "verify worker vcpkg abi", "save completed", "verify no external dependencies",
 )
-BUILD_STEPS = ("build and test via native vcpkg",)
 SOURCE_ERROR = re.compile(
     r"(?:libav(?:codec|device|filter|format|util)|libsw(?:resample|scale)|fftools|"
     r"libpostproc|tests/[a-z_]+)[/\\][^\r\n]{0,220}"
@@ -42,7 +41,7 @@ VCPKG_PACKAGE_FAILURE = re.compile(
 TARGET_PORTS = frozenset({"ffmpeg", "ffmpeg-tester"})
 
 
-def classify(job: dict, log_text: str) -> tuple[str, str, bool]:
+def classify(job: dict, log_text: str, *, commit: str | None = None) -> tuple[str, str, bool]:
     """Return phase, evidence category, and eligibility for scoped Agent diagnosis.
 
     A trusted failed native FFmpeg build with readable evidence is eligible
@@ -65,20 +64,22 @@ def classify(job: dict, log_text: str) -> tuple[str, str, bool]:
     if job.get("conclusion") == "timed_out" or any(
             s.get("conclusion") == "timed_out" for s in job.get("steps", [])):
         return ("environment", "timeout", False)
-    if any(step == "validate independent installed sdk consumers" for step in failed):
+    from ..run_artifacts import worker_step_names
+    titles = {key: name.lower() for key, name in worker_step_names(commit).items()}
+    if titles["verify-installed-sdk"] in failed:
         return ("sdk", "installed_consumer", False)
-    if any(step == "validate extracted public sdk and cli" for step in failed):
+    if titles["verify-sdk"] in failed:
         return ("sdk", "distribution_consumer", False)
-    if any("verify and package" in step for step in failed):
+    if titles["worker-package"] in failed:
         return ("package", "packaging", False)
     if any("verify worker vcpkg abi" in step for step in failed):
         return ("abi", "abi_mismatch", False)
-    if any(any(tag in step for tag in SYSTEM_STEPS) for step in failed):
+    if any(step in {titles[key] for key in ("prepare-host","distribution","record-acceptance","upload-acceptance")} or any(tag in step for tag in SYSTEM_STEPS) for step in failed if step != titles["native-build"]):
         return ("environment", "infrastructure", False)
-    if any(any(tag in step for tag in BUILD_STEPS) for step in failed):
+    if titles["native-build"] in failed:
         if not log_text.strip():
             return ("build", "insufficient_evidence", False)
-        if any(not any(tag in step for tag in BUILD_STEPS) for step in failed):
+        if any(step != titles["native-build"] for step in failed):
             return ("build", "mixed_failed_steps", False)
         if any(package.lower() not in TARGET_PORTS
                for package in VCPKG_PACKAGE_FAILURE.findall(log_text)):

@@ -180,7 +180,7 @@ class SharedBaseline(unittest.TestCase):
         base,accepted,deferred=workspace.assemble_base(self.root,self.main,{"7.1.5":dict(a,merge=wrong)},set())
         self.assertEqual(self.main,base)
         self.assertEqual({},accepted)
-        self.assertIn("merge tree differs",deferred["7.1.5"])
+        self.assertIn("merge tree does not match",deferred["7.1.5"])
         b=self.proposal("8.1.3",other="8.1.2")
         base,accepted,deferred=workspace.assemble_base(self.root,self.main,{"7.1.5":a,"8.1.3":b},set())
         self.assertEqual({"7.1.5":a},accepted)

@@ -47,6 +47,25 @@ def download_inventory(root: Path) -> dict[str, int]:
             if p.is_file() and not p.name.endswith((".part", ".lock"))}
 
 
+def read_seed_plan(directory: Path) -> dict:
+    return json.loads((directory / "seed.json").read_text(encoding="utf-8"))
+
+
+def worker_cache(directory: Path, triplet: str) -> dict[str,str]:
+    plan = read_seed_plan(directory)
+    seeds = [seed for seed in plan["seeds"] if seed["triplet"] == triplet]
+    if len(seeds) != 1:
+        raise ValueError("Missing or ambiguous dependency cache for " + triplet)
+    seed, = seeds
+    result = {"download_key":plan["download_key"],"download_prefix":plan["download_prefix"],
+              "seed_key":seed["key"],"seed_prefix":seed["prefix"]}
+    for kind in ("download","seed"):
+        key,prefix = result[kind+"_key"],result[kind+"_prefix"]
+        if not isinstance(key,str) or not isinstance(prefix,str) or not prefix or not key.startswith(prefix):
+            raise ValueError("Invalid planned dependency cache identity")
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("download", "prepare"))
@@ -57,7 +76,7 @@ def main() -> None:
     args = parser.parse_args()
     downloads = Path(os.environ["VCPKG_DOWNLOADS"])
     before = download_inventory(downloads) if args.action == "download" else {}
-    plan = json.loads((args.directory / "seed.json").read_text(encoding="utf-8"))
+    plan = read_seed_plan(args.directory)
     for seed in plan["seeds"]:
         if args.triplet and args.triplet != seed["triplet"]:
             continue
@@ -65,8 +84,8 @@ def main() -> None:
                          cache=Path(os.environ["FFBUILD_CACHE_DIR"]), only_downloads=args.action == "download")
     if args.action == "download" and args.key and os.environ.get("GITHUB_OUTPUT"):
         changed = before != download_inventory(downloads)
-        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
-            stream.write("save_key=" + (args.key if changed or not args.matched_key else "") + "\n")
+        from .github import write_outputs
+        write_outputs({"save_key":args.key if changed or not args.matched_key else ""})
 
 
 if __name__ == "__main__":

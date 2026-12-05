@@ -12,9 +12,10 @@ from pathlib import Path
 import yaml
 
 from .versions import ROOT, versions, has_source, maintained_versions
+from .identity import UPSTREAM_URL, UPSTREAM_REPOSITORY
 
 
-UPSTREAM = "https://github.com/FFmpeg/FFmpeg.git"
+UPSTREAM = UPSTREAM_URL + ".git"
 _TAG = re.compile(r"refs/tags/n(\d+)\.(\d+)(?:\.(\d+))?(?:\^\{\})?$")
 
 
@@ -132,7 +133,7 @@ def inherited_recipe(version: str, predecessor: tuple[str,str], base: str,
     import tempfile
     from . import catalog
     from .autoheal.scope import _tree
-    from .autoheal.models import commit_sha
+    from .identity import commit_sha
     from .spec import read_spec
     name,tag = predecessor
     version_number = tuple(map(int,version.split(".")))
@@ -166,7 +167,7 @@ def inherited_recipe(version: str, predecessor: tuple[str,str], base: str,
 
 
 def _source_sha512(version: str) -> str:
-    uri = f"https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n{version}.tar.gz"
+    uri = f"{UPSTREAM_URL}/archive/refs/tags/n{version}.tar.gz"
     hasher = hashlib.sha512()
     with urllib.request.urlopen(uri, timeout=120) as response:
         while data := response.read(1024 * 256):
@@ -201,7 +202,7 @@ def _proposal_documents(version: str, checksum: str, *, source_root: Path | None
         parent.pop("source",None)
         parent.pop("extends",None)
         declaration = {"extends":family,**_recipe_delta(parent,inherited)}
-    declaration["source"] = {"method":"git","repo":"ffmpeg/ffmpeg",
+    declaration["source"] = {"method":"git","repo":UPSTREAM_REPOSITORY,
                              "ref":"n"+chr(36)+"{VERSION}","sha512":checksum}
     docs[version] = declaration
     return docs
@@ -234,8 +235,8 @@ def proposal_source(version: str, message: str) -> tuple[str,str] | None:
 
 
 def _recover_proposal(version: str, branch: str, remote: str, original: str, checksum: str) -> dict:
-    from .autoheal import github
-    from .autoheal.models import commit_sha
+    from . import github
+    from .identity import commit_sha
     from .autoheal.scope import check_pr
     fields = remote.split()
     if len(fields) != 2 or fields[1] != f"refs/heads/{branch}":
@@ -274,7 +275,7 @@ def apply_versions(new: list[str], *, sha512: str = "") -> None:
     subprocess.run(["gh", "auth", "setup-git"], cwd=ROOT, check=True)
     original = _git("rev-parse", "HEAD").stdout.strip()
     from .release_trigger import ensure_label
-    from .autoheal import github
+    from . import github
     from .spec import read_spec
     from .autoheal.scope import check_pr
     errors = []

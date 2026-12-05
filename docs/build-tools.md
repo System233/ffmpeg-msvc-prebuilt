@@ -2,13 +2,19 @@
 
 ## Recipe planning
 
-Build All runs one Ubuntu Plan. It generates each maintained FFmpeg Port once,
+Build All, scheduled Master, explicit releases and automatic PR validation
+call the same Build Release workflow. The root caller workflow path and event
+select the authorized mode; display names do not grant production permissions.
+One Ubuntu Plan runs per invocation. It generates each maintained FFmpeg Port once,
 combines its content, selected Feature set, project Overlay Ports, repository
 triplet and pinned vcpkg tag into a SHA256 recipe identity, and compares it with
 the published Data catalog. Official registry Port contents and host compiler
 fingerprints are not scanned. Each pending variant is emitted once. The plan
 and generated Ports travel together in one run/attempt artifact. Build Version
-consumes them without replanning.
+consumes them without replanning. Matrix entries contain only target IDs.
+Each native Worker loads its complete target from that immutable Plan, and
+loads cache configuration separately from the dependency plan. Cache routing
+is not part of the target or its acceptance evidence.
 
 Unchanged recipes skip both dependency preparation and Workers. The automatic
 Master plan first compares the normalized project recipe; only a changed recipe
@@ -41,6 +47,9 @@ Workers restore the persistent cache, then invoke ordinary vcpkg installation
 for the FFmpeg and Tester packages. Native vcpkg resolves the actual ABI and
 decides whether a cached package is reusable. Missing cache entries may be
 compiled. Dependency preparation is an optimization, not a publication gate.
+Plan owns both cache keys and their restore prefixes; Seed and Workers consume
+those values rather than reconstructing them. If Seed fails, Workers can still
+attempt native installation; the failed Seed job remains visible in CI.
 
     python -m ffbuild gen deps
     python -m ffbuild prepare --triplet x64-windows
@@ -74,10 +83,40 @@ packages the existing distribution format and performs SDK acceptance.
 A production publication must collect the exact successful planned workers
 and verify distribution digests, license evidence and the complete matrix.
 
-New records carry recipe_hash and a separate validation_hash for the build
-and acceptance contract. Native ABI metadata remains informational.
-Historical records without both matching identities stay readable but cannot
-satisfy current deduplication. Recent completed production runs on main may
+New records carry recipe_hash and the exact source pin. Native ABI metadata
+remains informational. Historical records without matching recipe and source
+identities stay readable but cannot satisfy current deduplication.
+New plans, native Worker inputs and fresh publications require an exact
+source pin and a project recipe hash. Historical ABI-only releases remain
+readable in the catalog but never satisfy modern build lookup. Native
+vcpkg ABI input files remain in the internal audit archive; an observed
+ABI is not a build request or a deduplication key. A Plan must explicitly
+contain the complete required matrix partitioned into scheduled and
+reused rows.
+
+The immutable distribution metadata projection and current public asset
+names are shared by packaging, SDK verification, publication and the
+release index. Worker history, artifact selection and exact-byte download
+verification are shared by fresh publication and cross-run reuse.
+Skipped executions do not replace actual Worker outcomes; any newer
+root Plan prevents publication using the older Plan generation.
+
+Recipe compilation is shared by production planning, independent PR
+verification and failure reconstruction. It accepts recipe data and an
+optional Master source pin, without depending on published state or
+GitHub. The catalog exposes a single build lookup for the complete target
+record; the planner, verifier, collector and publisher do not reconstruct
+the lookup key independently.
+The recipe identity combines the generated Port tree, global project overlay
+and registry identity, requested Feature roots and selected Triplet name
+and normalized CMake contents in a canonical JSON SHA256. It contains no
+ARM SDK selection, ABI tool switches, CI or test implementation. The
+current verifier checks actual worker evidence against the required cases.
+Master uses a non-buildable symbolic "master" Port with a version-string
+manifest and zero source placeholders. Its offline Feature graph models
+the open-ended development line and retains version-conditioned policy.
+Actual Master builds still resolve the real numeric version, commit and
+source SHA512; those exact pins remain separate from the recipe. Recent completed production runs on main may
 supply individually successful workers, even when the overall run failed.
 The plan retains complete required coverage, schedules only missing targets,
 and records the exact worker acceptance evidence. Publication rechecks

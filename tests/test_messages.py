@@ -43,7 +43,7 @@ class MessageTests(unittest.TestCase):
         self.assertEqual("FFmpeg 8.1.3 (MSVC Prebuilt) — 2026-11-25 R2", title)
         for text in ("| Architecture | License | Static | Shared | Debug Add-on | Develop |",
                      "| X86 | LGPL |", "Download (1.0 MiB)", "Download (2.0 MiB)",
-                     "LGPL", "GPL", "/FFmpeg/FFmpeg/tree/n8.1.3",
+                     "LGPL", "GPL", "/ffmpeg/ffmpeg/tree/n8.1.3",
                      "/actions/runs/100/attempts/2", "https://example.com/x64-lgpl-static.zip"):
             self.assertIn(text, body)
         self.assertNotIn("Pending", body)

@@ -19,6 +19,20 @@ from ffbuild.versions import ROOT
 
 
 class MatrixAndPolicyTests(unittest.TestCase):
+    def test_command_output_serializer_rejects_invalid_keys_or_values_before_writing(self):
+        from ffbuild.github import write_outputs
+        with tempfile.TemporaryDirectory() as tmp:
+            file=Path(tmp)/"output"
+            for invalid in ({"valid":"ok","bad\nkey":"no"},
+                            {"valid":"ok","bad":"line1\nline2"},
+                            {"valid":"ok","bad":None}):
+                with self.assertRaises(ValueError):
+                    write_outputs(invalid,file)
+                self.assertFalse(file.exists())
+            write_outputs({"ready":True,"matrix":[{"value":1}],"count":3,"empty":""},file)
+            self.assertEqual('ready=true\nmatrix=[{"value":1}]\ncount=3\nempty=\n',
+                             file.read_text(encoding="utf-8"))
+
     def test_single_version_matrix_is_complete(self):
         from ffbuild.targets import load_targets
         jobs = [{"id": f"job-{i}", "yaml": "8.1.3", "triplet": target.triplet,
@@ -75,7 +89,7 @@ class MatrixAndPolicyTests(unittest.TestCase):
             for name, job in workflow["jobs"].items():
                 with self.subTest(workflow=filename, job=name):
                     self.assertNotIn("timeout-minutes", job)
-                    if filename == "build-all.yml" and name == "build":
+                    if filename == "build-release.yml" and name == "build":
                         self.assertEqual("${{ fromJSON(needs.plan.outputs.parallel) }}", job["strategy"]["max-parallel"])
                     else:
                         self.assertNotIn("max-parallel", job.get("strategy", {}))
@@ -236,7 +250,7 @@ class CurrentAssetContract(unittest.TestCase):
                  mock.patch.object(publication,"_release_asset_list",side_effect=[item,item,item]), \
                  mock.patch.object(publication,"_publish_draft") as publish, \
                  mock.patch.object(publication,"_reconcile_latest_release") as latest, \
-                 mock.patch.object(publication,"_digest",side_effect=AssertionError("repeated local hash")):
+                 mock.patch.object(publication,"file_sha256",side_effect=AssertionError("repeated local hash")):
                 self.assertEqual({file.name:item[file.name]["browser_download_url"]},
                     publication._release_assets("test",[file],upstream_version="8.1.3",strict_batch=True,records=[record]))
                 latest.assert_called_once_with("test", snapshot=False)
@@ -247,7 +261,7 @@ class CurrentAssetContract(unittest.TestCase):
                  mock.patch.object(publication,"_release_asset_list",side_effect=[item,item,changed]), \
                  mock.patch.object(publication,"_publish_draft"), \
                  mock.patch.object(publication,"_reconcile_latest_release") as latest, \
-                 mock.patch.object(publication,"_digest",side_effect=AssertionError("repeated local hash")):
+                 mock.patch.object(publication,"file_sha256",side_effect=AssertionError("repeated local hash")):
                 with self.assertRaisesRegex(ValueError,"content differs"):
                     publication._release_assets("test",[file],upstream_version="8.1.3",strict_batch=True,records=[record])
                 latest.assert_not_called()

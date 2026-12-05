@@ -3,7 +3,33 @@
 from __future__ import annotations
 
 import re
+import hashlib
+from pathlib import Path
+from .native_platform import PE_MACHINE
 from datetime import date, datetime, timezone
+from typing import TypedDict
+
+
+UPSTREAM_REPOSITORY = "ffmpeg/ffmpeg"
+UPSTREAM_URL = "https://github.com/" + UPSTREAM_REPOSITORY
+LINKAGES = ("static","shared")
+PUBLIC_LICENSES = ("lgpl","gpl")
+LICENSES = (*PUBLIC_LICENSES,"nonfree")
+RELEASE_VERSION = re.compile(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def file_sha256(path: Path, limit: int | None = None) -> str:
+    if limit is not None and (not path.is_file() or path.is_symlink() or path.stat().st_size > limit):
+        raise ValueError("Missing, unsafe or oversized candidate file")
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream,"sha256").hexdigest()
+
+
+class SourcePin(TypedDict):
+    repository: str
+    ref: str
+    sha512: str
 
 
 def source_pin_key(pin: dict | None) -> tuple[str, str, str] | None:
@@ -41,9 +67,9 @@ def family_dir(version: str) -> str:
 def variant_name(version: str, revision: int, triplet: str,
                  linkage: str, license_: str, *, abi_hash: str | None = None,
                  recipe_hash: str | None = None) -> str:
-    if linkage not in ("static", "shared") or license_ not in ("lgpl", "gpl", "nonfree"):
+    if linkage not in LINKAGES or license_ not in LICENSES:
         raise ValueError("Invalid variant linkage or license")
-    if triplet not in ("x64-windows", "x86-windows", "arm-windows", "arm64-windows"):
+    if triplet not in PE_MACHINE:
         raise ValueError(f"Unknown triplet: {triplet}")
     suffix = ""
     if abi_hash is not None:
@@ -54,7 +80,8 @@ def variant_name(version: str, revision: int, triplet: str,
         if not re.fullmatch(r"[0-9a-f]{64}", recipe_hash) or abi_hash is not None:
             raise ValueError("Invalid recipe identity")
         suffix = "-r" + recipe_hash[:12]
-    return f"ffmpeg-{version_dir(version, revision)}_{triplet}-{linkage}-{license_}{suffix}"
+    name = "master" if version == "master" and revision == 0 else version_dir(version, revision)
+    return f"ffmpeg-{name}_{triplet}-{linkage}-{license_}{suffix}"
 
 
 def release_tag(version: str, revision: int = 0) -> str:
@@ -108,14 +135,26 @@ def expected_asset_kinds(linkage: str, package_format: int) -> set[str]:
 def archive_name(record: dict, *, kind: str = "binary") -> str:
     version = public_version(record)
     # Reuse canonical validation of target dimensions, never its hash suffix.
-    stem = variant_name("1.0" if version == "master" else version, 0,
-                        record["triplet"], record["linkage"], record["license"])
-    if version == "master":
-        stem = stem.replace("ffmpeg-1.0_", "ffmpeg-master_", 1)
+    stem = variant_name(version, 0, record["triplet"], record["linkage"], record["license"])
     if kind not in ASSET_KINDS or (kind != "binary" and record["linkage"] != "shared"):
         raise ValueError("Invalid archive asset kind for linkage")
     suffix = "" if kind == "binary" else "-" + kind
     return f"{stem}{suffix}-{date_suffix(record['release_date'])}.zip"
+
+
+def archive_names(record: dict) -> dict[str, str]:
+    """Canonical public asset set for the current package format."""
+    return {kind: archive_name(record,kind=kind)
+            for kind in sorted(expected_asset_kinds(record["linkage"],PACKAGE_FORMAT_VERSION))}
+
+
+def require_archive_names(record: dict) -> None:
+    expected = archive_names(record)
+    assets = record.get("assets")
+    if (not isinstance(assets,dict) or set(assets) != set(expected)
+            or any(not isinstance(assets[k],dict) or assets[k].get("file") != name
+                   for k,name in expected.items())):
+        raise ValueError("Distribution assets differ from canonical archive names")
 
 
 def record_release_tag(record: dict) -> str:
@@ -147,3 +186,114 @@ def release_order(day: str, tag: str) -> tuple[str, int, str]:
     date_suffix(day)
     match = re.search(r"(?:R|-r)([1-9][0-9]*)$", tag)
     return day, int(match[1]) if match else 1, tag
+
+
+def build_key(row: dict) -> tuple:
+    """The modern project build identity, independent of native ABI."""
+    if not isinstance(row,dict):
+        raise ValueError("Build identity must be a JSON object")
+    value = row.get("recipe_hash")
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError("Full recipe identity required")
+    pin = source_pin_key(row.get("source_pin"))
+    if pin is None:
+        raise ValueError("Exact upstream source pin required")
+    if any(not isinstance(row.get(k),str) or not row[k]
+           for k in ("version","triplet","linkage","license")):
+        raise ValueError("Missing build target dimensions")
+    variant_name(row["version"],0,row["triplet"],row["linkage"],row["license"],
+                 recipe_hash=value)
+    ref, published = row.get("source_ref"), row.get("source_commit")
+    if ref and published and ref != published:
+        raise ValueError("Conflicting upstream commits")
+    if public_version(row) == "master":
+        commit = commit_sha(ref or published or "")
+        if commit == "0"*40 or pin[1] != commit:
+            raise ValueError("Master source pin differs from commit")
+    return row["version"], row["triplet"], row["linkage"], row["license"], value, pin
+
+
+def require_recipe_target(row: dict) -> None:
+    """Validate modern build inputs, never historical/observed ABI fields."""
+    if not isinstance(row, dict):
+        raise ValueError("Build target must be a JSON object")
+    build_key(row)
+    if {"abi_hash", "recipe_abi", "revision"} & row.keys():
+        raise ValueError("Legacy ABI or revision fields are not recipe inputs")
+
+
+def planned_metadata(job: dict, *, release_date: str | None = None) -> dict:
+    """Single projection from build target to immutable distribution metadata.
+
+    An accepted worker can be promoted later, but its original build date
+    remains part of this contract. Publication date is deliberately excluded.
+    """
+    result = {k:job[k] for k in ("version","triplet","linkage","license","features",
+                                "recipe_hash","source_pin","port")}
+    result.update(variant_id=job["id"], package_spec=job["package"],
+                  arch=job["triplet"].split("-")[0],
+                  channel="master" if job["yaml"]=="master" else "release",
+                  release_date=release_date if release_date is not None else job["release_date"],
+                  expected_variants=job.get("expected_variants",0))
+    if job["yaml"]=="master":
+        result["source_commit"]=job["source_ref"]
+    return result
+
+
+def require_planned_metadata(record: dict, job: dict, *, release_date: str | None = None) -> None:
+    expected = planned_metadata(job,release_date=release_date)
+    if not isinstance(record,dict):
+        raise ValueError("Distribution metadata differs from planned target")
+    for key,value in expected.items():
+        if record.get(key) != value:
+            raise ValueError("Distribution metadata differs from planned target on "+key)
+
+
+def resolve_source_pin(source: dict, row: dict) -> SourcePin:
+    """Resolve declared upstream source from recipe data and actual snapshot."""
+    return {"repository":source.get("repo",UPSTREAM_REPOSITORY),
+            "ref":row.get("source_ref") or row.get("ref") or
+                  source.get("ref","n${VERSION}").replace("${VERSION}",row["version"]),
+            "sha512":row.get("sha512") or source.get("sha512")}
+
+
+def validate_dated_record(record: dict) -> None:
+    if not record.get("release_date"):
+        raise ValueError("Native dated release metadata is required")
+    build_key(record)
+    if "revision" in record or record.get("channel") not in ("master", "release"):
+        raise ValueError("Invalid dated release identity")
+    if record.get("license") not in PUBLIC_LICENSES or record.get("port") != "ffmpeg":
+        raise ValueError("Invalid native package or license")
+    expected = variant_name(record["version"], 0, record["triplet"],
+                            record["linkage"], record["license"], recipe_hash=record["recipe_hash"])
+    if expected != record.get("variant_id"):
+        raise ValueError("Dated record disagrees with native variant identity")
+    if record.get("arch") != record["triplet"].split("-")[0]:
+        raise ValueError("Dated record disagrees with architecture")
+    date_suffix(record["release_date"])
+    if record.get("publication_date"):
+        date_suffix(record["publication_date"])
+        if record["publication_date"] < record["release_date"]:
+            raise ValueError("Publication date predates archive date")
+    if record["channel"] == "master":
+        if not re.fullmatch(r"[0-9a-f]{40}", record.get("source_commit", "")):
+            raise ValueError("Master requires the full pinned upstream commit")
+    elif not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", record["version"]):
+        raise ValueError("Tagged release requires a numeric upstream version")
+
+
+_VERSION = re.compile(r"(?:[0-9]+(?:\.[0-9]+){1,2}|master)\Z")
+_SHA = re.compile(r"[0-9a-f]{40}\Z", re.I)
+
+
+def version_name(value: str) -> str:
+    if not isinstance(value, str) or not _VERSION.fullmatch(value):
+        raise ValueError(f"Invalid FFmpeg YAML target: {value!r}")
+    return value
+
+
+def commit_sha(value: str) -> str:
+    if not isinstance(value, str) or not _SHA.fullmatch(value):
+        raise ValueError("Missing or invalid Git commit SHA")
+    return value.lower()

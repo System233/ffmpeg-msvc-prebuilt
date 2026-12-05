@@ -9,8 +9,9 @@ import re
 from pathlib import Path
 
 from .spec import _platform_applies
-from .targets import Target, load_targets
-from .versions import ROOT
+from .targets import Target, load_targets, ci_setting
+from .versions import ROOT, versions, has_source
+from .recipe import digest, overlay_identity, triplet_recipe
 
 DEPENDENCY_PORT = "ffmpeg-deps"
 _DESCRIPTION = "Generated FFmpeg dependency-only Port"
@@ -150,3 +151,45 @@ def generate_dependency_manifest(manifests: list[dict], destination: Path, *,
     (destination / "copyright").write_text(
         "FFmpeg dependency packages: see individual package copyrights.\n", encoding="utf-8")
     return by_triplet
+
+
+def dependency_plan(manifests: list[dict], targets, destination: Path, *, overlays: str | None = None):
+    """Generate dependency-only Port and stable cache identities; never query vcpkg."""
+    dep = destination / "ffmpeg-deps"
+    profiles = generate_dependency_manifest(manifests, dep, targets=tuple(targets))
+    manifest = json.loads((dep / "vcpkg.json").read_text(encoding="utf-8"))
+    tag = ci_setting("VCPKG_TAG")
+    overlays = overlays or overlay_identity()
+    # Download identity is the global declaration set, not files, sources or
+    # FFmpeg's version. Restores stay within the same vcpkg tag.
+    all_declarations = sorted({json.dumps(entry, sort_keys=True, separators=(",", ":"))
+        for feature in manifest["features"].values() for entry in feature["dependencies"]})
+    download_deps = digest(all_declarations)
+    download_prefix = f"ffbuild-downloads-{tag}-"
+    download_key = download_prefix + download_deps[:16]
+    seeds = []
+    for triplet, names in sorted(profiles.items()):
+        key = digest({"overlays": overlays, "triplet": triplet_recipe(triplet),
+                      "profiles": [manifest["features"][name]["dependencies"] for name in names]})
+        prefix = f"ffbuild-seed-{tag}-{triplet}-"
+        seeds.append({"triplet": triplet, "features": names,
+                      "key": prefix + key[:16], "prefix": prefix})
+    return {"seeds": seeds, "download_key": download_key, "download_prefix": download_prefix}
+
+
+def global_dependency_plan(ports: dict[str,Path], destination: Path, *, overlays: str | None = None) -> dict:
+    """One global dependency declaration set for CI and repair preparation."""
+    from .port import manifest_for
+    from .spec import resolve_features
+    from .versions import config
+    profiles = []
+    for name in [*(v for v in versions() if has_source(v)), "master"]:
+        if name in ports:
+            profiles.append(json.loads((ports[name]/"vcpkg.json").read_text(encoding="utf-8")))
+            if name != "master":
+                continue
+        # Always retain the normalized Master declaration as well as a
+        # selected real Master snapshot, deduplicated by dependency_plan.
+        recipe = config(name)
+        profiles.append(manifest_for(recipe,resolve_features(recipe,name),name))
+    return dependency_plan(profiles,load_targets(),destination,overlays=overlays)

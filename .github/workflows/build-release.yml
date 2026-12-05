@@ -65,6 +65,7 @@ jobs:
       seeds: ${{ steps.plan.outputs.seeds }}
       download_key: ${{ steps.plan.outputs.download_key }}
       download_prefix: ${{ steps.plan.outputs.download_prefix }}
+      parallel: ${{ steps.plan.outputs.parallel }}
       attempt: ${{ steps.plan.outputs.attempt }}
     steps:
       - uses: actions/checkout@v6
@@ -94,10 +95,12 @@ jobs:
       download_key: ${{ needs.plan.outputs.download_key }}
       download_prefix: ${{ needs.plan.outputs.download_prefix }}
   build:
+    name: build-${{ matrix.version }}
     needs: [plan, seed]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.seed.result == 'success' || needs.seed.result == 'skipped') && needs.plan.outputs.matrix != '[]' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' }}
     strategy:
       fail-fast: false
+      max-parallel: ${{ fromJSON(needs.plan.outputs.parallel) }}
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     uses: ./.github/workflows/build-version.yml
@@ -105,7 +108,6 @@ jobs:
       yaml: ${{ matrix.version }}
       planned: ${{ toJSON(matrix) }}
       plan_attempt: ${{ needs.plan.outputs.attempt }}
-      download_key: ${{ needs.plan.outputs.download_key }}
       dry_run: ${{ inputs.dry_run || false }}
       skip_release: ${{ inputs.skip_release || false }}
       skip_publish: ${{ inputs.skip_publish || (github.event_name == 'workflow_dispatch' && inputs.dry_run) || false }}

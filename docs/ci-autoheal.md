@@ -26,6 +26,46 @@ execution is authoritative; a newer failed execution cannot be replaced by
 an older success. Each hit remains bound to its original Plan generation,
 source and artifact digests. A new force dispatch does not reuse other runs. Ordinary human PRs continue tool validation.
 
+## Acceptance contract
+
+A PR's final gate uses the trusted base checkout to regenerate the exact
+required rows from the verified merge commit's YAML and patch blobs. It
+does not execute candidate scripts. The expected Feature closure, native
+target matrix, recipe identity and upstream pin must
+match the Plan, including an independently approved Master pin.
+
+The compact worker acceptance record contains the SDK case results, not
+just a report hash or a count. The producer and final verifier both require
+the exact public archive case set (Binary, Debug overlay, removed Debug,
+and requested CLI) plus the installed SDK cases for static targets.
+Missing, duplicate, unexpected, failed or unsupported runtime results are
+rejected. x86/x64 runtime execution cannot be skipped; cross-architecture
+runtime skips must explicitly state host incompatibility. The record
+also requires the exact Binary/Debug, metadata and internal audit assets.
+
+Public archive validation checks the distribution metadata against the
+planned target before running the native consumer. Each archive stage has
+its own CMake build tree. A failed pre-build cleanup cannot turn a stale
+executable into a passing result; best-effort cleanup after validation
+still does not invalidate completed evidence.
+
+These gates use the same production recipe compiler and native consumer
+implementation, with independent inputs and independently enumerated
+case-oracle tests. They do not provide OS-level isolation from malicious
+code running inside a native Worker. A scoped source audit and separate
+trusted PR gate remain essential. Native consumer probes validate SDK
+integration, not full FFmpeg codec/filter behavior.
+
+The GitHub API adapter owns production workflow identity and bounded
+run discovery. Display names are not used to authenticate production
+runs. Required execution steps use stable workflow IDs; the verifier
+maps them to REST-visible names using the authenticated producer commit's
+workflow definition. The final PR gate uses the authenticated base commit.
+Historical Git blobs are read as data and never executed. Missing producer
+objects or stable step IDs fail closed, without a fallback name table.
+All version Plan readers share structural, generation and path checks;
+authorization and repository-commit checks remain specific to each caller.
+
 ## Repair constraints
 
 Only authorized version YAML declarations and newly added source patches may

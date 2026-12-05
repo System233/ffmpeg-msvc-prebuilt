@@ -148,7 +148,7 @@ class DynamicCIConfiguration(unittest.TestCase):
             self.assertEqual(env["VCPKG_DOWNLOADS"],emitted["downloads_dir"])
             self.assertNotIn("triplets",emitted)
             with patch.dict(os.environ,env):
-                from ffbuild.recipe_plan import global_dependency_plan
+                from ffbuild.deps import global_dependency_plan
                 source = global_dependency_plan({},Path(directory)/"deps")
                 self.assertIn("2031.02.03",source["download_key"])
 
@@ -159,13 +159,14 @@ class DynamicCIConfiguration(unittest.TestCase):
         from unittest.mock import Mock
         with patch.dict(os.environ,{"TRIPLETS":"x64-windows","LICENSES":"lgpl","LINKAGES":"shared"}):
             rows,_=build_requests(version="8.1.3")
-            rows[0].update(id="one",abi_hash="a"*64)
+            from native_fixture import recipe_fixture
+            recipe_fixture(rows[0],"a"*64)
             state=Mock()
-            state.find_abi.side_effect=AssertionError("No catalog read during force")
+            state.find_build.side_effect=AssertionError("No catalog read during force")
             state.latest_release.side_effect=AssertionError("No catalog read during force")
             plan=plan_builds({"schema":3,"jobs":rows},state=state,force=True)
             self.assertEqual(rows,plan["jobs"])
-            state.find_abi.assert_not_called()
+            state.find_build.assert_not_called()
             state.latest_release.assert_not_called()
 
     def test_master_requires_actual_pin_and_arm_sdk_uses_declaration(self):
@@ -214,6 +215,7 @@ class ManualValidationScope(unittest.TestCase):
         env = {"GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "workflow_dispatch",
                "GITHUB_SHA": sha, "TARGET_VERSION": "8.1.3", "VALIDATION_ONLY": "true",
                "SKIP_PUBLISH": "true", "TARGET_ARCH": "arm-windows", "TARGET_LICENSE": "gpl"}
+        env.update(GITHUB_REPOSITORY="test/repo",GITHUB_WORKFLOW_REF="test/repo/.github/workflows/build-release.yml@refs/heads/main")
         payload = {"inputs": {"yaml": "8.1.3", "dry_run": "true",
                               "target_arch": "arm-windows", "target_license": "gpl"}}
         with patch.object(release_trigger, "git", return_value=sha), \

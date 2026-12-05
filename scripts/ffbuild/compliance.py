@@ -23,7 +23,7 @@ from .versions import ROOT, GENERATED_PORTS, config
 from .spec import resolve_features
 from .port import ffmpeg_port_name
 from .license_policy import POLICY_VERSION, scoped_compatibility, same_expression
-from .identity import PACKAGE_FORMAT_VERSION
+from .identity import PACKAGE_FORMAT_VERSION, resolve_source_pin
 
 _NAME = re.compile(r"^[a-z0-9][a-z0-9+.-]*$")
 LICENSE_DECLARATIONS = ROOT / "licenses"
@@ -536,13 +536,9 @@ def _source_provenance(job: dict) -> dict:
         if not patch.is_file():
             raise FileNotFoundError(f"Provenance patch missing: {name}")
         files.append({"path": f"patches/{name}", "sha256": _sha256(patch.read_bytes())})
-    return {
-        "upstream_repository": source.get("repo", "ffmpeg/ffmpeg"),
-        "upstream_ref": job.get("source_ref") or job.get("ref") or source.get("ref", f"n{job['version']}").replace(
-            "${VERSION}", job["version"]),
-        "source_sha512": job.get("sha512") or source.get("sha512", ""),
-        "patches": files,
-    }
+    pin = resolve_source_pin(source,job)
+    return {"upstream_repository":pin["repository"],"upstream_ref":pin["ref"],
+            "source_sha512":pin["sha512"],"patches":files}
 
 
 def compliance_files(installed_root: Path, job: dict, *,
@@ -654,7 +650,6 @@ def compliance_files(installed_root: Path, job: dict, *,
         "variant_id": job["id"],
         "abi_hash": job.get("abi_hash"),
         "recipe_hash": job.get("recipe_hash"),
-        "validation_hash": job.get("validation_hash"),
         "release_date": job.get("release_date"),
         "package_spec": job["package"],
         "triplet": triplet,

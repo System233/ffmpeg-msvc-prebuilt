@@ -12,7 +12,7 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .models import commit_sha
+from ..identity import commit_sha
 from .scope import _tree, check_pr, check_series, version_recipe_changed
 from .series import git
 from ..release_trigger import automatic_pr
