@@ -1,0 +1,6 @@
+extends: '5.1'
+source:
+  method: git
+  repo: ffmpeg/ffmpeg
+  ref: n${VERSION}
+  sha512: 4945e9692cd67ac89b0ec0c283938e74baf52d5add14556084214b56e9db83f38d5e27b348165b1f6405a25f5a80215f2f8a61c3603ecbfadc6a0e9fa5aa4aaa
