@@ -8,7 +8,7 @@ class ToolLayoutTests(unittest.TestCase):
         from ffbuild.package import package_job
         with TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            with self.assertRaisesRegex(ValueError, "Native dated Build Plan"):
+            with self.assertRaisesRegex(ValueError, "Full recipe identity required"):
                 package_job(directory, {"port": "ffmpeg"}, directory / "out")
             self.assertFalse((directory / "out").exists())
 

@@ -6,9 +6,8 @@ from unittest.mock import Mock, patch
 
 from ffbuild.autoheal import collect as collector
 from ffbuild.acceptance import target_identity
-from ffbuild.recipe_plan import make_version_plan
+from ffbuild.planner import make_version_plan
 from ffbuild.catalog import write_json
-from ffbuild.recipe import overlay_identity
 from ffbuild.targets import load_targets
 from ffbuild.state import PublishedState
 
@@ -46,8 +45,8 @@ class CollectLifecycle(unittest.TestCase):
                      "commit":"a"*40,"sha512":"b"*128}
             plan,_=make_version_plan("master",request=request,targets=load_targets(),
                 state=PublishedState(directory=root/"data"),force=True,
-                destination=root/"planned",overlays=overlay_identity())
-            with patch("ffbuild.recipe_plan.make_version_plan",side_effect=AssertionError("planner")), \
+                destination=root/"planned")
+            with patch("ffbuild.planner.make_version_plan",side_effect=AssertionError("planner")), \
                  patch("ffbuild.state.PublishedState",side_effect=AssertionError("catalog")):
                 actual=collector.current_targets("master",request,root/"compiled")
             self.assertEqual({target_identity(r):r for r in plan["required"]},actual)
@@ -97,7 +96,7 @@ class CollectLifecycle(unittest.TestCase):
                 request={"yaml":version,"date":"2026-12-04","repository_commit":SHA,
                          "production":True,"plan_attempt":1}
                 plan,_=make_version_plan(version,request=request,targets=load_targets(),state=state,
-                         force=True,destination=plan_root,overlays=overlay_identity())
+                         force=True,destination=plan_root)
                 plans[version]=plan
                 write_json(plan_root/"versions"/version/"ffbuild-plan.json",plan)
             def download(run_id,name,folder):

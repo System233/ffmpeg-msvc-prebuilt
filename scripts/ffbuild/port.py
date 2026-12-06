@@ -16,7 +16,7 @@ import shutil
 from pathlib import Path
 
 from .spec import FeatureSet, _items, read_spec, resolve_features
-from .identity import UPSTREAM_REPOSITORY, RELEASE_VERSION
+from .identity import UPSTREAM_REPOSITORY, RELEASE_VERSION, FFMPEG_PORT
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,10 +24,10 @@ ROOT = Path(__file__).resolve().parents[2]
 def ffmpeg_port_name(version: str) -> str:
     """Unique generated directory name, NOT a vcpkg package identity."""
     if version == "master":
-        return "ffmpeg-master"
+        return FFMPEG_PORT + "-master"
     if not RELEASE_VERSION.fullmatch(version):
         raise ValueError(f"Invalid FFmpeg version for vcpkg Port: {version!r}")
-    return "ffmpeg-" + version.replace(".", "-")
+    return FFMPEG_PORT + "-" + version.replace(".", "-")
 
 
 def _cmake(value: object) -> str:
@@ -42,18 +42,17 @@ def _entry_name(entry: str | dict) -> str:
     return entry if isinstance(entry, str) else entry["name"]
 
 
-def manifest_for(config: dict, spec: FeatureSet, version: str,
-                 package_name: str = "ffmpeg") -> dict:
+def manifest_for(spec: FeatureSet, version: str) -> dict:
     """Translate feature edges into vcpkg's native additive feature schema."""
     output: dict[str, dict] = {}
     for name, info in spec.definitions.items():
         external = list(spec.packages.get(name, ()))
-        refs: dict[tuple[str, str], set[str]] = {}
+        refs: dict[str, set[str]] = {}
         for target, platform in spec.references.get(name, ()):
             actual_platform = platform or spec.definitions[target].get("platform", "")
-            refs.setdefault((package_name, actual_platform), set()).add(target)
-        for (port, platform), children in sorted(refs.items()):
-            item: dict = {"name": port, "features": sorted(children)}
+            refs.setdefault(actual_platform, set()).add(target)
+        for platform, children in sorted(refs.items()):
+            item: dict = {"name": FFMPEG_PORT, "features": sorted(children)}
             if platform:
                 item["platform"] = platform
             external.append(item)
@@ -62,7 +61,7 @@ def manifest_for(config: dict, spec: FeatureSet, version: str,
             node["dependencies"] = external
         output[name] = node
     return {
-        "name": package_name, ("version-string" if version == "master" else "version"): version,
+        "name": FFMPEG_PORT, ("version-string" if version == "master" else "version"): version,
         "description": f"FFmpeg {version} build for MSVC",
         "homepage": "https://ffmpeg.org", "license": None,
         "dependencies": list(spec.host_packages),
@@ -114,9 +113,9 @@ def _policy_script(spec: FeatureSet) -> str:
 
 def generate_port(config_name: str, *, destination: Path, ref: str = "",
                   sha512: str = "", source_version: str | None = None,
-                  source_root: Path = ROOT) -> Path:
+                  source_root: Path = ROOT, configuration: dict | None = None) -> Path:
     """Compile recipe data; always load the build engine from the trusted root."""
-    config, _ = read_spec(config_name, directory=source_root / "ffmpeg")
+    config = configuration if configuration is not None else read_spec(config_name, directory=source_root / "ffmpeg")[0]
     from .master import recipe_snapshot
     recipe_only = (config_name == "master" and
                    dict(ref=source_version, commit=ref, sha512=sha512) == recipe_snapshot())
@@ -140,7 +139,7 @@ def generate_port(config_name: str, *, destination: Path, ref: str = "",
         raise ValueError("Invalid Master recipe-only source identity")
     features = resolve_features(config, config_name if config_name != "master" else version.split("-", 1)[0])
     port_name = ffmpeg_port_name(config_name)
-    manifest = manifest_for(config, features, version, "ffmpeg")
+    manifest = manifest_for(features, version)
 
     port = destination / port_name
     port.mkdir(parents=True, exist_ok=True)
@@ -161,11 +160,7 @@ def generate_port(config_name: str, *, destination: Path, ref: str = "",
         patch_refs.append(f"patches/{target}")
     (port / "vcpkg.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
                                          encoding="utf-8")
-    policy = _policy_script(features)
-    (port / "policy.cmake").write_text(policy, encoding="utf-8")
-    # The original builder includes ../constraints.cmake itself. Keep the
-    # version-qualified policy byte-identical and never bypass that guard.
-    (port / "constraints.cmake").write_text(policy, encoding="utf-8")
+    (port / "constraints.cmake").write_text(_policy_script(features), encoding="utf-8")
 
     # Preserve the original build engine byte-for-byte. This also preserves
     # ARM gas-preprocessor handling, native SDK/CRT flags, host bin2c/opstool,

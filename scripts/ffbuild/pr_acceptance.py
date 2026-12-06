@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from .acceptance import target_identity
 from . import github
 from .identity import commit_sha
-from .planner import require_coverage, plan_file, plan_files, read_version_plan, scheduled_rows, reuse_rows
+from .planner import PLAN_SCHEMA, plan_file, plan_files, read_version_plan, resolve_plan
 from .run_artifacts import plan_artifact, verify_workers
 from .state import PublishedState, check_reuse
 from .targets import load_targets, require_complete_targets
@@ -36,18 +36,18 @@ def derive_required(version: str, plan: Mapping[str, Any], *, pr: dict, source: 
 def verify_matrix(plan: Mapping[str, Any], path: Path, *, version: str, run_id: int,
                   generation: int, commit: str, pr_number: int,
                   history: list, artifacts: list[dict], state: PublishedState, expected_rows: list[dict]) -> None:
-    if plan.get("schema") != 3 or plan.get("blocked") or "required" not in plan:
+    if plan.get("schema") != PLAN_SCHEMA or "required" not in plan:
         raise ValueError("Missing complete PR acceptance matrix")
-    require_coverage(plan)
+    jobs, reused = resolve_plan(plan)
     require_complete_targets(plan["required"], version=version, targets=load_targets())
     if {r["id"]:r for r in plan["required"]} != {r["id"]:r for r in expected_rows}:
         raise ValueError("PR Plan differs from independently derived target recipes")
     identities = {target_identity(row) for row in plan["required"]}
     if len(identities) != len(plan["required"]):
         raise ValueError("Duplicate PR acceptance identity")
-    verify_workers(scheduled_rows(plan),history,generation,artifacts,run_id=run_id,
+    verify_workers(jobs,history,generation,artifacts,run_id=run_id,
                    plan_file_path=path,repository_commit=commit)
-    for entry in reuse_rows(plan):
+    for entry in reused:
         row = entry["job"]
         if "worker" in entry:
             continue
@@ -56,7 +56,7 @@ def verify_matrix(plan: Mapping[str, Any], path: Path, *, version: str, run_id: 
         current = state.find_build(row)
         if current != record:
             raise ValueError("Published acceptance changed since planning; replan")
-    verify_reuse(reuse_rows(plan), pr_number=pr_number)
+    verify_reuse(reused, pr_number=pr_number)
 
 
 def verify(*, environ=None, state=None) -> None:

@@ -12,7 +12,6 @@ from unittest import mock
 
 from native_fixture import scan_fixture, install_abi
 from ffbuild.state import PublishedState
-from ffbuild.versions import validate_variant
 from ffbuild.generation import generate_ports
 from ffvcpkg import command
 from ffbuild.spec import FeatureSet, _platform_applies
@@ -20,6 +19,7 @@ from ffbuild.port import _policy_script
 from ffbuild.process import run_bounded
 from ffbuild.package import package_job
 from ffbuild.targets import Target, compile_target
+from ffbuild.spec import resolve_features
 from ffbuild.versions import config
 
 
@@ -30,7 +30,7 @@ class PolicyTests(unittest.TestCase):
             (package / "CONTROL").write_text("Version: 3.4.14\n\nFeature: license-nonfree\n",encoding="utf-8")
             (package / "BUILD_INFO").write_text("LibraryLinkage: dynamic\n", encoding="utf-8")
             job = scan_fixture(version="3.4.14", targets=(
-                Target("ffmpeg[all-lgpl]", "x64-windows", ("all-lgpl",)),))["jobs"][0]
+                Target("x64-windows", ("all-lgpl",)),))["jobs"][0]
             install_abi(package, job)
             with self.assertRaisesRegex(ValueError, "license mismatch"):
                 package_job(package, job, package)
@@ -40,16 +40,16 @@ class PolicyTests(unittest.TestCase):
         from ffbuild.targets import load_targets
         from ffbuild.versions import config
         from ffbuild.spec import resolve_features
-        self.assertEqual([], validate_variant("3.4.14", "lgpl"))
-        self.assertEqual([], validate_variant("3.4.14", "gpl"))
-        self.assertEqual([], validate_variant("3.4.14", "nonfree"))
-        self.assertEqual([], validate_variant("8.1.3", "lgpl"))
         graph = resolve_features(config("3.4.14"), "3.4.14")
+        for license_ in ("lgpl", "gpl", "nonfree"):
+            self.assertEqual([], graph.policy_errors(graph.closure([f"all-{license_}"])))
+        modern = resolve_features(config("8.1.3"), "8.1.3")
+        self.assertEqual([], modern.policy_errors(modern.closure(["all-lgpl"])))
         self.assertNotIn("openssl", graph.closure(["all-lgpl"]))
         self.assertNotIn("openssl", graph.closure(["all-gpl"]))
         self.assertIn("openssl", graph.closure(["all-nonfree"]))
-        scheduled, blocked = build_requests(version="3.4.14", targets=load_targets())
-        self.assertEqual((16, 0), (len(scheduled), len(blocked)))
+        scheduled = build_requests(version="3.4.14", targets=load_targets())
+        self.assertEqual(16, len(scheduled))
 
     def test_requires_and_conflicts_do_not_add_dependencies(self):
         registry = {"codec": {"requires": ["feature:base", "package:opus"],
@@ -67,7 +67,7 @@ class PolicyTests(unittest.TestCase):
     def test_generated_port_enforces_license_without_python(self):
         with tempfile.TemporaryDirectory() as tmp:
             port = generate_ports(["3.4.14"], output=Path(tmp))[0]
-            constraints = port / "policy.cmake"
+            constraints = port / "constraints.cmake"
             self.assertTrue(constraints.is_file())
             script = Path(tmp) / "check.cmake"
             for flags, allowed in (("all-lgpl;lgpl;openssl", False),
@@ -102,15 +102,15 @@ class PolicyTests(unittest.TestCase):
 
 class HashAndStateTests(unittest.TestCase):
     def test_feature_closure_is_deterministic(self):
-        target = Target("ffmpeg[all-lgpl,static]", "x64-windows", ("all-lgpl", "static"))
-        self.assertEqual(compile_target(config("8.1.3"), "8.1.3", target),
-                         compile_target(config("8.1.3"), "8.1.3", target))
+        target = Target("x64-windows", ("all-lgpl", "static"))
+        self.assertEqual(compile_target(resolve_features(config("8.1.3"), "8.1.3"), target),
+                         compile_target(resolve_features(config("8.1.3"), "8.1.3"), target))
 
     def test_distinct_feature_requests_remain_distinct(self):
-        lgpl = compile_target(config("8.1.3"), "8.1.3",
-                              Target("ffmpeg[all-lgpl,static]", "x64-windows", ("all-lgpl", "static")))
-        base = compile_target(config("8.1.3"), "8.1.3",
-                              Target("ffmpeg[base,static]", "x64-windows", ("base", "static")))
+        lgpl = compile_target(resolve_features(config("8.1.3"), "8.1.3"),
+                              Target("x64-windows", ("all-lgpl", "static")))
+        base = compile_target(resolve_features(config("8.1.3"), "8.1.3"),
+                              Target("x64-windows", ("base", "static")))
         self.assertEqual((lgpl["license"], lgpl["linkage"]), (base["license"], base["linkage"]))
         self.assertNotEqual(lgpl["features"], base["features"])
 
@@ -124,13 +124,15 @@ class HashAndStateTests(unittest.TestCase):
                     "tag": "ffmpeg-8.1.3-r3", "date": "2026-11-25",
                     "variants": {"x64-windows-static-lgpl": {"binary": {
                         "file": "archive.zip", "size": 1, "sha256": "b"*64, "url": "https://example.org/archive.zip"}}}}]})
-            job=scan_fixture(version="8.1.3",targets=(Target("ffmpeg[all-lgpl,static]","x64-windows",("all-lgpl","static")),))["jobs"][0]
+            job=scan_fixture(version="8.1.3",targets=(Target("x64-windows",("all-lgpl","static")),))["jobs"][0]
             self.assertIsNone(PublishedState(directory=root).find_build(job))
 
     def test_master_and_stable_builds_do_not_share_source(self):
-        jobs = scan_fixture(selected_versions=["8.1.3","master"], snapshot={
-            "ref":"n9.1-12-gabcdef0","sha512":"a"*128,"commit":"a"*40},
-            targets=(Target("ffmpeg[all-lgpl,static]", "x64-windows", ("all-lgpl","static")),))["jobs"]
+        pin = {"ref":"n9.1-12-gabcdef0","sha512":"a"*128,"commit":"a"*40}
+        targets = (Target("x64-windows",("all-lgpl","static")),)
+        jobs = [job for version in ("8.1.3","master")
+                for job in scan_fixture(version=version,
+                    snapshot=pin if version=="master" else None,targets=targets)["jobs"]]
         self.assertEqual(2, len(jobs))
         for job in jobs:
             if job["yaml"] == "master":
@@ -239,8 +241,8 @@ class NativePlatformFeatureTests(unittest.TestCase):
         for version, triplet, package, disabled in samples:
             with self.subTest(version=version, triplet=triplet):
                 roots = tuple(package.split("[", 1)[1].removesuffix("]").split(","))
-                result = compile_target(config(version), version,
-                                        Target(package, triplet, roots))
+                result = compile_target(resolve_features(config(version), version),
+                                        Target(triplet, roots))
                 for feature in disabled:
                     self.assertNotIn(feature, result["features"])
                 self.assertIn("base", result["features"])

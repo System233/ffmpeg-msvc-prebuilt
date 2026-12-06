@@ -77,10 +77,13 @@ class NativeValidation(unittest.TestCase):
                 for name in names:
                     pe(trees/"ffmpeg-tester"/f"{triplet}-{suffix}"/name,machine)
             pe(prefix/"tools/ffmpeg/ffmpeg.exe",machine)
-            job = {"yaml":"8.1.3","triplet":triplet,"package":"ffmpeg[all-gpl]","features":["ffmpeg"],"linkage":"shared"}
+            job = {"yaml":"8.1.3","triplet":triplet,"package":"ffmpeg[base]","features":["ffmpeg"],
+                   "license":"lgpl","linkage":"shared"}
+            package=packages/f"ffmpeg_{triplet}"
+            package.mkdir(parents=True)
+            (package/"CONTROL").write_text("Package: ffmpeg\nVersion: 8.1.3\nPort-Version: 0\n\nFeature: ffmpeg\n")
+            (package/"BUILD_INFO").write_text("LibraryLinkage: dynamic\n")
             with mock.patch.object(build,"_layout_paths",return_value=(installed,trees,packages)), \
-                 mock.patch.object(build,"_read_control",return_value=(None,None,{"ffmpeg","core"},None)), \
-                 mock.patch.object(build,"_layout",return_value="shared"), \
                  mock.patch.object(build,"can_execute",return_value=False), \
                  mock.patch.object(build,"validate_installed",
                      side_effect=lambda *a, **kw: consumer_evidence(
@@ -92,6 +95,10 @@ class NativeValidation(unittest.TestCase):
                 self.assertEqual(68, len(result["consumer_cases"]))
                 sdk.assert_called_once()
                 run.assert_not_called()
+                (package/"BUILD_INFO").write_text("LibraryLinkage: unknown\n")
+                with self.assertRaisesRegex(build.BuildFailure,"Invalid LibraryLinkage"):
+                    build.verify_outputs(job)
+                (package/"BUILD_INFO").write_text("LibraryLinkage: dynamic\n")
                 pe(prefix/"bin/avcodec-1.dll",0x8664)
                 with self.assertRaisesRegex(build.BuildFailure,"architecture mismatch"):
                     build.verify_outputs(job)
@@ -202,7 +209,7 @@ class NativeValidation(unittest.TestCase):
                 with mock.patch.object(build,"runtime_dir",return_value=root/"runtime"), \
                      mock.patch.object(repair,"git_text",return_value=sha):
                     prepared=repair.prepare_workspace(workspace)
-                    self.assertEqual(["arm64-windows","x64-windows"],json.loads(prepared["triplets"]))
+                    self.assertEqual(["arm64-windows","x64-windows"],[s["triplet"] for s in json.loads(prepared["seeds"])])
                     ports={v:root/"runtime/ports"/ffmpeg_port_name(v) for v in workspace["targets"]}
                     self.assertEqual(2,len(set(ports.values())))
                     for port in ports.values():
@@ -225,10 +232,10 @@ class NativeValidation(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError,"context was modified"):
                             build.context()
                     with mock.patch.object(build,"prefetch_source") as source, \
-                         mock.patch.object(build,"prepare_port") as port, \
-                         mock.patch.object(build,"bindings",return_value={"context_sha256":"fixture"}):
+                         mock.patch.object(build,"generate_ports",side_effect=AssertionError("Repeated Port generation")), \
+                         mock.patch.object(build,"check_worktree"), \
+                         mock.patch.object(build,"bindings",return_value={"context_sha256":"fixture","contract_sha256":prepared["contract_sha256"]}):
                         build.preflight(workspace)
-                    self.assertEqual(2,port.call_count)
                     self.assertEqual(2,source.call_count)
             finally:
                 os.chdir(old)
@@ -274,15 +281,33 @@ class NativeValidation(unittest.TestCase):
     def test_preflight_only_prepares_source_and_toolchain(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
-            data={"targets":{"8.1.3":{"triplets":["x64-windows"]}}}
-            with mock.patch.object(build,"prepare_port") as port, \
+            data={"base_sha":"a"*40,"targets":{"8.1.3":{"triplets":["x64-windows"],"allow_new":False}}}
+            with mock.patch.object(build,"require_port_contract") as port, \
+                 mock.patch.object(build,"check_worktree"), \
                  mock.patch.object(build,"prefetch_source") as source, \
                  mock.patch.object(build,"runtime_dir",return_value=root), \
                  mock.patch.object(build,"bindings",return_value={"context_sha256":"a"}):
                 build.preflight(data)
-            port.assert_called_once_with(data["targets"]["8.1.3"],data)
+            port.assert_called_once_with(root/"ports/ffmpeg-8-1-3","8.1.3")
             source.assert_called_once_with(data["targets"]["8.1.3"])
             self.assertTrue((root/"ready.json").is_file())
+
+    def test_prepare_exports_bindings_once_and_only_cache_outputs(self):
+        from ffbuild.autoheal.cli import main
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            result={"base":"a"*40,"context_sha256":"b"*64,"contract_sha256":"c"*64,
+                    "download_key":"download","download_prefix":"prefix","seeds":"[]"}
+            with mock.patch("ffbuild.autoheal.workspace.prepare_collected",return_value=result.copy()) as prepare, \
+                 mock.patch.dict(os.environ,{"GITHUB_ENV":str(root/"env"),"GITHUB_OUTPUT":str(root/"out")}):
+                main(["prepare","--collection",str(root/"collection"),"--collection-sha256","d"*64])
+            prepare.assert_called_once_with(root/"collection","d"*64)
+            self.assertEqual({"FFBUILD_REPAIR_BASE":result["base"],
+                              "FFBUILD_REPAIR_CONTEXT_SHA256":result["context_sha256"],
+                              "FFBUILD_REPAIR_CONTRACT_SHA256":result["contract_sha256"]},
+                             dict(line.split("=",1) for line in (root/"env").read_text().splitlines()))
+            self.assertEqual({k:result[k] for k in ("download_key","download_prefix","seeds")},
+                             dict(line.split("=",1) for line in (root/"out").read_text().splitlines()))
 
     def test_audit_artifacts_are_attempt_scoped(self):
         import yaml
@@ -294,10 +319,13 @@ class NativeValidation(unittest.TestCase):
                 if step.get("uses", "").startswith("actions/upload-artifact") and name.startswith("autoheal-"):
                     self.assertIn("a${{ github.run_attempt }}", name)
                 if step.get("uses", "").startswith("actions/download-artifact"):
-                    producer, output = name.removeprefix("${{ needs.").removesuffix(" }}").split(".outputs.")
+                    producer, output = step["with"]["artifact-ids"].removeprefix("${{ needs.").removesuffix(" }}").split(".outputs.")
                     self.assertIn(producer, job["needs"])
-                    self.assertIn(output, jobs[producer]["outputs"])
-                    self.assertIn("a${{ github.run_attempt }}", jobs[producer]["outputs"][output])
+                    binding = jobs[producer]["outputs"][output]
+                    upload_id = binding.removeprefix("${{ steps.").removesuffix(".outputs.artifact-id }}")
+                    upload, = [s for s in jobs[producer]["steps"] if s.get("id")==upload_id]
+                    self.assertTrue(upload["uses"].startswith("actions/upload-artifact"))
+                    self.assertIn("a${{ github.run_attempt }}",upload["with"]["name"])
         self.assertEqual("${{ needs.audit.outputs.attempt }}", jobs["deliver"]["env"]["FFBUILD_AUDIT_ATTEMPT"])
 
     def test_native_feedback_preserves_results_and_redacts_logs(self):

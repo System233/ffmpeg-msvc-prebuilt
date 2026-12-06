@@ -18,5 +18,4 @@ jobs:
     uses: ./.github/workflows/build-release.yml
     with:
       dry_run: ${{ github.ref != 'refs/heads/main' }}
-      skip_publish: ${{ github.ref != 'refs/heads/main' }}
     secrets: inherit

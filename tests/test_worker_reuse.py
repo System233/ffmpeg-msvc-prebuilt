@@ -4,12 +4,13 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from ffbuild.targets import ci_setting
 from unittest.mock import patch
 import os
 
 from ffbuild import acceptance, worker_reuse
 from native_fixture import successful_worker
-from ffbuild.recipe import rows_for
+from ffbuild.recipe import rows_for, tree_hash
 from ffbuild.generation import generate_ports
 from ffbuild.targets import load_targets, select_targets
 from ffbuild.planner import plan_builds
@@ -26,7 +27,7 @@ class WorkerReuse(unittest.TestCase):
             plans = []
             evidence = {}
             for version,port in zip(versions,ports):
-                rows = rows_for(version,port,targets=load_targets(),date="2026-12-04")
+                rows = rows_for(version,tree_hash(port),targets=load_targets(),date="2026-12-04")
                 plan = plan_builds({"schema":3,"jobs":rows},state=state,force=True)
                 plans.append(plan)
                 for row in rows:
@@ -41,7 +42,7 @@ class WorkerReuse(unittest.TestCase):
             self.assertEqual([0,0,0,16],[len(p["jobs"]) for p in plans])
 
     def test_complete_reuse_has_publication_but_no_seed_or_worker(self):
-        from ffbuild.recipe_plan import workflow_plan
+        from ffbuild.planner import workflow_plan
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state = PublishedState(directory=root/"data")
@@ -53,9 +54,9 @@ class WorkerReuse(unittest.TestCase):
             env = {"GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"42","GITHUB_ACTIONS":"true",
                    "GITHUB_SHA":"a"*40,"GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"workflow_dispatch",
                    "GITHUB_REPOSITORY":"test/repo","GITHUB_WORKFLOW_REF":"test/repo/.github/workflows/build-all.yml@refs/heads/main"}
-            with patch("ffbuild.recipe_plan.select_targets",return_value=select_targets(arch="x64-windows")), \
+            with patch("ffbuild.planner.select_targets",return_value=select_targets(arch="x64-windows")), \
                  patch("ffbuild.release_trigger.maintained_targets",return_value=["8.1.3"]), \
-                 patch("ffbuild.recipe_plan.PublishedState",return_value=state), \
+                 patch("ffbuild.planner.PublishedState",return_value=state), \
                  patch.object(worker_reuse,"discover",side_effect=discover), \
                  patch("ffbuild.deps.dependency_plan",side_effect=AssertionError("Unexpected seed")):
                 result = workflow_plan(env, {}, destination=root/"plan")
@@ -70,7 +71,7 @@ class WorkerReuse(unittest.TestCase):
             self.assertFalse((root/"plan/dependencies").exists())
 
     def test_force_retry_reuses_only_previous_attempts(self):
-        from ffbuild.recipe_plan import workflow_plan
+        from ffbuild.planner import workflow_plan
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             state=PublishedState(directory=root/"data")
@@ -84,9 +85,9 @@ class WorkerReuse(unittest.TestCase):
                  "TARGET_VERSION":"8.1.3","REQUESTED_FORCE":"true","GITHUB_EVENT_NAME":"workflow_dispatch",
                  "GITHUB_REPOSITORY":"test/repo","GITHUB_WORKFLOW_REF":"test/repo/.github/workflows/build-release.yml@refs/heads/main"}
             gate={"version":"8.1.3","date":"2026-12-04","production":"true","ref":"","commit":"","sha512":""}
-            with patch("ffbuild.recipe_plan.select_targets",return_value=select_targets(arch="x64-windows")), \
+            with patch("ffbuild.planner.select_targets",return_value=select_targets(arch="x64-windows")), \
                  patch("ffbuild.release_trigger.build_gate",return_value=gate), \
-                 patch("ffbuild.recipe_plan.PublishedState",return_value=state), \
+                 patch("ffbuild.planner.PublishedState",return_value=state), \
                  patch.object(worker_reuse,"discover",side_effect=discover), \
                  patch("ffbuild.deps.dependency_plan",side_effect=AssertionError("Unexpected seed")):
                 result=workflow_plan(env,{},destination=root/"plan")
@@ -98,7 +99,7 @@ class WorkerReuse(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             port,=generate_ports(["8.1.3"],output=root)
-            row=rows_for("8.1.3",port,targets=load_targets(),date="2026-12-04")[0]
+            row=rows_for("8.1.3",tree_hash(port),targets=load_targets(),date="2026-12-04")[0]
             key=acceptance.target_identity(row)
             run={"id":42,"run_attempt":3,"status":"in_progress"}
             with patch.object(worker_reuse.github,"repository",return_value="test/repo"), \
@@ -128,9 +129,9 @@ class WorkerReuse(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             port,=generate_ports(["8.1.3"],output=root/"ports")
-            row=rows_for("8.1.3",port,targets=load_targets(),date="2026-12-03")[0]
+            row=rows_for("8.1.3",tree_hash(port),targets=load_targets(),date="2026-12-03")[0]
             plan=plan_builds({"schema":3,"jobs":[row]},force=True,state=PublishedState(directory=root/"data"))
-            plan["request"]={"yaml":"8.1.3","date":row["release_date"],"production":True,"plan_attempt":1,"repository_commit":"d"*40}
+            plan["request"]={"yaml":"8.1.3","date":row["release_date"],"production":True,"plan_attempt":1,"repository_commit":"d"*40,"ref":"","commit":"","sha512":"","vcpkg_tag":ci_setting("VCPKG_TAG")}
             shared=root/"ffbuild-plans-a1"
             path=shared/"versions/8.1.3/ffbuild-plan.json"
             path.parent.mkdir(parents=True)

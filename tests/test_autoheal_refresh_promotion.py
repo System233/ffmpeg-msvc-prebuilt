@@ -10,7 +10,7 @@ from ffbuild.identity import file_sha256
 from unittest.mock import patch, Mock
 
 from ffbuild.autoheal import audit, delivery, projection, promotion, refresh, scope, series
-from ffbuild.recipe_plan import make_version_plan
+from ffbuild.planner import make_version_plan
 from ffbuild.targets import load_targets
 from ffbuild.state import PublishedState
 from ffbuild.acceptance import target_identity
@@ -277,8 +277,7 @@ class PromotionTests(unittest.TestCase):
         resolver=Mock(return_value=PIN)
         upstream=Mock(side_effect=AssertionError("Must use accepted repaired pin"))
         plan,_=make_version_plan("master",request={"date":"2026-12-04","repository_commit":"c"*40},
-                  targets=load_targets(),state=state,force=False,destination=root,
-                  overlays="d"*64,automatic=True,master_resolver=upstream,promotion_resolver=resolver)
+                  targets=load_targets(),state=state,force=False,destination=root,automatic=True,master_resolver=upstream,promotion_resolver=resolver)
         self.assertEqual(PIN,{k:plan["request"][k] for k in PIN})
         self.assertEqual(16,len(plan["jobs"]))
         evidence={target_identity(row):{"record":{"target":target_identity(row),"variant":row["id"]},

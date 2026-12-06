@@ -55,7 +55,7 @@ class NativeRecipeCache(unittest.TestCase):
             dep = root / "generated" / "ffmpeg-deps"
             profiles = generate_dependency_manifest(
                 [json.loads((ffmpeg / "vcpkg.json").read_text())], dep,
-                targets=(Target("ffmpeg[extra]", "x64-windows", ("extra",)),),
+                targets=(Target("x64-windows", ("extra",)),),
                 tester=json.loads((tester / "vcpkg.json").read_text()))
             env = dict(os.environ, VCPKG_ROOT=str(vcpkg), FFVCPKG_BIN=str(vcpkg / binary.name),
                        VCPKG_DOWNLOADS=str(binary.parent / "downloads"), VCPKG_BINARY_SOURCES=f"clear;files,{root / 'cache'},read")
@@ -67,7 +67,7 @@ class NativeRecipeCache(unittest.TestCase):
             cache = root / "cache"
             marker = markers / "recipe-fixture-dep"
             from native_fixture import scan_fixture
-            job = scan_fixture(version="8.1.3",targets=(Target("ffmpeg[base]","x64-windows",("base",)),))["jobs"][0]
+            job = scan_fixture(version="8.1.3",targets=(Target("x64-windows",("base",)),))["jobs"][0]
             with patch.object(dependency_cache, "ROOT", root), patch.object(native_build, "ROOT", root), patch.object(ffvcpkg, "ROOT", root):
                 dependency_cache.prepare_profiles(dep, job["triplet"], profiles[job["triplet"]], cache=cache,
                     env=env, install_root=root/"seed-roots")
@@ -117,10 +117,10 @@ class NativeRecipeMatrix(unittest.TestCase):
             by_name=dict(zip(names,ports))
             count=0
             for name in names:
-                rows,blocked=build_requests(version=name,snapshot=snapshot if name=="master" else None)
-                self.assertFalse(blocked)
+                rows = build_requests(version=name,snapshot=snapshot if name=="master" else None)
+
                 for row in rows:
-                    args=ffvcpkg.command(["install",row["package"],row["tester_port"],f"--triplet={row['triplet']}",
+                    args=ffvcpkg.command(["install",row["package"],"ffmpeg-tester",f"--triplet={row['triplet']}",
                         f"--overlay-ports={by_name[name]}",f"--overlay-ports={ROOT/'ports'}",
                         f"--x-install-root={root/'installed'}","--dry-run"],binary=binary,env=env)
                     result=subprocess.run(args,cwd=ROOT,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,

@@ -61,14 +61,14 @@ class DiagnosisPolicy(unittest.TestCase):
                 self.assertFalse(policy.classify(job(plan_row()), log)[2])
         row = plan_row()
         self.assertFalse(policy.classify(job(row, conclusion="timed_out"), SOURCE_LOG)[2])
-        self.assertFalse(policy.classify(job(row, step="Verify and package installed vcpkg result"), SOURCE_LOG)[2])
+        self.assertFalse(policy.classify(job(row, step="Package and test SDK"), SOURCE_LOG)[2])
         j = job(row)
         j["steps"].append({"name": "Unrecognized failed cleanup", "conclusion": "failure"})
         self.assertFalse(policy.classify(j, SOURCE_LOG)[2])
 
     def test_sdk_report_is_retained_in_collect_context(self):
         row=plan_row()
-        failed=job(row,step="Validate extracted public SDK and CLI")
+        failed=job(row,step="Package and test SDK")
         failed["started_at"]="2026-12-04T00:00:00Z"
         report_name=f"sdk-consumer-a1-{row['id']}"
         with tempfile.TemporaryDirectory() as tmp:
@@ -81,7 +81,7 @@ class DiagnosisPolicy(unittest.TestCase):
             with mock.patch.object(collect,"_artifact_logs",side_effect=logs), \
                  mock.patch.object(collect,"_job_log",side_effect=ValueError("fixture no job log")):
                 result=collect.capture(1,1,row,failed,[{"name":report_name,"created_at":"2026-12-04T00:01:00Z"}],root)
-            self.assertEqual("distribution_consumer",result["classification"])
+            self.assertEqual("packaging",result["classification"])
             self.assertIn("unresolved exported symbol",result["diagnostic"])
             self.assertEqual(1,len(result["logs"]))
 

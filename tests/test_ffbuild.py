@@ -11,11 +11,9 @@ from unittest import mock
 
 import yaml
 
-from ffbuild.dependencies import overlay_port_names
 from ffbuild.publication import publish
-from ffbuild.planner import write_github_output
 from ffbuild.targets import Target
-from ffbuild.versions import ROOT, dependency_names, spec_files
+from ffbuild.versions import ROOT
 
 
 from native_fixture import plan_fixture as plan, scan_fixture, install_abi, release_record, recipe_fixture
@@ -28,7 +26,7 @@ class EmptyState:
         return None
 
 
-LGPL_STATIC = (Target("ffmpeg[all-lgpl,static]", "x64-windows", ("all-lgpl", "static")),)
+LGPL_STATIC = (Target("x64-windows", ("all-lgpl", "static")),)
 
 
 class PlannerTests(unittest.TestCase):
@@ -38,10 +36,10 @@ class PlannerTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            targets = (Target("ffmpeg[all-lgpl,static]", "x64-windows", ("all-lgpl", "static")),
-                       Target("ffmpeg[base,static]", "x64-windows", ("base", "static")))
-            requests, blocked = build_requests(version="8.1.3", targets=targets)
-            self.assertEqual([], blocked)
+            targets = (Target("x64-windows", ("all-lgpl", "static")),
+                       Target("x64-windows", ("base", "static")))
+            requests = build_requests(version="8.1.3", targets=targets)
+
             for number, request in enumerate(requests):
                 recipe_fixture(request, str(number+1)*64)
             abi_file = root / "scan.json"
@@ -79,13 +77,23 @@ class PlannerTests(unittest.TestCase):
         self.assertTrue(all(job["package"].startswith("ffmpeg[") for job in result["required"]))
 
     def test_config_inheritance(self):
-        self.assertIn("ffmpeg/8.1.yaml", spec_files("8.1.3"))
-        self.assertIn("ffmpeg/base.yaml", spec_files("8.1.3"))
+        from ffbuild.spec import read_spec
+        _, sources = read_spec("8.1.3")
+        self.assertIn(ROOT / "ffmpeg/8.1.yaml", sources)
+        self.assertIn(ROOT / "ffmpeg/base.yaml", sources)
 
     def test_lame_is_reachable_for_lgpl_build(self):
-        dependencies = dependency_names("8.1.3", "lgpl")
-        self.assertIn("mp3lame", dependencies)
-        self.assertIn("mp3lame", overlay_port_names(dependencies))
+        from ffbuild.deps import dependency_profile
+        from ffbuild.port import generate_port
+
+        with tempfile.TemporaryDirectory() as tmp:
+            port = generate_port("8.1.3", destination=Path(tmp))
+            manifest = json.loads((port / "vcpkg.json").read_text(encoding="utf-8"))
+            tester = json.loads((ROOT / "ports/ffmpeg-tester/vcpkg.json").read_text(encoding="utf-8"))
+            dependencies = dependency_profile(manifest, LGPL_STATIC[0], tester)
+            self.assertIn("mp3lame", {json.loads(dep)["name"] for dep in dependencies})
+            overlay = json.loads((ROOT / "ports/mp3lame/vcpkg.json").read_text(encoding="utf-8"))
+            self.assertEqual("mp3lame", overlay["name"])
 
     def test_master_pr_resolves_snapshot(self):
         snapshot = {"ref": "n9.1-12-gabcdef0", "sha512": "a"*128, "commit": "a"*40}
@@ -95,19 +103,6 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(snapshot["ref"].removeprefix("n"), result["required"][0]["version"])
         self.assertEqual(snapshot["commit"], result["required"][0]["source_pin"]["ref"])
 
-    def test_github_output_is_single_line_json(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            dest = Path(tmp) / "output"
-            result = plan(
-                version="8.1.3", targets=LGPL_STATIC, state=EmptyState(),
-            )
-            write_github_output(result, dest)
-            lines = dest.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(2, len(lines))
-            self.assertEqual("publication_required=true", lines[1])
-            self.assertEqual(result["required"], json.loads(lines[0][len("matrix="):]))
-            self.assertFalse(any(line.startswith("auto_heal_") for line in lines))
-
 
 class LocalPlanTests(unittest.TestCase):
     def test_explicit_force_schedules_local_plan(self):
@@ -116,7 +111,7 @@ class LocalPlanTests(unittest.TestCase):
             root = Path(temp)
             scan_file = root / "scan.json"
             scan_file.write_text('{"schema":3,"jobs":[]}', encoding="utf-8")
-            data = {"jobs": [], "required": [], "reuse": [], "blocked": []}
+            data = {"jobs": [], "required": [], "reuse": []}
             with mock.patch("ffbuild.planner.plan_builds", return_value=data) as planned:
                 main(["plan", "--force", "--recipe-file", str(scan_file),
                       "--output", str(root / "plan.json")])

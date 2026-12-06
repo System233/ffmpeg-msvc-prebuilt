@@ -26,12 +26,6 @@ def event() -> dict:
     return json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
 
 
-def output(values: dict, github_output: bool) -> None:
-    if github_output:
-        github.write_outputs(values)
-    print(json.dumps(values))
-
-
 def pr_gate(payload: dict, repo: str) -> dict:
     pr = payload.get("pull_request")
     if not pr:
@@ -152,17 +146,10 @@ def version_parallel(payload: dict, environ: Mapping[str,str], count: int) -> in
     return max(1,min(int(requested) or count,count))
 
 
-def maintained_matrix(payload: dict, environ: Mapping[str, str]) -> dict[str, str]:
-    versions = maintained_targets(payload,environ)
-    return {"versions":json.dumps(versions,separators=(",",":")),
-            "parallel":str(version_parallel(payload,environ,len(versions)))}
-
-
 def build_gate(payload: dict, environ: Mapping[str, str]) -> dict:
     ref = environ.get("GITHUB_REF", "")
     requested = environ.get("TARGET_VERSION", "")
     validation = environ.get("VALIDATION_ONLY", "").lower() == "true"
-    skip = environ.get("SKIP_PUBLISH", "").lower() == "true"
     event_name = environ.get("GITHUB_EVENT_NAME")
     caller = github.workflow_path(environ)
     automatic = github.automatic_commit(environ,caller=caller)
@@ -175,14 +162,14 @@ def build_gate(payload: dict, environ: Mapping[str, str]) -> dict:
     if target_license and target_license not in axes["LICENSES"]:
         raise ValueError("Unknown validation target license")
     manual_validation = (caller == github.RELEASE_WORKFLOW and event_name == "workflow_dispatch"
-                         and ref.startswith("refs/heads/") and validation and skip)
+                         and ref.startswith("refs/heads/") and validation)
     maintenance = caller == github.ALL_WORKFLOW and event_name in ("push", "workflow_dispatch")
     master_entry = caller == github.MASTER_WORKFLOW and event_name in ("workflow_dispatch", "schedule")
     release_entry = caller == github.RELEASE_WORKFLOW and event_name == "workflow_dispatch"
     production = github.production_context(environ,caller=caller) and not manual_validation
     branch_validation = (maintenance and event_name == "workflow_dispatch"
                          and ref.startswith("refs/heads/") and ref != "refs/heads/main"
-                         and validation and skip)
+                         and validation)
     if maintenance and production and event_name=="push" and commit_sha(payload.get("after")) != automatic:
         raise ValueError("Maintenance source identity differs")
     if automatic and environ.get("REQUESTED_FORCE", "").lower() == "true":
@@ -190,8 +177,7 @@ def build_gate(payload: dict, environ: Mapping[str, str]) -> dict:
     if (target_arch or target_license) and not manual_validation:
         raise ValueError("Selective targets are allowed only for explicit manual validation")
     if production or manual_validation or branch_validation:
-        if production and (validation or skip or
-                environ.get("SKIP_RELEASE", "").lower() == "true"):
+        if production and validation:
             raise ValueError("Production requires the complete single-version publication scope")
         version = version_name(requested)
         if master_entry and version != "master":
@@ -210,11 +196,9 @@ def build_gate(payload: dict, environ: Mapping[str, str]) -> dict:
         if branch_validation:
             if version not in [*maintained_stable_versions(), "master"]:
                 raise ValueError("Not a maintained Build All validation target")
-            if environ.get("SKIP_RELEASE", "").lower() == "true":
-                raise ValueError("Build All validation requires complete packaging checks")
         elif production or ref == "refs/heads/main":
             subprocess.run(["git", "merge-base", "--is-ancestor", actual, "origin/main"], check=True)
-    elif not validation or not skip:
+    elif not validation:
         raise ValueError("Only explicit main dispatch or scheduled Master may publish")
     if ref.startswith("refs/tags/"):
         raise ValueError("Tag pushes never build FFmpeg")
@@ -334,17 +318,12 @@ def master_pr_pin(pr: dict) -> dict:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("maintained").add_argument("--github-output", action="store_true")
-    for command in ("pr-gate", "build-gate"):
-        sub.add_parser(command).add_argument("--github-output", action="store_true")
-    args = parser.parse_args(argv)
-    if args.command == "maintained":
-        output(maintained_matrix(event(), os.environ), args.github_output)
-    elif args.command == "pr-gate":
-        output(pr_gate(event(), os.environ["GITHUB_REPOSITORY"]), args.github_output)
-    else:
-        result = build_gate(event(), os.environ)
-        output(result, args.github_output)
+    sub.add_parser("pr-gate")
+    parser.parse_args(argv)
+    result = pr_gate(event(),os.environ["GITHUB_REPOSITORY"])
+    if os.environ.get("GITHUB_OUTPUT"):
+        github.write_outputs(result)
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":

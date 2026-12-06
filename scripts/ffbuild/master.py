@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import subprocess
 import tempfile
@@ -53,17 +52,3 @@ def master_metadata() -> dict[str, str]:
             while block := response.read(1024 * 1024):
                 digest.update(block)
         return {"ref": description, "commit": commit, "sha512": digest.hexdigest()}
-
-
-def main() -> None:
-    import os
-
-    record = master_metadata()
-    if os.environ.get("GITHUB_OUTPUT"):
-        from .github import write_outputs
-        write_outputs(record)
-    print(json.dumps(record))
-
-
-if __name__ == "__main__":
-    main()

@@ -1,7 +1,6 @@
 """Event gates, immutable tags and actual version-isolated Git candidates."""
 from __future__ import annotations
 
-import os
 import json
 import subprocess
 import tempfile
@@ -91,14 +90,14 @@ class TriggerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             trigger.build_gate({}, env)
         with self.assertRaises(ValueError):
-            trigger.build_gate({}, dict(env, VALIDATION_ONLY="true", SKIP_PUBLISH="true"))
+            trigger.build_gate({}, dict(env, VALIDATION_ONLY="true"))
         with self.assertRaises(ValueError):
             trigger.build_gate({"pull_request": pr(bot=False)},
                 dict(env, GITHUB_EVENT_NAME="pull_request", GITHUB_REPOSITORY=REPO,
                      GITHUB_WORKFLOW_REF=REPO+"/.github/workflows/validate.yml@refs/pull/1/merge",
-                     VALIDATION_ONLY="true", SKIP_PUBLISH="true"))
+                     VALIDATION_ONLY="true"))
         isolated = dict(env, GITHUB_REF="refs/heads/ci/e2e-test",
-                        VALIDATION_ONLY="true", SKIP_PUBLISH="true")
+                        VALIDATION_ONLY="true")
         with self.assertRaisesRegex(ValueError, "Unauthorized native build event"):
             trigger.build_gate({}, isolated)
 
@@ -172,55 +171,17 @@ class TriggerTests(unittest.TestCase):
             self.assertEqual([], manual_calls)
             self.assertIn("master", versions)
 
-    def test_maintained_matrix_parallel_defaults_to_all_selected_versions(self):
-        env = {"GITHUB_EVENT_NAME": "workflow_dispatch"}
-        versions = ["3.4.14", "4.4.8", "master"]
-        with patch.object(trigger, "maintained_targets", return_value=versions):
-            for raw, expected in (({}, 3), ({"parallel": "0"}, 3),
-                                  ({"parallel": "1"}, 1), ({"parallel": 2}, 2),
-                                  ({"parallel": "20"}, 3)):
-                with self.subTest(inputs=raw):
-                    result = trigger.maintained_matrix({"inputs": raw}, env)
-                    self.assertEqual(versions, json.loads(result["versions"]))
-                    self.assertEqual(str(expected), result["parallel"])
-            for invalid in ("-1", "1.5", "abc", "", True, None):
-                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "non-negative integer"):
-                    trigger.maintained_matrix({"inputs": {"parallel": invalid}}, env)
-            self.assertEqual("3", trigger.maintained_matrix(
-                {"inputs": {"parallel": "1"}}, {"GITHUB_EVENT_NAME": "push"})["parallel"])
-        with patch.object(trigger, "maintained_targets", return_value=[]):
-            self.assertEqual({"versions": "[]", "parallel": "1"}, trigger.maintained_matrix({}, env))
-
-    def test_maintained_cli_writes_valid_github_outputs(self):
-        versions = ["3.4.14", "4.4.8", "master"]
-        cases = (
-            ("push", {"after": SHA}, SHA, 3),
-            ("workflow_dispatch", {}, SHA, 3),
-            ("workflow_dispatch", {"inputs": {"parallel": "0"}}, SHA, 3),
-            ("workflow_dispatch", {"inputs": {"parallel": "2"}}, SHA, 2),
-            ("workflow_dispatch", {"inputs": {"parallel": "20"}}, SHA, 3),
-            ("push", {"after": SHA}, "b"*40, 1),
-        )
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            event_file = root / "event.json"
-            output_file = root / "github-output"
-            for event_name, payload, head, expected in cases:
-                with self.subTest(event=event_name, payload=payload, head=head):
-                    event_file.write_text(json.dumps(payload), encoding="utf-8")
-                    output_file.unlink(missing_ok=True)
-                    env = {"GITHUB_EVENT_NAME": event_name, "GITHUB_REF": "refs/heads/main",
-                           "GITHUB_SHA": SHA, "GITHUB_EVENT_PATH": str(event_file),
-                           "GITHUB_OUTPUT": str(output_file)}
-                    with (patch.dict(os.environ, env),
-                          patch.object(trigger, "git_text", return_value=SHA),
-                          patch.object(trigger, "main_head", return_value=head),
-                          patch.object(trigger, "maintained_stable_versions", return_value=versions[:-1])):
-                        trigger.main(["maintained", "--github-output"])
-                    selected = versions if head == SHA else []
-                    self.assertEqual(
-                        {"versions": json.dumps(selected, separators=(",", ":")), "parallel": str(expected)},
-                        dict(line.split("=", 1) for line in output_file.read_text(encoding="utf-8").splitlines()))
+    def test_version_parallel_defaults_to_all_selected_versions(self):
+        env = {"GITHUB_EVENT_NAME":"workflow_dispatch"}
+        for raw, expected in (({},3),({"parallel":"0"},3),({"parallel":"1"},1),
+                              ({"parallel":2},2),({"parallel":"20"},3)):
+            with self.subTest(inputs=raw):
+                self.assertEqual(expected,trigger.version_parallel({"inputs":raw},env,3))
+        for invalid in ("-1","1.5","abc","",True,None):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError,"non-negative integer"):
+                trigger.version_parallel({"inputs":{"parallel":invalid}},env,3)
+        self.assertEqual(3,trigger.version_parallel({"inputs":{"parallel":"1"}},{"GITHUB_EVENT_NAME":"push"},3))
+        self.assertEqual(1,trigger.version_parallel({},env,0))
 
     def test_build_all_dispatch_rejects_wrong_event_or_checkout_and_skips_stale_main(self):
         env = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
@@ -244,7 +205,7 @@ class TriggerTests(unittest.TestCase):
     def test_branch_build_all_is_full_validation_of_the_dispatched_checkout(self):
         env = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/ci/test",
                "GITHUB_WORKFLOW_REF":REPO+"/.github/workflows/build-all.yml@refs/heads/main","GITHUB_REPOSITORY":REPO, "GITHUB_SHA": SHA, "TARGET_VERSION": "8.1.3",
-               "VALIDATION_ONLY": "true", "SKIP_PUBLISH": "true"}
+               "VALIDATION_ONLY": "true"}
         payload = {"ref": "ci/test", "inputs": {"parallel": "2"}}
         pin = {"ref": "n9.2-dev-1-gabcdef0", "commit": "b"*40, "sha512": "c"*128}
         with (patch.object(trigger, "git_text", return_value=SHA) as checkout,
@@ -260,10 +221,10 @@ class TriggerTests(unittest.TestCase):
             master = trigger.build_gate(payload, dict(env, TARGET_VERSION="master"))
             self.assertEqual("false", master["production"])
             self.assertEqual(pin["commit"], master["commit"])
-            for change in ({"VALIDATION_ONLY": "false"}, {"SKIP_PUBLISH": "false"},
+            for change in ({"VALIDATION_ONLY": "false"},
                            {"GITHUB_WORKFLOW_REF":REPO+"/.github/workflows/untrusted.yml@refs/heads/main"}, {"TARGET_VERSION": "8.0.1"},
                            {"TARGET_ARCH": "x64-windows"}, {"TARGET_LICENSE": "lgpl"},
-                           {"SKIP_RELEASE": "true"}, {"GITHUB_EVENT_NAME": "push"},
+                           {"GITHUB_EVENT_NAME": "push"},
                            {"GITHUB_REF": "refs/tags/test"}, {"GITHUB_WORKFLOW_REF":REPO+"/.github/workflows/build-release.yml@refs/heads/main","GITHUB_REPOSITORY":REPO}):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     trigger.build_gate(payload, dict(env, **change))
@@ -279,7 +240,7 @@ class TriggerTests(unittest.TestCase):
     def test_branch_single_version_dispatch_is_validation_only(self):
         env = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/ci/test",
                "GITHUB_WORKFLOW_REF":REPO+"/.github/workflows/build-release.yml@refs/heads/main","GITHUB_REPOSITORY":REPO, "GITHUB_SHA": SHA, "TARGET_VERSION": "4.4.8",
-               "VALIDATION_ONLY": "true", "SKIP_PUBLISH": "true"}
+               "VALIDATION_ONLY": "true"}
         payload = {"inputs": {"yaml": "4.4.8", "dry_run": "true"}}
         with (patch.object(trigger, "git_text", return_value=SHA) as checkout,
               patch.object(subprocess, "run") as run,
@@ -288,7 +249,7 @@ class TriggerTests(unittest.TestCase):
             selected = trigger.build_gate(payload, env)
             self.assertEqual("false", selected["production"])
             self.assertEqual("4.4.8", selected["version"])
-            for change in ({"VALIDATION_ONLY": "false"}, {"SKIP_PUBLISH": "false"},
+            for change in ({"VALIDATION_ONLY": "false"},
                            {"GITHUB_REF": "refs/tags/test"}, {"GITHUB_EVENT_NAME": "push"},
                            {"GITHUB_WORKFLOW_REF":REPO+"/.github/workflows/untrusted.yml@refs/heads/main"}, {"TARGET_VERSION": "9.1"},
                            {"TARGET_ARCH": "x64-windows"}, {"TARGET_LICENSE": "lgpl"}):

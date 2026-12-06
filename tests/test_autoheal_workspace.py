@@ -5,11 +5,12 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from ffbuild.targets import ci_setting
 from unittest.mock import patch
 
 import yaml
 from ffbuild.autoheal import workspace, scope
-from ffbuild.recipe import rows_for
+from ffbuild.recipe import rows_for, tree_hash
 from ffbuild.targets import load_targets
 from ffbuild.generation import generate_ports
 from ffbuild.planner import plan_builds
@@ -98,7 +99,6 @@ class SharedBaseline(unittest.TestCase):
 
     def test_collect_to_workspace_binds_multiple_sources_and_defers_moved_pr(self):
         from ffbuild.acceptance import target_identity
-        from ffbuild.targets import ci_setting
         a=self.proposal("7.1.5")
         b=self.proposal("8.1.3")
         self.git("remote","add","origin",str(self.root))
@@ -116,7 +116,7 @@ class SharedBaseline(unittest.TestCase):
         for number,version,proposal,source in ((10,"6.1.6",None,None),
                                                (11,"7.1.5",first,a),(12,"8.1.3",second,b)):
             port,=generate_ports([version],output=Path(self.tmp.name)/"ports")
-            rows=rows_for(version,port,targets=load_targets(),date="2026-12-04")
+            rows=rows_for(version,tree_hash(port),targets=load_targets(),date="2026-12-04")
             identities[version]={target_identity(r):r for r in rows}
             plan=plan_builds({"schema":3,"jobs":rows},state=PublishedState(directory=Path(self.tmp.name)/"data"),force=True)
             request={"yaml":version,"date":"2026-12-04","plan_attempt":1,
@@ -124,6 +124,7 @@ class SharedBaseline(unittest.TestCase):
                 "production":source is None,"vcpkg_tag":ci_setting("VCPKG_TAG")}
             if proposal:
                 request.update(pr_base=self.main,pr_head=source["head"])
+            request.update(ref="",commit="",sha512="")
             plan["request"]=request
             name=f"plans/{number}/1/{version}.json"
             file=directory/name
@@ -206,12 +207,13 @@ class CollectionBinding(unittest.TestCase):
         self.directory=self.root/"collect"
         version="8.1.3"
         port,=generate_ports([version],output=self.root/"ports")
-        rows=rows_for(version,port,targets=load_targets(),date="2026-12-04")
+        rows=rows_for(version,tree_hash(port),targets=load_targets(),date="2026-12-04")
         self.row=rows[0]
         self.main="a"*40
         plan=plan_builds({"schema":3,"jobs":rows},state=PublishedState(directory=self.root/"data"),force=True)
         request={"yaml":version,"plan_attempt":1,"date":"2026-12-04",
-                 "repository_commit":self.main,"production":True}
+                 "repository_commit":self.main,"production":True,"ref":"","commit":"","sha512":"",
+                 "vcpkg_tag":ci_setting("VCPKG_TAG")}
         plan["request"]=request
         self.plan_file=self.directory/"plans/10/1/8.1.3.json"
         self.plan_file.parent.mkdir(parents=True)

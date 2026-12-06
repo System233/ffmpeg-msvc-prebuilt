@@ -20,56 +20,20 @@ import yaml
 
 from .symbols import verify_symbols, verify_debug_layout
 from .targets import require_recipe_target
-from .identity import is_lts, variant_name, archive_names, planned_metadata, file_sha256, audit_name, metadata_name
-from .identity import PACKAGE_FORMAT_VERSION
+from .native_build import verify_native_package
+from .identity import is_lts, archive_names, planned_metadata, file_sha256, audit_name, metadata_name
+from .identity import PACKAGE_FORMAT_VERSION, FFMPEG_PORT
 from .compliance import compliance_files, PUBLIC_COPYRIGHT, PUBLIC_SPDX, verify_system_archive_members
 
 
-def _read_control(package: Path) -> tuple[str, int, set[str], set[str]]:
-    file = package / "CONTROL"
-    if not file.is_file():
-        raise FileNotFoundError(f"Missing vcpkg CONTROL: {file}")
-    version = ""
-    revision = 0
-    features: set[str] = set()
-    dependencies: set[str] = set()
-    for section in file.read_text(encoding="utf-8").replace("\r\n", "\n").split("\n\n"):
-        attributes: dict[str, str] = {}
-        for line in section.splitlines():
-            if ": " in line and not line.startswith(" "):
-                key, value = line.split(": ", 1)
-                attributes[key] = value.strip()
-        version = version or attributes.get("Version", "")
-        revision = int(attributes.get("Port-Version", revision))
-        if attributes.get("Feature"):
-            features.add(attributes["Feature"])
-        if attributes.get("Depends"):
-            for item in attributes["Depends"].split(","):
-                dependencies.add(item.split("(", 1)[0].strip())
-    if not version:
-        raise ValueError(f"vcpkg CONTROL has no version: {file}")
-    return version, revision, features, dependencies - {""}
-
-
-def _layout(package: Path) -> str:
-    info = package / "BUILD_INFO"
-    if not info.is_file():
-        raise FileNotFoundError(f"Missing vcpkg BUILD_INFO: {info}")
-    for line in info.read_text(encoding="utf-8").splitlines():
-        if line.startswith("LibraryLinkage:"):
-            return "shared" if line.split(":", 1)[1].strip() == "dynamic" else "static"
-    raise ValueError(f"Missing LibraryLinkage in {info}")
-
-
-def _files(package: Path, linkage: str, *, kind: str = "binary",
-           port: str = "ffmpeg") -> dict[str, Path]:
+def _files(package: Path, linkage: str, *, kind: str = "binary") -> dict[str, Path]:
     paths: dict[str, Path] = {}
     if kind not in ("binary", "debug") or (kind == "debug" and linkage != "shared"):
         raise ValueError("Invalid new distribution asset kind")
     folders: tuple[str,...]
     if kind == "binary":
         for name in ("ffmpeg.exe", "ffprobe.exe", "ffplay.exe"):
-            for folder in (f"tools/{port}", "bin"):
+            for folder in (f"tools/{FFMPEG_PORT}", "bin"):
                 path = package / folder / name
                 if path.is_file():
                     paths[f"bin/{name}"] = path
@@ -80,7 +44,7 @@ def _files(package: Path, linkage: str, *, kind: str = "binary",
     else:
         folders = ("bin", "debug/bin", "debug/lib")
         for name in ("ffmpeg", "ffprobe", "ffplay"):
-            source = package / "tools" / port / (name + ".pdb")
+            source = package / "tools" / FFMPEG_PORT / (name + ".pdb")
             if source.is_file() and source.with_suffix(".exe").is_file():
                 paths[f"bin/{name}.pdb"] = source
     excluded = {PUBLIC_COPYRIGHT, PUBLIC_SPDX, "share/ffmpeg/vcpkg.spdx.json",
@@ -132,47 +96,23 @@ def package_job(package: Path, job: Mapping[str, Any], output: Path,
                 *, installed_root: Path | None = None,
                 source_tree: Path | None = None) -> Path:
     """Validate an already-built vcpkg package against its planned feature set."""
-    port = job.get("port", "ffmpeg")
-    if not job.get("release_date"):
-        raise ValueError("Native dated Build Plan is required")
     require_recipe_target(job)
-    if port != "ffmpeg":
-        raise ValueError("Expected the stable ffmpeg package identity")
-    from .identity import date_suffix
-    date_suffix(job["release_date"])
+    actual_features, deps = verify_native_package(package,job)
+    linkage = job["linkage"]
     job = dict(job)
     # Native ABI is observed evidence only; never supplied by a Plan.
-    abi_input = package / "share" / port / "vcpkg_abi_info.txt"
+    abi_input = package / "share" / FFMPEG_PORT / "vcpkg_abi_info.txt"
     if abi_input.is_file():
         job["abi_hash"] = hashlib.sha256(abi_input.read_bytes()).hexdigest()
-    control_version, revision, features, deps = _read_control(package)
-    linkage = _layout(package)
-    actual_license = ("nonfree" if "license-nonfree" in features
-                      else "gpl" if "license-gpl" in features else "lgpl")
-    if actual_license != job["license"]:
-        raise ValueError(f"FFmpeg license mismatch: planned {job['license']}, vcpkg enabled {actual_license}")
-    if linkage != job["linkage"]:
-        raise ValueError(f"FFmpeg linkage mismatch: planned {job['linkage']}, built {linkage}")
-    actual_features = features - {"core"}  # vcpkg adds its implicit core Feature
-    if actual_features != set(job["features"]):
-        raise ValueError(f"vcpkg Feature closure differs from Build Plan: missing={sorted(set(job['features']) - actual_features)}, extra={sorted(actual_features - set(job['features']))}")
-    if revision != 0:
-        raise ValueError(f"FFmpeg revision mismatch: planned 0, built {revision}")
-    if job["yaml"] != "master" and job["yaml"] != control_version:
-        raise ValueError(f"Unexpected FFmpeg upstream version: {control_version}")
-    identifier = variant_name(job["version"], 0, job["triplet"],
-                              linkage, actual_license, recipe_hash=job["recipe_hash"])
-    if identifier != job["id"]:
-        raise ValueError("Build Plan variant identity mismatch")
     if installed_root is None or source_tree is None:
         raise ValueError("Package-format v1 requires --installed-root and --source-tree "
                          "for license and upstream COPYING evidence")
-    copyright_file = package / "share" / port / "copyright"
+    copyright_file = package / "share" / FFMPEG_PORT / "copyright"
     public, evidence, evidence_summary = compliance_files(
         installed_root, job, ffmpeg_copyright=copyright_file, source_tree=source_tree)
     system_dependency = any(p["scope"] == "system-dependency" for p in evidence_summary["packages"])
     names = archive_names(job)
-    payloads = {kind:_files(package,linkage,kind=kind,port=port) for kind in names}
+    payloads = {kind:_files(package,linkage,kind=kind) for kind in names}
     if linkage == "shared":
         binary, debug = payloads["binary"], payloads["debug"]
         verify_debug_layout(binary, debug)

@@ -68,9 +68,9 @@ class VcpkgVersionDeclaration(unittest.TestCase):
         for p in list((ROOT/".github/workflows").glob("*.yml"))+list((ROOT/".github/actions").glob("*/action.yml")):
             self.assertNotIn(tag,p.read_text(encoding="utf-8"),p.name)
         action=yaml.safe_load((ROOT/".github/actions/setup-vcpkg/action.yml").read_text(encoding="utf-8"))
-        bootstrap=next(s for s in action["runs"]["steps"] if s.get("uses")=="./.github/actions/vcpkg-bootstrap")
-        self.assertEqual("${{ steps.config.outputs.vcpkg_tag }}",bootstrap["with"]["tag"])
-        self.assertEqual("${{ steps.config.outputs.vcpkg_root }}",bootstrap["with"]["vcpkg-root"])
+        bootstrap=next(s for s in action["runs"]["steps"] if s.get("name")=="Install pinned vcpkg")
+        self.assertIn('$env:VCPKG_TAG',bootstrap["run"])
+        self.assertIn('$env:VCPKG_ROOT',bootstrap["run"])
         for name in ("builder.py","ci.py"):
             self.assertNotIn(tag,(ROOT/"scripts/ffbuild"/name).read_text(encoding="utf-8"))
 
@@ -88,7 +88,6 @@ class DynamicCIConfiguration(unittest.TestCase):
     def test_axes_expand_and_change_every_consumer(self):
         from ffbuild.targets import build_requests
         from ffbuild.targets import load_targets, configured_triplets, select_targets, require_complete_targets
-        from ffbuild import ci
         for env, count in (
             ({"TRIPLETS":"x64-windows","LICENSES":"lgpl","LINKAGES":"shared"}, 1),
             ({"TRIPLETS":"x86-windows arm64-windows","LICENSES":"gpl lgpl","LINKAGES":"static"}, 4),
@@ -98,8 +97,8 @@ class DynamicCIConfiguration(unittest.TestCase):
                 targets=load_targets()
                 self.assertEqual(count,len(targets))
                 self.assertEqual(tuple(env["TRIPLETS"].split()),configured_triplets())
-                rows,blocked=build_requests(version="8.1.3")
-                self.assertFalse(blocked)
+                rows = build_requests(version="8.1.3")
+
                 self.assertEqual(count,len(rows))
                 self.assertTrue(all("expected_variants" not in row for row in rows))
                 require_complete_targets(rows,version="8.1.3",targets=targets)
@@ -111,10 +110,6 @@ class DynamicCIConfiguration(unittest.TestCase):
                 path.write_text(json.dumps({"jobs":rows}))
                 require_complete_targets(json.loads(path.read_text())["jobs"],version="8.1.3",targets=targets)
                 self.assertEqual({targets[0].triplet}, {t.triplet for t in select_targets(arch=targets[0].triplet)})
-                with patch("ffbuild.ci.patch_arm_sdk") as arm:
-                    for triplet in configured_triplets():
-                        ci.main(["prepare-host","--triplet",triplet])
-                    self.assertEqual("arm-windows" in configured_triplets(),arm.called)
 
     def test_invalid_axes_fail_closed(self):
         from ffbuild.targets import load_targets
@@ -157,7 +152,7 @@ class DynamicCIConfiguration(unittest.TestCase):
         from ffbuild.planner import plan_builds
         from unittest.mock import Mock
         with patch.dict(os.environ,{"TRIPLETS":"x64-windows","LICENSES":"lgpl","LINKAGES":"shared"}):
-            rows,_=build_requests(version="8.1.3")
+            rows = build_requests(version="8.1.3")
             from native_fixture import recipe_fixture
             recipe_fixture(rows[0],"a"*64)
             state=Mock()
@@ -169,10 +164,13 @@ class DynamicCIConfiguration(unittest.TestCase):
             state.latest_release.assert_not_called()
 
     def test_master_requires_actual_pin_and_arm_sdk_uses_declaration(self):
-        from ffbuild.versions import feature_version
-        self.assertEqual("12.3",feature_version("master","n12.3-dev-123-gabcdef0"))
-        with self.assertRaisesRegex(ValueError,"pinned source"):
-            feature_version("master")
+        from ffbuild.targets import build_requests
+        pin = {"ref": "n12.3-dev-123-gabcdef0", "commit": "a" * 40, "sha512": "b" * 128}
+        rows = build_requests(version="master", snapshot=pin)
+        self.assertTrue(rows)
+        self.assertEqual("12.3-dev-123-gabcdef0", rows[0]["version"])
+        with self.assertRaisesRegex(ValueError, "snapshot missing"):
+            build_requests(version="master")
         from ffbuild.builder import patch_arm_sdk
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:
@@ -212,8 +210,7 @@ class ManualValidationScope(unittest.TestCase):
     def test_explicit_validation_only_allows_filters(self):
         sha = "a"*40
         env = {"GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "workflow_dispatch",
-               "GITHUB_SHA": sha, "TARGET_VERSION": "8.1.3", "VALIDATION_ONLY": "true",
-               "SKIP_PUBLISH": "true", "TARGET_ARCH": "arm-windows", "TARGET_LICENSE": "gpl"}
+               "GITHUB_SHA": sha, "TARGET_VERSION": "8.1.3", "VALIDATION_ONLY": "true", "TARGET_ARCH": "arm-windows", "TARGET_LICENSE": "gpl"}
         env.update(GITHUB_REPOSITORY="test/repo",GITHUB_WORKFLOW_REF="test/repo/.github/workflows/build-release.yml@refs/heads/main")
         payload = {"inputs": {"yaml": "8.1.3", "dry_run": "true",
                               "target_arch": "arm-windows", "target_license": "gpl"}}
@@ -223,7 +220,7 @@ class ManualValidationScope(unittest.TestCase):
             # Explicit branch dispatch validation was enabled independently of cache changes.
             self.assertEqual("false", release_trigger.build_gate(
                 payload, dict(env, GITHUB_REF="refs/heads/topic"))["production"])
-            for change in ({"VALIDATION_ONLY": "false"}, {"SKIP_PUBLISH": "false"},
+            for change in ({"VALIDATION_ONLY": "false"},
                            {"GITHUB_REF": "refs/tags/topic"}, {"TARGET_ARCH": "x64-windows"},
                            {"TARGET_LICENSE": "nonfree"}):
                 with self.subTest(change=change), self.assertRaises(ValueError):

@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from ffbuild.targets import ci_setting
 from ffbuild import github
 from unittest.mock import patch
 
@@ -31,9 +32,9 @@ REPO = "example/ffmpeg"
 
 
 def matrix(version="8.1.3", day=DAY, salt="a", pin=None):
-    jobs, blocked = build_requests(version=version, release_date=day, snapshot=pin)
+    jobs = build_requests(version=version, release_date=day, snapshot=pin)
     from ffbuild.targets import load_targets
-    assert not blocked and len(jobs) == len(load_targets())
+    assert len(jobs) == len(load_targets())
     for job in jobs:
         abi = hashlib.sha256((job["version"]+job["triplet"]+job["package"]+salt).encode()).hexdigest()
         from native_fixture import recipe_fixture
@@ -44,7 +45,7 @@ def matrix(version="8.1.3", day=DAY, salt="a", pin=None):
 def records(rows, tag=None):
     result = []
     for job in rows:
-        r = dict(job, variant_id=job["id"], channel="master" if job["yaml"]=="master" else "release",
+        r = dict(job, port="ffmpeg", variant_id=job["id"], channel="master" if job["yaml"]=="master" else "release",
                  package_format=1, package_spec=job["package"], assets={}, expected_variants=len(rows))
         if job["yaml"] == "master":
             r["source_commit"] = job["source_pin"]["ref"]
@@ -237,12 +238,12 @@ class RetryLifecycle(unittest.TestCase):
                 started="2026-12-01T01:00:00Z"
                 name=f"ffbuild-plans-a{attempt}"
                 request={"yaml":version,"date":"2026-12-01","production":True,
-                         "repository_commit":SHA,"plan_attempt":attempt,
+                         "repository_commit":SHA,"plan_attempt":attempt,"vcpkg_tag":ci_setting("VCPKG_TAG"),
                          "ref":"n9.2-1-gabcdef0" if version=="master" else "",
                          "commit":"b"*40 if version=="master" else "",
                          "sha512":"c"*128 if version=="master" else ""}
                 write_json(root/name/"versions"/version/"ffbuild-plan.json",
-                      {"schema":3,"required":[],"jobs":[],"reuse":[],"request":request})
+                      {"schema":3,"required":[],"jobs":[],"reuse":[],"publication_required":False,"request":request})
                 artifacts.append({"name":name,"created_at":started,"id":attempt,"digest":"d"*64})
                 history.append((attempt,{},[{"name":"plan","conclusion":"success","started_at":started}]))
             def download(run_id,name,dest):
@@ -261,9 +262,8 @@ class RetryLifecycle(unittest.TestCase):
     def test_shared_plan_artifact_recovers_only_selected_version_and_latest_workers(self):
         from ffbuild.autoheal.collect import production_request
         import shutil
-        from ffbuild.recipe_plan import make_version_plan
+        from ffbuild.planner import make_version_plan
         from ffbuild.catalog import write_json
-        from ffbuild.recipe import overlay_identity
         from ffbuild.targets import select_targets
         from ffbuild.state import PublishedState
         with tempfile.TemporaryDirectory() as tmp:
@@ -279,7 +279,7 @@ class RetryLifecycle(unittest.TestCase):
                            "production": True, "plan_attempt": 1}
                 plan, _ = make_version_plan(version, request=request, targets=select_targets(arch="x64-windows"),
                     state=PublishedState(directory=root / "data"), force=True,
-                    destination=artifact, overlays=overlay_identity())
+                    destination=artifact)
                 requests[version] = plan
                 write_json(artifact / "versions" / version / "ffbuild-plan.json", plan)
                 for index, row in enumerate(plan["required"]):

@@ -12,7 +12,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from ffbuild.builder import patch_arm_sdk
-from ffbuild.ci import main as ci_main
 
 
 class ArmSdkPatchTests(unittest.TestCase):
@@ -65,13 +64,16 @@ class ArmSdkPatchTests(unittest.TestCase):
                     patch_arm_sdk()
 
     def test_only_arm_triplet_requires_patch(self):
-        for triplet in ("arm64-windows", "x64-windows", "x86-windows"):
-            with self.subTest(triplet=triplet), patch("ffbuild.ci.patch_arm_sdk") as helper:
-                ci_main(["prepare-host", f"--triplet={triplet}"])
-                helper.assert_not_called()
-        with patch("ffbuild.ci.patch_arm_sdk") as helper:
-            ci_main(["prepare-host", "--triplet=arm-windows"])
-            helper.assert_called_once_with()
+        from ffbuild import ci
+        from unittest.mock import patch
+        for triplet in ("arm64-windows", "x64-windows", "x86-windows","arm-windows"):
+            with self.subTest(triplet=triplet), patch("ffbuild.ci.patch_arm_sdk") as helper, \
+                 patch.object(ci,"worker_context",return_value=({"triplet":triplet},{})), \
+                 patch.object(ci,"write_outputs"), \
+                 patch.dict("os.environ",{"TARGET_VERSION":"8.1.3","TARGET_ID":"fixture",
+                                           "PLAN_ATTEMPT":"1","GITHUB_SHA":"a"*40,"GITHUB_ENV":"fixture"}):
+                ci.configure_worker()
+                self.assertEqual(triplet=="arm-windows",helper.called)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ checks that vcpkg actually produced this closure before publication.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 import re
@@ -20,7 +20,7 @@ from typing import TypedDict, Literal
 
 from .spec import FeatureSet, resolve_features
 from .versions import ROOT
-from .identity import SourcePin, LINKAGES, PUBLIC_LICENSES, build_key, variant_name, date_suffix, version_name, UPSTREAM_REPOSITORY, resolve_source_pin
+from .identity import SourcePin, LINKAGES, PUBLIC_LICENSES, build_key, variant_name, date_suffix, version_name, UPSTREAM_REPOSITORY, resolve_source_pin, FFMPEG_PORT
 
 
 _PACKAGE = re.compile(r"^ffmpeg(?:\[([a-z0-9+._-]+(?:,[a-z0-9+._-]+)*)\])?$")
@@ -28,9 +28,12 @@ _PACKAGE = re.compile(r"^ffmpeg(?:\[([a-z0-9+._-]+(?:,[a-z0-9+._-]+)*)\])?$")
 
 @dataclass(frozen=True)
 class Target:
-    package: str
     triplet: str
     roots: tuple[str, ...]
+
+    @property
+    def package(self) -> str:
+        return f"{FFMPEG_PORT}[{','.join(self.roots)}]"
 
 
 class NativeTarget(TypedDict):
@@ -46,20 +49,11 @@ class TargetRequest(NativeTarget):
     version: str
     source_pin: SourcePin
     release_date: str
-    port: str
-    tester_port: str
 
 
 class BuildTarget(TargetRequest):
     id: str
     recipe_hash: str
-
-
-class BlockedTarget(TypedDict):
-    yaml: str
-    triplet: str
-    package: str
-    errors: list[str]
 
 
 def parse_package(value: str) -> tuple[str, tuple[str, ...]]:
@@ -69,6 +63,14 @@ def parse_package(value: str) -> tuple[str, tuple[str, ...]]:
     if not roots:
         raise ValueError("An explicit FFmpeg feature selection is required")
     return f"{value.split('[', 1)[0]}[{','.join(roots)}]", roots
+
+
+def feature_license(features: Collection[str]) -> Literal["lgpl","gpl","nonfree"]:
+    return "nonfree" if "license-nonfree" in features else "gpl" if "license-gpl" in features else "lgpl"
+
+
+def feature_linkage(features: Collection[str]) -> Literal["static","shared"]:
+    return "static" if "static" in features else "shared"
 
 
 def require_recipe_target(row: Mapping[str, Any]) -> None:
@@ -83,8 +85,6 @@ def require_recipe_target(row: Mapping[str, Any]) -> None:
         raise ValueError("Build target variant identity mismatch")
     if row["source_pin"]["repository"] != UPSTREAM_REPOSITORY:
         raise ValueError("Unexpected upstream repository")
-    if row["port"] != "ffmpeg" or row["tester_port"] != "ffmpeg-tester":
-        raise ValueError("Invalid native target package")
     package, roots = parse_package(row["package"])
     features = row["features"]
     if (package != row["package"]
@@ -92,10 +92,10 @@ def require_recipe_target(row: Mapping[str, Any]) -> None:
             or any(not isinstance(f,str) or not re.fullmatch(r"[a-z0-9+._-]+",f) for f in features)
             or features != sorted(set(features)) or not set(roots) <= set(features)):
         raise ValueError("Inconsistent build target Feature selection")
-    license_ = "nonfree" if "license-nonfree" in features else "gpl" if "license-gpl" in features else "lgpl"
+    license_ = feature_license(features)
     if license_ != row["license"] or license_ not in PUBLIC_LICENSES:
         raise ValueError("Inconsistent build target license")
-    if ("static" in features) != (row["linkage"] == "static"):
+    if feature_linkage(features) != row["linkage"]:
         raise ValueError("Inconsistent build target linkage")
     date_suffix(row["release_date"])
     name = version_name(row["yaml"])
@@ -162,13 +162,12 @@ def load_targets(*, environ: dict[str, str] | None = None) -> tuple[Target, ...]
     for triplet, license_, linkage in product(axes["TRIPLETS"], axes["LICENSES"], axes["LINKAGES"]):
         if not (ROOT / "triplets" / f"{triplet}.cmake").is_file():
             raise ValueError(f"Missing vcpkg triplet: {triplet}")
-        package, roots = parse_package(f"ffmpeg[all-{license_}{',static' if linkage == 'static' else ''}]")
-        targets.append(Target(package, triplet, roots))
+        roots = (f"all-{license_}", "static") if linkage == "static" else (f"all-{license_}",)
+        targets.append(Target(triplet, roots))
     return tuple(targets)
 
 
-def compile_target(config: dict, version: str, target: Target, *, graph: FeatureSet | None = None) -> NativeTarget:
-    graph = graph if graph is not None else resolve_features(config, version)
+def compile_target(graph: FeatureSet, target: Target) -> NativeTarget:
     # Match the platform-conditioned self-dependency edges in the generated
     # vcpkg manifest, rather than expecting disabled Features in CONTROL.
     selected = graph.closure(target.roots, triplet=target.triplet)
@@ -176,30 +175,11 @@ def compile_target(config: dict, version: str, target: Target, *, graph: Feature
     if failures:
         raise ValueError("; ".join(failures))
     features = sorted(selected)
-    mode: Literal["lgpl","gpl","nonfree"] = "nonfree" if "license-nonfree" in selected else ("gpl" if "license-gpl" in selected else "lgpl")
-    linkage: Literal["static","shared"] = "static" if "static" in selected else "shared"
+    mode = feature_license(selected)
+    linkage = feature_linkage(selected)
     return {"package": target.package, "triplet": target.triplet,
             "features": features,
             "license": mode, "linkage": linkage}
-
-
-def require_target_recipe(row: BuildTarget) -> None:
-    """Check the target against the authoritative checked-out recipe.
-
-    Structural validation alone cannot infer a Feature closure from its
-    roots. Historical evidence must not use this check against a newer
-    checkout; the native Worker uses its own bound repository commit.
-    """
-    from .versions import config
-    recipe = config(row["yaml"])
-    package, roots = parse_package(row["package"])
-    version = row["version"].split("-",1)[0] if row["yaml"] == "master" else row["version"]
-    expected = compile_target(recipe,version,Target(package,row["triplet"],roots))
-    actual: Mapping[str, Any] = row
-    if any(actual.get(key) != value for key,value in expected.items()):
-        raise ValueError("Build target differs from recipe Feature closure")
-    if row["yaml"] != "master" and row["source_pin"] != resolve_source_pin(recipe["source"],row["version"]):
-        raise ValueError("Build target differs from declared source pin")
 
 
 def select_targets(*, arch: str = "", license_: str = "") -> tuple[Target, ...]:
@@ -223,60 +203,31 @@ def require_complete_targets(rows: Sequence[Mapping[str, Any]], *, version: str,
                          f"duplicates={len(identities)-len(actual)}")
 
 
-def build_requests(*, version: str = "", history: bool = False,
-                   targets: tuple[Target, ...] | None = None,
-                   snapshot: dict[str, str] | None = None,
-                   selected_versions: list[str] | None = None, release_date: str | None = None,
-                   configuration: dict | None = None) -> tuple[list[TargetRequest], list[BlockedTarget]]:
-    """Expand repository Feature selections without invoking vcpkg."""
-    from .versions import config, has_source, maintained_versions, versions
-    from .identity import utc_release_date, date_suffix
+def build_requests(*, version: str, targets: tuple[Target, ...] | None = None,
+                   snapshot: dict[str, str] | None = None, release_date: str | None = None,
+                   configuration: dict | None = None) -> list[TargetRequest]:
+    """Compile one version's requested targets; invalid recipes never enter a Plan."""
+    from .versions import config
+    from .identity import utc_release_date
     targets = targets if targets is not None else load_targets()
-    if configuration is not None and (not version or selected_versions is not None):
-        raise ValueError("Explicit recipe data requires exactly one version")
-    if selected_versions is not None and version:
-        raise ValueError("Cannot combine selected versions with one explicit version")
-    candidates = (list(selected_versions) if selected_versions is not None else
-                  ([version] if version else [v for v in versions() if has_source(v)]))
-    if not version and not history and selected_versions is None:
-        candidates = maintained_versions(candidates)
-    if "master" in candidates and snapshot is None:
-        from .master import master_metadata
-        snapshot = master_metadata()
+    recipe = config(version) if configuration is None else configuration
+    if version == "master" and snapshot is None:
+        raise ValueError("Master source snapshot missing")
+    pin = snapshot if version == "master" else None
+    release = pin["ref"].removeprefix("n") if pin is not None else version
     release_date = release_date or utc_release_date()
     date_suffix(release_date)
+    source_pin = resolve_source_pin(recipe["source"],release,snapshot=pin)
+    graph_version = release.split("-",1)[0]
+    graph = resolve_features(recipe,graph_version)
     requests: list[TargetRequest] = []
-    blocked: list[BlockedTarget] = []
-    for name in candidates:
-        if name != "master" and configuration is None and not has_source(name):
-            raise ValueError(f"FFmpeg {name} is a YAML template without a source checksum")
-        if name == "master":
-            if snapshot is None:
-                raise ValueError("Master source snapshot missing")
-            release = snapshot["ref"].removeprefix("n")
-        else:
-            release = name
-        port = "ffmpeg"
-        recipe = config(name) if configuration is None else configuration
-        source_pin = resolve_source_pin(recipe["source"],release,snapshot=snapshot if name == "master" else None)
-        feature_version = name if name != "master" else release.split("-", 1)[0]
-        graph = resolve_features(recipe, feature_version)
-        for target in targets:
-            try:
-                resolved = compile_target(recipe, feature_version, target, graph=graph)
-                if resolved["license"] == "nonfree":
-                    raise ValueError("Nonfree artifacts must not be published")
-            except (KeyError, ValueError) as error:
-                blocked.append({"yaml": name, "triplet": target.triplet,
-                                "package": f"{port}[{','.join(target.roots)}]",
-                                "errors": [str(error)]})
-                continue
-            requests.append({
-                "yaml": name, "version": release, "source_pin": source_pin.copy(),
-                "release_date": release_date,
-                "port": port, "tester_port": "ffmpeg-tester",
-                "triplet": target.triplet, "package": resolved["package"],
-                "features": resolved["features"],
-                "license": resolved["license"], "linkage": resolved["linkage"],
-            })
-    return requests, blocked
+    for target in targets:
+        try:
+            resolved = compile_target(graph,target)
+            if resolved["license"] == "nonfree":
+                raise ValueError("Nonfree artifacts must not be published")
+        except (KeyError,ValueError) as error:
+            raise ValueError(f"Unsupported FFmpeg target {version} {target.package}:{target.triplet}: {error}") from error
+        requests.append({**resolved, "yaml":version,"version":release,
+                         "source_pin":source_pin.copy(),"release_date":release_date})
+    return requests

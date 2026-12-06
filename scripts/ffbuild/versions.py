@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .spec import read_spec, resolve_features
+from .spec import read_spec
 from .identity import RELEASE_VERSION
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -16,25 +16,16 @@ from .native_platform import PE_MACHINE
 TRIPLETS = tuple(sorted(PE_MACHINE))
 
 
-def source_root() -> Path:
-    return ROOT
-
-
 def versions(directory: Path | None = None) -> list[str]:
     return sorted(
-        (p.stem for p in (directory if directory is not None else source_root() / "ffmpeg").glob("*.yaml")
+        (p.stem for p in (directory if directory is not None else ROOT / "ffmpeg").glob("*.yaml")
          if RELEASE_VERSION.fullmatch(p.stem)),
         key=lambda s: tuple(int(x) for x in s.split(".")),
     )
 
 
 def config(name: str, *, directory: Path | None = None) -> dict[str, Any]:
-    return read_spec(name, directory=directory if directory is not None else source_root() / "ffmpeg")[0]
-
-
-def spec_files(name: str) -> set[str]:
-    root = source_root()
-    return {path.relative_to(root).as_posix() for path in read_spec(name, directory=root / "ffmpeg")[1]}
+    return read_spec(name, directory=directory if directory is not None else ROOT / "ffmpeg")[0]
 
 
 def has_source(name: str, *, directory: Path | None = None) -> bool:
@@ -72,32 +63,3 @@ def maintained_versions(items: list[str]) -> list[str]:
 
 def maintained_source_versions(directory: Path | None = None) -> list[str]:
     return maintained_versions([v for v in versions(directory) if has_source(v,directory=directory)])
-
-
-def feature_version(name: str, source_version: str | None = None) -> str:
-    if name != "master":
-        return name
-    if not source_version:
-        raise ValueError("Master feature resolution requires a pinned source version")
-    version = source_version.removeprefix("n").split("-", 1)[0]
-    if not RELEASE_VERSION.fullmatch(version):
-        raise ValueError("Invalid pinned Master source version")
-    return version
-
-
-def dependency_names(name: str, license_: str, *, source_version: str | None = None) -> set[str]:
-    compiled = resolve_features(config(name), feature_version(name, source_version))
-    active = compiled.closure([f"all-{license_}"])
-    all_packages = (entry for feature in active for entry in compiled.packages.get(feature, ()))
-    names = {p if isinstance(p, str) else p.get("name", "") for p in all_packages}
-    names.update(p if isinstance(p, str) else p.get("name", "")
-                 for p in compiled.host_packages)
-    return (names - {""}) | {"ffmpeg-tester"}
-
-
-def validate_variant(name: str, license_: str, *, source_version: str | None = None) -> list[str]:
-    try:
-        compiled = resolve_features(config(name), feature_version(name, source_version))
-        return compiled.policy_errors(compiled.closure([f"all-{license_}"]))
-    except (ValueError, KeyError) as error:
-        return [str(error)]

@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-import argparse
 import shutil
 import subprocess
 from contextlib import nullcontext
@@ -18,7 +17,7 @@ from ..identity import commit_sha, version_name, file_sha256
 from .policy import classify
 from .scope import verify_pr_merge
 from ..acceptance import target_identity
-from ..planner import VersionPlan, plan_file, plan_files, read_version_plan, require_request_targets, scheduled_rows, reuse_rows, require_coverage
+from ..planner import VersionPlan, plan_file, plan_files, read_version_plan, require_request_targets, resolve_plan, require_coverage
 from ..github import automatic_pr
 from ..master import snapshot
 from ..run_artifacts import current_workers, plan_artifact, worker_evidence
@@ -279,8 +278,9 @@ def observations(run: dict, pr: dict | None, main: str, opened: dict,
             else:
                 if selected is None or version not in selected or not authorize_pr_plan(run, pr, plan, main, selected):
                     continue
-            workers = current_workers(history, generation, scheduled_rows(plan))
-            reused = {e["job"]["id"]: e for e in reuse_rows(plan)}
+            jobs, entries = resolve_plan(plan)
+            workers = current_workers(history, generation, jobs)
+            reused = {e["job"]["id"]: e for e in entries}
             reusable_workers = [e for e in reused.values() if "worker" in e]
             reuse_verified = True
             try:
@@ -449,16 +449,3 @@ def collect(destination: Path, *, state=None) -> dict:
               "incidents":list(incidents.values()), "diagnostics":diagnostics}
     write_json(destination/"collect.json", result)
     return result
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    result = collect(args.output)
-    print(f"Collected {len(result['incidents'])} version contexts; "
-          f"{sum(i['repairable'] for i in result['incidents'])} eligible for diagnosis.")
-
-
-if __name__ == "__main__":
-    main()

@@ -12,7 +12,7 @@ from typing import TypedDict
 
 from .identity import commit_sha, file_sha256, distribution_names, METADATA_SUFFIX
 from .targets import require_recipe_target
-from .planner import planned_row
+from .planner import PLAN_DIR, planned_row, validate_version_plan
 from .recipe import digest
 
 
@@ -120,7 +120,7 @@ def worker_binding(plan_file: Path, row: Mapping[str, Any], *,
 def record_worker(plan_file: Path, row: Mapping[str, Any], folder: Path, *,
                   run_id: int, attempt: int, repository_commit: str,
                   plan_attempt: int, artifact: dict, reports: dict[str, Path]) -> WorkerAcceptance:
-    plan = json.loads(plan_file.read_text(encoding="utf-8"))
+    plan = validate_version_plan(json.loads(plan_file.read_text(encoding="utf-8")),row["yaml"],plan_attempt)
     planned = planned_row(plan, row["id"])
     request = plan["request"]
     if (request["repository_commit"] != commit_sha(repository_commit) or
@@ -172,7 +172,7 @@ def main() -> None:
     from .native_build import load_job
     row = load_job("FFBUILD_JOB")
     from .planner import plan_file
-    plan = plan_file(Path("build-plan"), row["yaml"])
+    plan = plan_file(PLAN_DIR, row["yaml"])
     reports = {suite:Path(SDK_REPORT_FILES[suite]) for suite in required_reports(row)}
     record = record_worker(plan,row,Path("Release"),
         run_id=int(os.environ["GITHUB_RUN_ID"]), attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),

@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from ffbuild.targets import ci_setting
 from unittest.mock import patch
 
 from ffbuild import acceptance, run_artifacts
@@ -18,13 +19,14 @@ class AcceptanceEvidence(unittest.TestCase):
         self.folder = root / "Release"
         self.folder.mkdir()
         self.row = dict(id="ffmpeg-8.1.3_x64-windows-shared-lgpl-r"+"a"*12,yaml="8.1.3",version="8.1.3",
-            port="ffmpeg",tester_port="ffmpeg-tester",package="ffmpeg[base]",
+            package="ffmpeg[base]",
             triplet="x64-windows",features=["base"],
             license="lgpl",linkage="shared",recipe_hash="a"*64,
             release_date="2026-12-04",source_pin=dict(repository="ffmpeg/ffmpeg",ref="n8.1.3",sha512="c"*128))
         self.plan = root / "plan.json"
         self.plan.write_text(json.dumps(dict(schema=3,jobs=[self.row['id']],required=[self.row],
-            reuse=[],request=dict(repository_commit="d"*40,plan_attempt=1))))
+            reuse=[],publication_required=True,request=dict(yaml="8.1.3",date=self.row["release_date"],
+            repository_commit="d"*40,plan_attempt=1,production=True,ref="",commit="",sha512="",vcpkg_tag=ci_setting("VCPKG_TAG")))))
         for name in distribution_names(self.row):
             (self.folder/name).write_bytes(b"fixture")
         self.report = root / "sdk.json"

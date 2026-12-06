@@ -9,7 +9,7 @@ import re
 import subprocess
 import tempfile
 from collections.abc import Callable
-from urllib.parse import quote
+from functools import partial
 from pathlib import Path
 
 from .identity import record_release_tag, date_suffix, file_sha256, PACKAGE_FORMAT_VERSION
@@ -76,36 +76,27 @@ def _staging_marker(batch: str) -> str:
 
 
 def _create_draft(tag: str, title: str, notes: str, *, snapshot: bool,
-                  target_commitish: str | None = None, batch: str | None = None) -> dict:
+                  target_commitish: str, batch: str) -> dict:
     """Create a transient upload session, never a build placeholder."""
     repo = os.environ["GITHUB_REPOSITORY"]
     snapshot_tag = tag.startswith("ffmpeg-master-") or "-g" in tag or "-dev-" in tag
     if snapshot != snapshot_tag:
         raise ValueError("Snapshot tag and prerelease state must agree")
-    fields = {"tag_name": tag, "name": title, "body": notes,
-              "draft": True, "prerelease": bool(snapshot)}
-    if target_commitish is None:
-        # Legacy callers must use a pre-existing tag.
-        result = subprocess.run(
-            ["gh", "api", f"repos/{repo}/git/ref/tags/{quote(tag, safe='')}"],
-            capture_output=True, text=True, check=True,
-        )
-        if json.loads(result.stdout).get("ref") != f"refs/tags/{tag}":
-            raise ValueError(f"Release requires an existing verified tag: {tag}")
-    else:
-        if not re.fullmatch(r"[0-9a-f]{40}", target_commitish) or batch is None:
-            raise ValueError("Staging requires the verified source and batch")
-        fields["target_commitish"] = target_commitish
-        fields["body"] = notes + "\n\n" + _staging_marker(batch)
+    if not re.fullmatch(r"[0-9a-f]{40}", target_commitish):
+        raise ValueError("Staging requires the verified source and batch")
+    fields = {"tag_name": tag, "name": title,
+              "body": notes + "\n\n" + _staging_marker(batch),
+              "draft": True, "prerelease": snapshot,
+              "target_commitish": target_commitish}
     if snapshot:
         fields["make_latest"] = "false"
     release = github.write_release(f"repos/{repo}/releases", "POST", fields)
     return github.verify_release_identity(release, tag, snapshot=snapshot, draft=True)
 
 
-def _owned_staging(release: dict, *, commit: str | None, batch: str) -> bool:
+def _owned_staging(release: dict, *, commit: str, batch: str) -> bool:
     body = release.get("body")
-    return (commit is not None and release.get("draft") is True and release.get("target_commitish") == commit
+    return (release.get("draft") is True and release.get("target_commitish") == commit
             and isinstance(body, str) and body.endswith(_staging_marker(batch)))
 
 
@@ -118,11 +109,9 @@ def _discard_staging(release_id: int, tag: str, *, snapshot: bool) -> None:
     github.delete_release(release_id)
 
 
-def _publish_draft(release_id: int, tag: str, *, snapshot: bool, notes: str | None = None) -> None:
+def _publish_draft(release_id: int, tag: str, *, snapshot: bool, notes: str) -> None:
     repo = os.environ["GITHUB_REPOSITORY"]
-    fields: dict = {"draft": False, "prerelease": bool(snapshot)}
-    if notes is not None:
-        fields["body"] = notes
+    fields = {"draft": False, "prerelease": snapshot, "body": notes}
     if snapshot:
         fields["make_latest"] = "false"
     result = github.write_release(f"repos/{repo}/releases/{release_id}", "PATCH", fields)
@@ -136,23 +125,21 @@ def _download_urls(assets: dict[str, dict], expected: set[str]) -> dict[str, str
             for name,info in assets.items()}
 
 
-def _confirm_asset(tag: str, file: Path, existing: dict, *, verified: dict | None = None) -> None:
-    """Never trust an existing same-name release archive without equality."""
-    size = file.stat().st_size if verified is None else verified["size"]
-    if size != existing.get("size"):
-        raise ValueError(f"Immutable Release asset has different size: {file.name}")
+def _confirm_asset(name: str, existing: dict, verified: dict) -> None:
+    """Verify the remote asset against the already-verified local record."""
+    if verified["size"] != existing.get("size"):
+        raise ValueError(f"Immutable Release asset has different size: {name}")
     digest = existing.get("digest")
     if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-        raise ValueError(f"Missing or invalid Release asset digest: {file.name}")
-    expected = "sha256:" + file_sha256(file) if verified is None else verified["digest"]
-    if digest != expected:
-        raise ValueError(f"Immutable Release asset content differs: {file.name}")
+        raise ValueError(f"Missing or invalid Release asset digest: {name}")
+    if digest != verified["digest"]:
+        raise ValueError(f"Immutable Release asset content differs: {name}")
 
 
 def _release_assets(tag: str, files: list[Path], *, upstream_version: str,
                     snapshot: bool = False,
-                    records: list[dict] | None = None,
-                    target_commitish: str | None = None, batch: str | None = None,
+                    records: list[dict],
+                    target_commitish: str, batch: str,
                     write_tag: Callable[[], None] | None = None) -> dict[str, str]:
     """Upload one fully verified batch, then publish its tag and Release."""
     if not files:
@@ -163,44 +150,36 @@ def _release_assets(tag: str, files: list[Path], *, upstream_version: str,
     for file in files:
         if not file.is_file() or file.name in {".", ".."} or "/" in file.name or "\\" in file.name:
             raise ValueError("Invalid Release asset")
-    # Callers with records have already checked these exact local archives.
-    verified = ({asset["file"]: asset for record in records for asset in record["assets"].values()}
-                if records is not None else
-                {file.name: {"size": file.stat().st_size, "digest": "sha256:" + file_sha256(file)} for file in files})
+    # The caller has already verified these exact local archives.
+    verified = {asset["file"]: asset for record in records for asset in record["assets"].values()}
     if set(verified) != wanted:
         raise ValueError("Verified release asset set differs from local files")
     for file in files:
         if file.stat().st_size != verified[file.name]["size"]:
             raise ValueError(f"Verified release asset size changed: {file.name}")
 
-    if (target_commitish is None) != (batch is None):
-        raise ValueError("Staging requires the verified source and batch")
-    if write_tag is not None and batch is None:
-        raise ValueError("A deferred publication tag requires a verified batch")
-
+    from .messages import release_message
+    message = partial(release_message, tag, upstream_version, snapshot=snapshot, records=records,
+                      repo=os.environ.get("GITHUB_REPOSITORY", ""),
+                      run_id=os.environ.get("GITHUB_RUN_ID", ""),
+                      attempt=os.environ.get("GITHUB_RUN_ATTEMPT", ""))
+    title, notes = message()
     release = github.release_by_tag(tag)
     owned_id = None
     attempted_create = False
-    title = notes = ""
-    if release is None or batch is not None:
-        from .messages import release_message
-        title, notes = release_message(tag, upstream_version, snapshot=snapshot, records=records,
-            repo=os.environ.get("GITHUB_REPOSITORY", ""), run_id=os.environ.get("GITHUB_RUN_ID", ""),
-            attempt=os.environ.get("GITHUB_RUN_ATTEMPT", ""))
     try:
         if release is None:
             attempted_create = True
             release = _create_draft(tag, title, notes, snapshot=snapshot,
-                                    **({"target_commitish":target_commitish,"batch":batch}
-                                       if batch is not None else {}))
+                                    target_commitish=target_commitish, batch=batch)
             owned_id = release["id"]
         else:
             release = github.release_by_id(release["id"], tag, snapshot=snapshot)
             # A staging session may only be resumed by its exact batch.
-            owned = batch is not None and _owned_staging(release, commit=target_commitish, batch=batch)
+            owned = _owned_staging(release, commit=target_commitish, batch=batch)
             if write_tag is not None and not owned:
                 raise ValueError("Release exists without the expected verified tag")
-            if batch is not None and release["draft"] and not owned:
+            if release["draft"] and not owned:
                 raise ValueError("Draft belongs to a different publication batch")
             if owned:
                 owned_id = release["id"]
@@ -211,7 +190,7 @@ def _release_assets(tag: str, files: list[Path], *, upstream_version: str,
             raise ValueError(f"Immutable dated Release already exists with different assets: {tag}")
         for file in files:
             if file.name in existing:
-                _confirm_asset(tag, file, existing[file.name], verified=verified[file.name])
+                _confirm_asset(file.name, existing[file.name], verified[file.name])
         for file in files:
             if file.name not in existing:
                 github.upload_release_asset(release["id"], file)
@@ -220,17 +199,9 @@ def _release_assets(tag: str, files: list[Path], *, upstream_version: str,
             if set(final) != wanted:
                 raise ValueError(f"Release upload is incomplete: {tag}")
             for file in files:
-                _confirm_asset(tag, file, final[file.name], verified=verified[file.name])
+                _confirm_asset(file.name, final[file.name], verified[file.name])
             final_urls = _download_urls(final, wanted)
-            from .messages import release_message
-            final_title, final_notes = release_message(
-                tag, upstream_version, snapshot=snapshot, records=records,
-                asset_urls=final_urls, repo=os.environ.get("GITHUB_REPOSITORY", ""),
-                run_id=os.environ.get("GITHUB_RUN_ID", ""),
-                attempt=os.environ.get("GITHUB_RUN_ATTEMPT", ""),
-            )
-            if final_title != title and title:
-                raise ValueError("Release title changed while finalizing the verified download matrix")
+            _, final_notes = message(asset_urls=final_urls)
             # Validate URLs and final release notes before the irreversible tag write.
             if write_tag is not None:
                 write_tag()
@@ -239,15 +210,14 @@ def _release_assets(tag: str, files: list[Path], *, upstream_version: str,
         final = github.release_asset_list(public["id"])
         urls = _download_urls(final, wanted)
         for file in files:
-            _confirm_asset(tag, file, final[file.name], verified=verified[file.name])
-        if records is not None:
-            _reconcile_latest_release(tag, snapshot=snapshot)
+            _confirm_asset(file.name, final[file.name], verified[file.name])
+        _reconcile_latest_release(tag, snapshot=snapshot)
         return urls
     except BaseException:
         # A failed POST may still have created the staging session. Recover its
         # ID only when its exact batch marker proves ownership.
         try:
-            if owned_id is None and attempted_create and batch is not None:
+            if owned_id is None and attempted_create:
                 found = github.release_by_tag(tag)
                 if found is not None and _owned_staging(found, commit=target_commitish, batch=batch):
                     owned_id = found["id"]
@@ -279,13 +249,10 @@ def _fetch_reused(record: dict, directory: Path) -> None:
 
 
 def authorize_publication(plan: dict | None, groups: dict[str,list[dict]],
-                          data_dir: Path) -> tuple[dict | None,str]:
+                          data_dir: Path) -> tuple[dict,str]:
     """Check production authority and configured matrix before remote writes."""
-    production = os.environ.get("FFBUILD_PUBLISH") == "true"
-    if plan is not None and plan.get("request") is not None and not production:
-        raise ValueError("CI publication requires explicit production authorization")
-    if not production:
-        return None, ""
+    if os.environ.get("FFBUILD_PUBLISH") != "true":
+        raise ValueError("Remote publication requires a complete authorized production Plan")
     from .identity import commit_sha
     from .identity import public_version
     request = plan.get("request") if plan is not None else None
@@ -304,22 +271,18 @@ def authorize_publication(plan: dict | None, groups: dict[str,list[dict]],
             len(groups) != 1):
         raise ValueError("Publication differs from verified production request")
     group = next(iter(groups.values()))
-    from .targets import build_requests, TargetRequest
-    expected_rows, blocked = build_requests(version=request["yaml"],
-        snapshot={k: request[k] for k in ("ref", "commit", "sha512")} if request["yaml"] == "master" else None,
-        release_date=request["date"])
-    if blocked:
-        raise ValueError("Production target set contains blocked variants")
+    from .recipe import VersionRecipe
+    from .targets import load_targets
+    pin = {k:request[k] for k in ("ref","commit","sha512")} if request["yaml"]=="master" else None
+    with tempfile.TemporaryDirectory(prefix="ffbuild-publication-recipe-") as scratch:
+        expected_rows,_ = VersionRecipe(request["yaml"],Path(scratch)).materialize(
+            targets=load_targets(),date=request["date"],snapshot=pin)
     expected_slots = {(r["triplet"], r["linkage"], r["license"]) for r in expected_rows}
     if ({(r["triplet"], r["linkage"], r["license"]) for r in group} != expected_slots or
             len(group) != len(expected_slots)) or any(public_version(r) != request["yaml"] or
-            r.get("publication_date", r["release_date"]) != request["date"] for r in group):
+            r.get("publication_date",r["release_date"]) != request["date"] for r in group):
         raise ValueError("Production requires the complete configured target matrix")
-    expected = {(row["triplet"],row["package"]):row for row in expected_rows}
-    actual = {(row["triplet"],row["package"]):
-              {key:row[key] for key in TargetRequest.__required_keys__}
-              for row in plan["required"]}
-    if len(actual) != len(plan["required"]) or actual != expected:
+    if {row["id"]:row for row in plan["required"]} != {row["id"]:row for row in expected_rows}:
         raise ValueError("Production target recipe differs from current authorized declarations")
     if not (data_dir / "index.json").is_file():
         raise ValueError("Production requires release catalog index.json")
@@ -338,73 +301,49 @@ def publish(*, artifacts_dir: Path, data_dir: Path,
         return []
 
     request, automatic = authorize_publication(plan,groups,data_dir)
-    production = request is not None
+    group = next(iter(groups.values()))
     if not (data_dir / ".git").exists():
         raise FileNotFoundError("An authenticated local data branch checkout is required")
     if not (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")):
         raise RuntimeError("GitHub token is required for release publication")
 
-    # Preflight the data index before any upload; a date cannot silently
-    # replace a previously published logical slot with another ABI.
-    for group in groups.values():
-        if not production:
-            catalog.preflight(data_dir, group, require_complete=False)
-        else:
-            catalog.manifest(data_dir)
-            catalog.release_from_records(group)
-    if expected_plan is None:
-        raise ValueError("A complete native build plan is required for dated publication")
-    # Plan-time data is not enough: retention or concurrent publication may
-    # have changed the current data checkout before the publisher acquired its lock.
+    from .release_trigger import publication_tag_candidate, write_publication_tag, automatic_publication_allowed
+    commit = request["repository_commit"]
+    if git_text(None,"rev-parse", "HEAD") != commit:
+        raise ValueError("Publication checkout differs from verified build")
+    if not automatic_publication_allowed(request["yaml"], automatic):
+        print(f"Skipping publication of superseded automatic version: {request['yaml']}")
+        return []
+
     current_state = PublishedState(directory=data_dir)
     for source, _ in reused:
-        current = current_state.find_build(source)
-        if current != source:
+        if current_state.find_build(source) != source:
             raise ValueError("Reusable variant changed or disappeared from current data")
+
     with tempfile.TemporaryDirectory(prefix="ffbuild-reuse-") as scratch:
         reused_dir = Path(scratch)
-        for source, target in reused:
+        for source, _ in reused:
             _fetch_reused(source, reused_dir)
-        publication_options = {}
-        if request is not None:
-            from .release_trigger import publication_tag_candidate, write_publication_tag, automatic_publication_allowed
-            group = next(iter(groups.values()))
-            _, _, batch_record = catalog.release_from_records(group)
-            # Content identity binds every published slot, SHA256, ABI and source.
-            batch = hashlib.sha256(json.dumps(batch_record, sort_keys=True,
-                separators=(",", ":")).encode("utf-8")).hexdigest()
-            commit = request["repository_commit"]
-            if git_text(None,"rev-parse", "HEAD") != commit:
-                raise ValueError("Publication checkout differs from verified build")
-            if not automatic_publication_allowed(request["yaml"], automatic):
-                print(f"Skipping publication of superseded automatic version: {request['yaml']}")
-                return []
-            tag, exists = publication_tag_candidate(request["yaml"], request["date"], commit, batch)
-            for record in group:
-                record["publication_tag"] = tag
-            catalog.preflight(data_dir, group)
-            publication_options = {"target_commitish": commit, "batch": batch}
-            if not exists:
-                publication_options["write_tag"] = lambda: write_publication_tag(
-                    tag, commit, batch, release_record=batch_record)
-            groups = {tag: group}
-        # Never record success before GitHub accepted all release assets.
-        urls_by_tag = {}
-        for tag, group in sorted(groups.items()):
-            paths: list[Path] = []
-            for record in group:
-                directory = reused_dir if any(record is target for _, target in reused) else artifacts_dir
-                paths.extend(directory / asset["file"] for asset in record["assets"].values())
-            first = group[0]
-            urls_by_tag[tag] = _release_assets(tag, sorted(paths), upstream_version=first["version"],
-                            snapshot=first.get("channel") == "master" or "-g" in str(first.get("ffmpeg_ref", "")),
-                            records=group, **publication_options)
-        for tag, group in groups.items():
-            if not isinstance(urls_by_tag[tag], dict):
-                raise ValueError("Missing verified release download URLs")
-            catalog.register_release(data_dir, group, urls=urls_by_tag[tag])
+        _, _, batch_record = catalog.release_from_records(group)
+        batch = hashlib.sha256(json.dumps(batch_record, sort_keys=True,
+            separators=(",", ":")).encode("utf-8")).hexdigest()
+        tag, exists = publication_tag_candidate(request["yaml"], request["date"], commit, batch)
+        for record in group:
+            record["publication_tag"] = tag
+        catalog.preflight(data_dir, group)
+
+        reused_ids = {id(target) for _, target in reused}
+        paths = sorted((reused_dir if id(record) in reused_ids else artifacts_dir) / asset["file"]
+                       for record in group for asset in record["assets"].values())
+        urls = _release_assets(tag, paths, upstream_version=group[0]["version"],
+                               snapshot=request["yaml"] == "master", records=group,
+                               target_commitish=commit, batch=batch,
+                               write_tag=None if exists else lambda: write_publication_tag(
+                                   tag, commit, batch, release_record=batch_record))
+        catalog.register_release(data_dir, group, urls=urls)
     _push_data(data_dir)
-    return sorted(groups)
+    return [tag]
+
 
 def recover_index(tag: str, data_dir: Path) -> None:
     """Recover a published Release's exact catalog row without a compiler or CI ZIPs."""

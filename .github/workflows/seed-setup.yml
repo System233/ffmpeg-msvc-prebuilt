@@ -22,11 +22,37 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v6
-      - uses: ./.github/actions/seed-download
+      - uses: actions/cache/restore@v5
+        id: cache
         with:
-          download_key: ${{ inputs.download_key }}
-          download_prefix: ${{ inputs.download_prefix }}
-          plan_attempt: ${{ inputs.plan_attempt }}
+          path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
+          key: ${{ inputs.download_key }}
+          lookup-only: true
+      - uses: ./.github/actions/setup-vcpkg
+        if: steps.cache.outputs.cache-hit != 'true'
+      - uses: actions/download-artifact@v8
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          name: ffbuild-plans-a${{ inputs.plan_attempt }}
+          path: build-plan
+      - uses: actions/cache/restore@v5
+        id: restore
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
+          key: ${{ inputs.download_key }}
+          restore-keys: ${{ inputs.download_prefix }}
+      - name: Download missing dependency sources
+        id: populate
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: python -m ffbuild.dependency_cache download --key "${{ inputs.download_key }}" "--matched-key=${{ steps.restore.outputs.cache-matched-key }}"
+      - uses: actions/cache/save@v5
+        if: steps.populate.outputs.save_key != ''
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
+          key: ${{ steps.populate.outputs.save_key }}
   prepare:
     needs: download
     if: ${{ !cancelled() }}
@@ -37,11 +63,48 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v6
-      - uses: ./.github/actions/seed-prepare
+      - uses: actions/cache/restore@v5
+        id: seed
         with:
-          triplet: ${{ matrix.triplet }}
-          seed_key: ${{ matrix.key }}
-          seed_prefix: ${{ matrix.prefix }}
-          plan_attempt: ${{ inputs.plan_attempt }}
-          download_key: ${{ inputs.download_key }}
-          download_prefix: ${{ inputs.download_prefix }}
+          path: ${{ runner.temp }}/ffbuild/vcpkg-cache
+          key: ${{ matrix.key }}
+          lookup-only: true
+      - uses: ./.github/actions/setup-vcpkg
+        if: steps.seed.outputs.cache-hit != 'true'
+      - uses: actions/download-artifact@v8
+        if: steps.seed.outputs.cache-hit != 'true'
+        with:
+          name: ffbuild-plans-a${{ inputs.plan_attempt }}
+          path: build-plan
+      - uses: actions/cache/restore@v5
+        if: steps.seed.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
+          key: ${{ inputs.download_key }}
+          restore-keys: ${{ inputs.download_prefix }}
+      - uses: actions/cache/restore@v5
+        if: steps.seed.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/ffbuild/vcpkg-cache
+          key: ${{ matrix.key }}
+          restore-keys: ${{ matrix.prefix }}
+      - name: Install missing dependencies
+        if: steps.seed.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: python -m ffbuild.dependency_cache prepare --triplet "${{ matrix.triplet }}"
+      - uses: actions/cache/save@v5
+        if: steps.seed.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/ffbuild/vcpkg-cache
+          key: ${{ matrix.key }}
+      - uses: actions/upload-artifact@v6
+        if: failure()
+        continue-on-error: true
+        with:
+          name: build-logs-seed-a${{ github.run_attempt }}-${{ matrix.triplet }}
+          path: |
+            ${{ runner.temp }}/ffbuild/vcpkg/buildtrees/**/*.log
+            ${{ runner.temp }}/ffbuild/vcpkg/buildtrees/**/*.err
+          retention-days: 7
+          if-no-files-found: ignore

@@ -48,7 +48,7 @@ def prepare_workspace(workspace: dict) -> dict:
     context_file.write_text(json.dumps(workspace,indent=2),encoding="utf-8")
     contract_file = runtime/"contract.json"
     contract_file.write_text(json.dumps({v:native.contract(port) for v,port in ports.items()},indent=2),encoding="utf-8")
-    return {"base":base,"triplets":json.dumps(sorted(triplets)),
+    return {"base":base,
             "download_key":deps["download_key"],"download_prefix":deps["download_prefix"],
             "seeds":json.dumps(seeds,separators=(",",":")),
             "context_sha256":hashlib.sha256(context_file.read_bytes()).hexdigest(),

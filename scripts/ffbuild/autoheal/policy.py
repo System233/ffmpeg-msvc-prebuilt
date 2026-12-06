@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from ..identity import FFMPEG_PORT, TESTER_PORT
 
 SYSTEM_STEPS = (
     "checkout", "bootstrap", "restore", "cache", "download sources",
@@ -38,7 +39,7 @@ INFRA_ERROR = re.compile(
 VCPKG_PACKAGE_FAILURE = re.compile(
     r"(?im)^\s*(?:error:\s*)?building\s+([a-z0-9][a-z0-9-]*)"
     r"(?:\[[^\]\r\n]*\])?(?::[a-z0-9-]+)?\s+failed\b")
-TARGET_PORTS = frozenset({"ffmpeg", "ffmpeg-tester"})
+TARGET_PORTS = frozenset({FFMPEG_PORT, TESTER_PORT})
 
 
 def classify(job: dict, log_text: str, *, commit: str | None = None) -> tuple[str, str, bool]:
@@ -66,13 +67,9 @@ def classify(job: dict, log_text: str, *, commit: str | None = None) -> tuple[st
         return ("environment", "timeout", False)
     from ..run_artifacts import worker_step_names
     titles = {key: name.lower() for key, name in worker_step_names(commit).items()}
-    if titles["verify-installed-sdk"] in failed:
-        return ("sdk", "installed_consumer", False)
-    if titles["verify-sdk"] in failed:
-        return ("sdk", "distribution_consumer", False)
     if titles["worker-package"] in failed:
         return ("package", "packaging", False)
-    if any(step in {titles[key] for key in ("prepare-host","distribution","record-acceptance","upload-acceptance")} or any(tag in step for tag in SYSTEM_STEPS) for step in failed if step != titles["native-build"]):
+    if any(step in {titles[key] for key in ("target","distribution","record-acceptance","upload-acceptance")} or any(tag in step for tag in SYSTEM_STEPS) for step in failed if step != titles["native-build"]):
         return ("environment", "infrastructure", False)
     if titles["native-build"] in failed:
         if not log_text.strip():

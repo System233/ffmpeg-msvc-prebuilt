@@ -13,7 +13,7 @@ from copy import deepcopy
 from urllib.parse import quote, urlsplit
 
 
-from .identity import archive_name, date_suffix, record_release_tag, variant_name, release_order, ASSET_KINDS, expected_asset_kinds, is_lts, PACKAGE_FORMAT_VERSION, source_pin_key, RELEASE_VERSION, SHA256, LINKAGES, LICENSES
+from .identity import archive_name, date_suffix, record_release_tag, variant_name, release_order, ASSET_KINDS, expected_asset_kinds, is_lts, PACKAGE_FORMAT_VERSION, source_pin_key, RELEASE_VERSION, SHA256, LINKAGES, LICENSES, FFMPEG_PORT
 from .native_platform import PE_MACHINE
 
 SCHEMA = 1
@@ -343,7 +343,7 @@ def expanded(kind: str, key: str | int, release: dict) -> list[dict]:
         if "commit" in release:
             row["source_commit"] = release["commit"]
         if "abi" in v or "recipe_hash" in v:
-            row.update(package_format=v["format"], port="ffmpeg")
+            row.update(package_format=v["format"], port=FFMPEG_PORT)
             if "abi" in v:
                 row["abi_hash"] = v["abi"]
             if "recipe_hash" in v:

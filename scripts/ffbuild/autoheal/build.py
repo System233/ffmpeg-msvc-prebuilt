@@ -10,18 +10,18 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from ..identity import SourcePin, UPSTREAM_URL
+from ..identity import SourcePin, UPSTREAM_URL, FFMPEG_PORT, TESTER_PORT
 
 from ffvcpkg import command as vcpkg_command, environment
-from ..native_build import install_target
-from ..package import _layout, _read_control
+from ..native_build import install_target, verify_native_package
 from ..targets import Target, compile_target, parse_package
+from ..spec import resolve_features
 from ..sdk_validation import (_sdk_modules, tester_targets,
                               assert_installed_evidence, validate_installed)
 from ..native_platform import (PE_MACHINE as _MACHINE, NATIVE_RUNTIME_TRIPLETS as _NATIVE_RUNTIME,
-                               pe_machine, coff_archive_machines, can_execute)
+                               pe_machine, coff_archive_machines, can_execute, PKGCONF_PATH)
 from ..process import PRIVATE_RUNNER_ENV as _PRIVATE_RUNNER_ENV
-from ..versions import ROOT, TRIPLETS, config, source_root
+from ..versions import ROOT, TRIPLETS, config
 from ..generation import generate_ports
 from ..identity import version_name
 from .scope import check_worktree
@@ -81,8 +81,8 @@ def parse_spec(value: str) -> Target:
     match = _SPEC.fullmatch(value) if isinstance(value, str) else None
     if not match or match[3] not in TRIPLETS:
         raise ValueError("Use ffmpeg[all-gpl[,static]]:<triplet> (or all-nonfree/all-lgpl)")
-    package, roots = parse_package(value.split(":", 1)[0])
-    return Target(package, match[3], roots)
+    _, roots = parse_package(value.split(":", 1)[0])
+    return Target(match[3], roots)
 
 
 def spec_string(package: str, triplet: str) -> str:
@@ -105,30 +105,33 @@ def job_for(value: str, data: dict) -> dict:
     if target.triplet not in data["triplets"]:
         raise ValueError("Target triplet was not prepared for this incident")
     yaml = version_name(data["target_yaml"])
-    return dict(compile_target(config(yaml), version_for(data), target),
-                yaml=yaml, port="ffmpeg", tester_port="ffmpeg-tester")
+    return dict(compile_target(resolve_features(config(yaml),version_for(data)), target),
+                yaml=yaml)
 
 
 def contract(port: Path) -> dict:
     manifest = json.loads((port / "vcpkg.json").read_text(encoding="utf-8"))
     return {"dependencies": manifest["dependencies"], "defaults": manifest["default-features"],
             "features": {key: item.get("dependencies", []) for key, item in manifest["features"].items()},
-            "policy": (port / "policy.cmake").read_text(encoding="utf-8")}
+            "policy": (port / "constraints.cmake").read_text(encoding="utf-8")}
 
 
 def prepare_port(data: dict, workspace: dict) -> Path:
-    check_worktree({v:t["allow_new"] for v,t in workspace["targets"].items()}, workspace["base_sha"], source_root(), allow_empty=True)
+    check_worktree({v:t["allow_new"] for v,t in workspace["targets"].items()}, workspace["base_sha"], ROOT, allow_empty=True)
     master = ({key: data["source_snapshot"][key] for key in ("ref", "commit", "sha512")}
               if data["target_yaml"] == "master" else None)
     port = generate_ports([data["target_yaml"]], master=master,
                           output=runtime_dir()/"ports")[0]
+    require_port_contract(port,data["target_yaml"])
+    return port
+
+
+def require_port_contract(port: Path, version: str) -> None:
     raw = (runtime_dir() / "contract.json").read_bytes()
     if hashlib.sha256(raw).hexdigest() != bindings()["contract_sha256"]:
         raise ValueError("Prepared dependency contract was modified")
-    original = json.loads(raw)
-    if contract(port) != original[data["target_yaml"]]:
+    if contract(port) != json.loads(raw)[version]:
         raise ValueError("Candidate changed the baseline dependency/feature/license contract")
-    return port
 
 
 def prefetch_source(data: dict) -> None:
@@ -156,8 +159,11 @@ def preflight(workspace: dict) -> None:
     """Bind the source and toolchain; native install resolves actual dependencies."""
     ready = runtime_dir() / "ready.json"
     ready.unlink(missing_ok=True)
-    for data in workspace["targets"].values():
-        prepare_port(data, workspace)
+    from ..port import ffmpeg_port_name
+    check_worktree({v:t["allow_new"] for v,t in workspace["targets"].items()},
+                   workspace["base_sha"],ROOT,allow_empty=True)
+    for version,data in workspace["targets"].items():
+        require_port_contract(runtime_dir()/"ports"/ffmpeg_port_name(version),version)
         prefetch_source(data)
     if any("arm-windows" in data["triplets"] for data in workspace["targets"].values()):
         from ..builder import patch_arm_sdk
@@ -215,7 +221,7 @@ def _native_paths(job: dict) -> list[str]:
             f"--x-packages-root={packages}"]
 
 
-def _remove_targets(job: dict, env: dict, ports: tuple[str, ...] = ("ffmpeg-tester", "ffmpeg")) -> None:
+def _remove_targets(job: dict, env: dict, ports: tuple[str, ...] = (TESTER_PORT, FFMPEG_PORT)) -> None:
     triplet = job["triplet"]
     installed, _, _ = _layout_paths(job)
     status = installed / "vcpkg" / "status"
@@ -236,19 +242,19 @@ def verify_outputs(job: dict) -> dict:
     installed, buildtrees, packages = _layout_paths(job)
     triplet = job["triplet"]
     package = packages / f"ffmpeg_{triplet}"
-    _, _, features, _ = _read_control(package)
-    features -= {"core"}
-    if features != set(job["features"]) or _layout(package) != job["linkage"]:
-        raise BuildFailure("Installed FFmpeg feature closure or linkage differs from the selected target")
+    try:
+        features,_ = verify_native_package(package,job)
+    except (OSError,ValueError) as exc:
+        raise BuildFailure(str(exc)) from exc
     prefix = installed / triplet
-    tools = prefix / "tools" / "ffmpeg"
+    tools = prefix / "tools" / FFMPEG_PORT
     libs = sorted(_sdk_modules(prefix, required=job["features"], installed=True))
     if _sdk_modules(prefix / "debug", required=job["features"], installed=True) != set(libs):
         raise BuildFailure("Release/Debug Tester module inventory differs")
     expected = {name + ".exe" for name in tester_targets(libs)}
     testers = {}
     for cfg, suffix in (("release", "rel"), ("debug", "dbg")):
-        folder = buildtrees / "ffmpeg-tester" / f"{triplet}-{suffix}"
+        folder = buildtrees / TESTER_PORT / f"{triplet}-{suffix}"
         paths = sorted(folder.rglob("check-*.exe"))
         if {p.name for p in paths} != expected or len(paths) != len(expected):
             raise BuildFailure(f"Incomplete {cfg} Tester executables ({len(paths)}/{len(expected)})")
@@ -315,7 +321,7 @@ def verify_outputs(job: dict) -> dict:
     try:
         consumer_cases = validate_installed(
             prefix, triplet=triplet, linkage=job["linkage"], features=job["features"],
-            pkgconf=installed / "x64-windows/tools/pkgconf/pkgconf.exe")
+            pkgconf=installed / PKGCONF_PATH)
         assert_installed_evidence(consumer_cases, libs, linkage=job["linkage"], runtime=runtime["status"])
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
         raise BuildFailure(f"Independent SDK consumer validation failed: {exc}") from exc
@@ -328,7 +334,7 @@ def verify_outputs(job: dict) -> dict:
 
 
 def candidate_tree(data: dict) -> str:
-    root = source_root()
+    root = ROOT
     paths = check_worktree({v:t["allow_new"] for v,t in data["targets"].items()}, data["base_sha"], root, allow_empty=True)
     if paths:
         subprocess.run(["git", "add", "--", *paths], cwd=root, check=True)
@@ -337,9 +343,10 @@ def candidate_tree(data: dict) -> str:
 
 def feedback_identity(job: dict, port: Path) -> str:
     """Bind local native output to the exact pinned recipe and selected target."""
-    from ..recipe import digest, tree_hash, overlay_identity, triplet_recipe
+    from ..recipe import digest, tree_hash, triplet_recipe
+    from ..deps import dependency_identity
     return digest({"port":tree_hash(port), "job":job,
-                   "overlays":overlay_identity(), "triplet":triplet_recipe(job["triplet"])})
+                   "dependencies":dependency_identity(), "triplet":triplet_recipe(job["triplet"])})
 
 
 def build(version: str, value: str, *, clean: bool = False) -> dict:
@@ -360,7 +367,7 @@ def build(version: str, value: str, *, clean: bool = False) -> dict:
             _remove(path)
     else:
         _remove_targets(job, env)
-    for name in ("ffmpeg", "ffmpeg-tester"):
+    for name in (FFMPEG_PORT, TESTER_PORT):
         _remove(buildtrees / name)
         _remove(packages / f"{name}_{triplet}")
     log = root / "build.log"
@@ -407,9 +414,9 @@ def test(version: str, value: str, *, rebuild_tester: bool = True) -> dict:
     installed, buildtrees, packages = _layout_paths(job)
     if rebuild_tester:
         env = build_env(triplet)
-        _remove_targets(job, env, ("ffmpeg-tester",))
-        _remove(buildtrees / "ffmpeg-tester")
-        _remove(packages / f"ffmpeg-tester_{triplet}")
+        _remove_targets(job, env, (TESTER_PORT,))
+        _remove(buildtrees / TESTER_PORT)
+        _remove(packages / f"{TESTER_PORT}_{triplet}")
         install_target(job, port=port, paths=_native_paths(job), env=env,
                        run=lambda args: _run(args, env=env, log=root / "tester.log"))
     result = verify_outputs(job)
@@ -439,7 +446,7 @@ def record_feedback(action: str, version: str, spec: str, operation) -> dict:
             folder = Path(tempfile.mkdtemp(prefix=f"{time.time_ns()}-{action}-", dir=logs))
             (folder / "outcome.log").write_text(redact(json.dumps(outcome, indent=2)), encoding="utf-8")
             paths = [root / name for name in ("build.log", "tester.log", "remove.log")]
-            for directory in (root / "buildtrees" / "ffmpeg", root / "buildtrees" / "ffmpeg-tester", root / "smoke"):
+            for directory in (root / "buildtrees" / FFMPEG_PORT, root / "buildtrees" / TESTER_PORT, root / "smoke"):
                 if directory.is_dir():
                     paths.extend(p for p in directory.rglob("*") if p.suffix.lower() in (".log", ".err", ".out"))
             for path in paths:

@@ -40,14 +40,6 @@ on:
       dry_run:
         type: boolean
         default: false
-      skip_release:
-        description: 'Skip Release ZIP/metadata packaging; keep compilation and consumer tests'
-        type: boolean
-        default: false
-      skip_publish:
-        description: 'Skip GitHub Release upload and data branch publication'
-        type: boolean
-        default: false
       force:
         type: boolean
         default: false
@@ -72,19 +64,32 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: ./.github/actions/build-plan
+      - uses: ./.github/actions/setup-python
+      - uses: actions/checkout@v6
+        if: ${{ !inputs.force && (!inputs.dry_run || github.event_name == 'pull_request') }}
+        with:
+          ref: data
+          path: data
+          persist-credentials: false
+      - name: Plan builds
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_VERSION: ${{ inputs.yaml }}
           REQUESTED_FORCE: ${{ inputs.force }}
-          SKIP_RELEASE: ${{ inputs.skip_release }}
           VALIDATION_ONLY: ${{ inputs.dry_run }}
-          SKIP_PUBLISH: ${{ inputs.skip_publish || (github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
           TARGET_ARCH: ${{ inputs.target_arch }}
           TARGET_LICENSE: ${{ inputs.target_license }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: python -m ffbuild.ci plan
+      - uses: actions/upload-artifact@v6
+        if: steps.plan.outputs.matrix != '[]'
+        with:
+          name: ffbuild-plans-a${{ steps.plan.outputs.attempt }}
+          path: build-plan/
+          retention-days: 30
+          if-no-files-found: error
   seed:
     needs: plan
     if: needs.plan.outputs.seeds != '[]'
@@ -109,6 +114,4 @@ jobs:
       planned: ${{ toJSON(matrix) }}
       plan_attempt: ${{ needs.plan.outputs.attempt }}
       dry_run: ${{ inputs.dry_run || false }}
-      skip_release: ${{ inputs.skip_release || false }}
-      skip_publish: ${{ inputs.skip_publish || (github.event_name == 'workflow_dispatch' && inputs.dry_run) || false }}
     secrets: inherit

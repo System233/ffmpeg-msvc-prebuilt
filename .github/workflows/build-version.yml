@@ -14,12 +14,6 @@ on:
       dry_run:
         type: boolean
         default: false
-      skip_release:
-        type: boolean
-        default: false
-      skip_publish:
-        type: boolean
-        default: false
 concurrency:
   group: ffbuild-${{ inputs.dry_run && format('validation-{0}-{1}', github.run_id, inputs.yaml) || inputs.yaml }}
   cancel-in-progress: false
@@ -47,7 +41,7 @@ jobs:
         with:
           name: ffbuild-plans-a${{ inputs.plan_attempt }}
           path: build-plan
-      - name: Load immutable worker target and dependency cache
+      - name: Load target and prepare host
         id: target
         env:
           TARGET_VERSION: ${{ inputs.yaml }}
@@ -66,53 +60,15 @@ jobs:
           path: ${{ steps.config.outputs.cache_dir }}
           key: ${{ steps.target.outputs.seed_key }}
           restore-keys: ${{ steps.target.outputs.seed_prefix }}
-      - name: Prepare architecture-specific MSVC host
-        id: prepare-host
-        run: python -m ffbuild.ci prepare-host --triplet "${{ steps.target.outputs.triplet }}"
       - name: Build and test via native vcpkg
         id: native-build
         run: python -m ffbuild.ci worker-build
-      - name: Validate independent installed SDK consumers
-        id: verify-installed-sdk
-        if: ${{ steps.target.outputs.linkage == 'static' || inputs.skip_release }}
-        run: python -m ffbuild.ci verify-installed-sdk --report installed-sdk-tests.json
-      - name: Verify and package installed vcpkg result
+      - name: Package and test SDK
         id: worker-package
-        if: ${{ !inputs.skip_release }}
         run: python -m ffbuild.ci worker-package
-      - name: Validate extracted public SDK and CLI
-        id: verify-sdk
-        if: ${{ !inputs.skip_release }}
-        run: python -m ffbuild.ci verify-sdk --artifacts-dir Release --report public-sdk-tests.json
-      - name: Upload independent SDK acceptance evidence
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v6
-        continue-on-error: true
-        with:
-          name: sdk-consumer-a${{ github.run_attempt }}-${{ matrix.id }}
-          path: |
-            installed-sdk-tests.json
-            public-sdk-tests.json
-          if-no-files-found: ignore
-          retention-days: 7
-      - name: Upload installed license evidence on packaging failure
-        if: ${{ failure() && !inputs.skip_release }}
-        uses: actions/upload-artifact@v6
-        continue-on-error: true
-        with:
-          name: license-evidence-a${{ github.run_attempt }}-${{ matrix.id }}
-          path: |
-            ${{ steps.config.outputs.vcpkg_root }}/installed/vcpkg/status
-            ${{ steps.config.outputs.vcpkg_root }}/installed/vcpkg/info/*.list
-            ${{ steps.config.outputs.vcpkg_root }}/installed/*/share/*/copyright
-            ${{ steps.config.outputs.vcpkg_root }}/installed/*/share/*/vcpkg.spdx.json
-          retention-days: 7
-          if-no-files-found: ignore
-
       - name: Upload distribution and internal audit evidence
         id: distribution
         uses: actions/upload-artifact@v6
-        if: ${{ !inputs.skip_release }}
         with:
           name: ${{ matrix.id }}-a${{ github.run_attempt }}
           # Includes the internal *.audit.zip; only record.assets is published.
@@ -124,7 +80,6 @@ jobs:
           compression-level: 0
       - name: Record completed worker acceptance
         id: record-acceptance
-        if: ${{ !inputs.skip_release }}
         env:
           PLAN_ATTEMPT: ${{ inputs.plan_attempt }}
           DISTRIBUTION_ID: ${{ steps.distribution.outputs.artifact-id }}
@@ -132,14 +87,38 @@ jobs:
         run: python -m ffbuild.acceptance
       - name: Upload compact acceptance record
         id: upload-acceptance
-        if: ${{ !inputs.skip_release }}
         uses: actions/upload-artifact@v6
         with:
           name: acceptance-a${{ github.run_attempt }}-${{ matrix.id }}
           path: worker-acceptance.json
           if-no-files-found: error
           retention-days: 5
-      - uses: actions/upload-artifact@v6
+      - name: Upload SDK failure reports
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v6
+        continue-on-error: true
+        with:
+          name: sdk-consumer-a${{ github.run_attempt }}-${{ matrix.id }}
+          path: |
+            installed-sdk-tests.json
+            public-sdk-tests.json
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Upload installed license evidence on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v6
+        continue-on-error: true
+        with:
+          name: license-evidence-a${{ github.run_attempt }}-${{ matrix.id }}
+          path: |
+            ${{ steps.config.outputs.vcpkg_root }}/installed/vcpkg/status
+            ${{ steps.config.outputs.vcpkg_root }}/installed/vcpkg/info/*.list
+            ${{ steps.config.outputs.vcpkg_root }}/installed/*/share/*/copyright
+            ${{ steps.config.outputs.vcpkg_root }}/installed/*/share/*/vcpkg.spdx.json
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Upload native build logs
+        uses: actions/upload-artifact@v6
         continue-on-error: true
         if: success() || failure()
         with:
@@ -152,7 +131,12 @@ jobs:
 
   publish:
     needs: build
-    if: ${{ !cancelled() && fromJSON(inputs.planned).publication_required && fromJSON(inputs.planned).production && (needs.build.result == 'success' || (!fromJSON(inputs.planned).has_jobs && needs.build.result == 'skipped')) && github.ref == 'refs/heads/main' && !inputs.dry_run && !inputs.skip_release && !inputs.skip_publish }}
+    if: >-
+      ${{ !cancelled() && !inputs.dry_run && github.ref == 'refs/heads/main'
+          && fromJSON(inputs.planned).publication_required
+          && fromJSON(inputs.planned).production
+          && (needs.build.result == 'success'
+              || (!fromJSON(inputs.planned).has_jobs && needs.build.result == 'skipped')) }}
     concurrency:
       group: data-branch
       cancel-in-progress: false
@@ -197,4 +181,4 @@ jobs:
           GIT_AUTHOR_EMAIL: ffmpeg-dev@users.noreply.github.com
           GIT_COMMITTER_NAME: ffmpeg-dev
           GIT_COMMITTER_EMAIL: ffmpeg-dev@users.noreply.github.com
-        run: python -m ffbuild publish --artifacts-dir artifacts --data-dir data --plan-file ffbuild-plan.json
+        run: python -m ffbuild publish

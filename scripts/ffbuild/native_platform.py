@@ -7,6 +7,8 @@ import struct
 from pathlib import Path
 
 MSVC_GENERATOR = "Visual Studio 17 2022"
+HOST_TRIPLET = "x64-windows"
+PKGCONF_PATH = Path(HOST_TRIPLET) / "tools/pkgconf/pkgconf.exe"
 
 PE_MACHINE = {"x86-windows": 0x14c, "x64-windows": 0x8664,
             "arm-windows": 0x1c4, "arm64-windows": 0xaa64}

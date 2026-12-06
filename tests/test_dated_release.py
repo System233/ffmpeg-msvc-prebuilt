@@ -19,12 +19,12 @@ from ffbuild.identity import archive_name, record_release_tag, variant_name, aud
 from ffbuild.package import package_job
 from ffbuild.compliance import PUBLIC_COPYRIGHT, PUBLIC_SPDX, _source_provenance
 from ffbuild.planner import plan_builds
-from ffbuild.publication import publish, _release_assets
+from ffbuild.publication import publish
 from ffbuild.github import release_by_tag
 from ffbuild.state import PublishedState
 from ffbuild import catalog
 from ffbuild.catalog import register_release
-from native_fixture import recipe_fixture
+from native_fixture import recipe_fixture, release_asset_records
 
 
 def make_variant(root, date, triplet, linkage, abi_input, *, version="9.1", channel="release"):
@@ -32,7 +32,7 @@ def make_variant(root, date, triplet, linkage, abi_input, *, version="9.1", chan
     job = {
         "yaml": "master" if channel == "master" else version,
         "version": version, "release_date": date, "triplet": triplet,
-        "port": "ffmpeg", "package": "ffmpeg[base]",
+        "package": "ffmpeg[base]",
         "features": ["base"], "license": "lgpl", "linkage": linkage,
     }
     if channel == "master":
@@ -165,12 +165,14 @@ class DatedPublication(unittest.TestCase):
         self._verified_production_batch("workflow_dispatch", "Build All")
 
     def _verified_production_batch(self, event_name, workflow):
-        from ffbuild.targets import build_requests
+        from ffbuild.targets import load_targets, ci_setting
+        from ffbuild.recipe import VersionRecipe
         from ffbuild import release_trigger
         day = "2026-11-25"
         commit = "a"*40
         request = {"yaml":"9.1","date":day,"repository_commit":commit,
-                   "production":True,"ref":"","commit":"","sha512":""}
+                   "production":True,"ref":"","commit":"","sha512":"","plan_attempt":1,
+                   "vcpkg_tag":ci_setting("VCPKG_TAG")}
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             data = root / "data"
@@ -179,12 +181,10 @@ class DatedPublication(unittest.TestCase):
             catalog.write_json(data / "index.json", {"schema":1,"releases":[],"master":[]})
             out = root / "out"
             out.mkdir()
-            rows, blocked = build_requests(version="9.1", release_date=day)
-            self.assertEqual(16, len(rows))
-            self.assertFalse(blocked)
-            for i,row in enumerate(rows):
-                recipe_fixture(row,hashlib.sha256(str(i).encode()).hexdigest())
-                record = dict(row, variant_id=row["id"], channel="release", package_format=1,
+            rows,_ = VersionRecipe("9.1",root/"recipes").materialize(targets=load_targets(),date=day)
+            self.assertEqual(len(load_targets()),len(rows))
+            for row in rows:
+                record = dict(row, port="ffmpeg", variant_id=row["id"], channel="release", package_format=1,
                               arch=row["triplet"].split("-")[0],package_spec=row["package"])
                 record["assets"] = {}
                 for kind in (("binary","debug") if row["linkage"]=="shared" else ("binary",)):
@@ -194,7 +194,7 @@ class DatedPublication(unittest.TestCase):
                     record["assets"][kind] = {"file":name,"size":len(payload),"digest":"sha256:"+hashlib.sha256(payload).hexdigest()}
                 (out/(row["id"]+".var.yaml")).write_text(yaml.safe_dump(record),encoding="utf-8")
             plan = root/"plan.json"
-            plan.write_text(json.dumps({"schema":3,"required":rows,"jobs":[row["id"] for row in rows],"reuse":[],"request":request}),encoding="utf-8")
+            plan.write_text(json.dumps({"schema":3,"required":rows,"jobs":[row["id"] for row in rows],"reuse":[],"publication_required":True,"request":request}),encoding="utf-8")
             env = {"FFBUILD_PUBLISH":"true","FFBUILD_PUBLISH_VERSION":"9.1",
                    "FFBUILD_PUBLISH_DATE":day,"GITHUB_REF":"refs/heads/main",
                    "GITHUB_EVENT_NAME":event_name,"GITHUB_WORKFLOW":workflow,"GITHUB_SHA":commit,
@@ -338,7 +338,17 @@ class DatedPublication(unittest.TestCase):
             def upload(tag, files, **kwargs):
                 uploads.append((tag, {file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in files}))
                 return {f.name: catalog.github_asset_url(tag, f.name, repository="test/repo") for f in files}
+            with patch.dict(os.environ, {"GH_TOKEN": "mock", "GITHUB_REPOSITORY": "test/repo","FFBUILD_PUBLISH":""}), \
+                 patch("ffbuild.publication._release_assets") as rejected:
+                with self.assertRaisesRegex(ValueError,"complete authorized production Plan"):
+                    publish(artifacts_dir=output,data_dir=data,expected_plan=plan)
+                rejected.assert_not_called()
+            request={"yaml":"9.1","date":"2026-11-25","repository_commit":"a"*40}
             with patch.dict(os.environ, {"GH_TOKEN": "mock", "GITHUB_REPOSITORY": "test/repo"}), \
+                 patch("ffbuild.publication.authorize_publication",return_value=(request,"")), \
+                 patch("ffbuild.publication.git_text",return_value=request["repository_commit"]), \
+                 patch("ffbuild.release_trigger.automatic_publication_allowed",return_value=True), \
+                 patch("ffbuild.release_trigger.publication_tag_candidate",return_value=("ffmpeg-9.1-261125",True)), \
                  patch("ffbuild.publication._fetch_reused", side_effect=fetch), \
                  patch("ffbuild.publication._release_assets", side_effect=upload), \
                  patch("ffbuild.publication._push_data"):
@@ -362,7 +372,7 @@ class DatedPublication(unittest.TestCase):
             self.assertEqual([], plan_builds({"schema": 3, "jobs": [unchanged, new[0]]},
                                             state=PublishedState(directory=data))["jobs"])
 
-    def test_same_date_collision_rejected_before_upload(self):
+    def test_local_publication_without_plan_rejected_before_upload(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             old = make_variant(root / "old", "2026-11-25", "x64-windows", "static", b"old")
@@ -374,71 +384,9 @@ class DatedPublication(unittest.TestCase):
             package_variant(new, root / "new_assets")
             with patch.dict(os.environ, {"GH_TOKEN": "mock", "GITHUB_REPOSITORY": "test/repo"}), \
                  patch("ffbuild.publication._release_assets") as upload:
-                with self.assertRaisesRegex(ValueError, "different build"):
+                with self.assertRaisesRegex(ValueError, "complete authorized production Plan"):
                     publish(artifacts_dir=root / "new_assets", data_dir=data)
                 upload.assert_not_called()
-
-    def test_draft_is_published_only_after_complete_verification(self):
-        # Model the real REST behavior: public tag lookup is 404 even after
-        # successful draft creation; the POST response identifies the draft.
-        from types import SimpleNamespace
-        with tempfile.TemporaryDirectory() as tmp:
-            file = Path(tmp) / "artifact.zip"
-            file.write_bytes(b"payload")
-            tag = "ffmpeg-9.1-261125"
-            repo = "test/repo"
-            remote = {}
-            state = {"created": False, "draft": True, "tag_reads": 0}
-            release_id = 42
-            def response(value):
-                return SimpleNamespace(returncode=0, stdout=json.dumps(value), stderr="")
-            def release():
-                return {"id": release_id, "tag_name": tag, "draft": state["draft"], "prerelease": False}
-            def run(args, **kwargs):
-                endpoint = args[2]
-                if endpoint == f"repos/{repo}/releases/tags/{tag}":
-                    state["tag_reads"] += 1
-                    return SimpleNamespace(returncode=1, stdout="", stderr="gh: Not Found (HTTP 404)")
-                if endpoint == "--paginate":
-                    return response([[release()]] if state["created"] else [[]])
-                if endpoint == f"repos/{repo}/git/ref/tags/{tag}":
-                    return response({"ref": f"refs/tags/{tag}"})
-                if endpoint == f"repos/{repo}/releases":
-                    self.assertFalse(state["created"], "duplicate draft")
-                    self.assertEqual("POST", args[args.index("--method")+1])
-                    fields = json.loads(kwargs["input"])
-                    self.assertEqual(tag, fields["tag_name"])
-                    self.assertIs(fields["draft"], True)
-                    state["created"] = True
-                    return response(release())
-                if endpoint.startswith(f"https://uploads.github.com/repos/{repo}/releases/{release_id}/assets?"):
-                    self.assertTrue(state["draft"])
-                    self.assertEqual(str(file), args[args.index("--input")+1])
-                    self.assertIn("Content-Type: application/zip", args)
-                    self.assertNotIn(file.name, remote)
-                    remote[file.name] = {"name": file.name, "size": file.stat().st_size,
-                        "digest": "sha256:" + hashlib.sha256(file.read_bytes()).hexdigest(),
-                        "browser_download_url": "https://example.com/artifact.zip"}
-                    return response(remote[file.name])
-                if endpoint == f"repos/{repo}/releases/{release_id}/assets?per_page=100&page=1":
-                    return response(list(remote.values()))
-                if endpoint == f"repos/{repo}/releases/{release_id}":
-                    if "--method" in args:
-                        self.assertEqual("PATCH", args[args.index("--method")+1])
-                        fields = json.loads(kwargs["input"])
-                        self.assertEqual(False, fields["draft"])
-                        self.assertEqual(False, fields["prerelease"])
-                        self.assertIn("**Source:**", fields["body"])
-                        self.assertEqual({file.name}, set(remote))
-                        state["draft"] = False
-                    return response(release())
-                self.fail(f"Unexpected request: {args}")
-            with (patch.dict(os.environ, {"GITHUB_REPOSITORY": repo}),
-                  patch("ffbuild.publication.subprocess.run", side_effect=run)):
-                self.assertEqual({file.name: "https://example.com/artifact.zip"},
-                    _release_assets(tag, [file], upstream_version="9.1"))
-                self.assertFalse(state["draft"])
-                self.assertEqual(1, state["tag_reads"])
 
     def test_production_staging_commits_tag_only_after_remote_assets(self):
         from ffbuild import publication
@@ -523,14 +471,16 @@ class DatedPublication(unittest.TestCase):
                     events.append("tag")
 
                 with (patch.dict(os.environ, {"GITHUB_REPOSITORY": repo}),
-                      patch.object(publication.subprocess, "run", side_effect=run)):
+                      patch.object(publication.subprocess, "run", side_effect=run),
+                      patch.object(publication,"_reconcile_latest_release") as latest):
                     def publish_batch():
                         return publication._release_assets(tag, files, upstream_version="9.1",
-                            target_commitish=commit, batch=batch, write_tag=write_tag)
+                            records=release_asset_records(files),target_commitish=commit, batch=batch, write_tag=write_tag)
                     if failure is None:
                         self.assertEqual({f.name:f"https://example.com/{f.name}" for f in files}, publish_batch())
                         self.assertEqual(["stage","upload","upload","tag","publish"], events)
                         self.assertFalse(state["release"]["draft"])
+                        latest.assert_called_once_with(tag,snapshot=False)
                     else:
                         with self.assertRaises((RuntimeError, ValueError, KeyboardInterrupt)):
                             publish_batch()
@@ -559,10 +509,11 @@ class DatedPublication(unittest.TestCase):
                   patch.object(github, "release_asset_list", return_value=remote),
                   patch.object(publication, "_create_draft") as create,
                   patch.object(github, "upload_release_asset") as upload,
-                  patch.object(publication, "_publish_draft", side_effect=lambda *a, **kw: events.append("publish"))):
+                  patch.object(publication, "_publish_draft", side_effect=lambda *a, **kw: events.append("publish")),
+                  patch.object(publication, "_reconcile_latest_release")):
                 self.assertEqual({file.name: remote[file.name]["browser_download_url"]},
                     publication._release_assets(tag, [file], upstream_version="9.1",
-                        target_commitish=commit, batch=batch, write_tag=lambda: events.append("tag")))
+                        records=release_asset_records([file]),target_commitish=commit, batch=batch, write_tag=lambda: events.append("tag")))
                 self.assertEqual(["tag", "publish"], events)
                 create.assert_not_called()
                 upload.assert_not_called()
@@ -583,10 +534,10 @@ class DatedPublication(unittest.TestCase):
                   patch.object(publication, "_publish_draft") as finish):
                 with self.assertRaisesRegex(ValueError, "without the expected verified tag"):
                     publication._release_assets(tag, [file], upstream_version="9.1",
-                        target_commitish="a"*40, batch="b"*64, write_tag=lambda: self.fail("tag written"))
+                        records=release_asset_records([file]),target_commitish="a"*40, batch="b"*64, write_tag=lambda: self.fail("tag written"))
                 with self.assertRaisesRegex(ValueError,"different publication batch"):
                     publication._release_assets(tag,[file],upstream_version="9.1",
-                                                target_commitish="a"*40,batch="b"*64)
+                                                records=release_asset_records([file]),target_commitish="a"*40,batch="b"*64)
                 for action in (create, upload, delete, finish):
                     action.assert_not_called()
 
@@ -597,36 +548,9 @@ class DatedPublication(unittest.TestCase):
             with patch.object(github, "release_by_tag") as lookup:
                 with self.assertRaisesRegex(ValueError, "Invalid Release asset"):
                     publication._release_assets("ffmpeg-9.1-261125", [file], upstream_version="9.1",
-                        target_commitish="a"*40, batch="b"*64,
+                        records=[],target_commitish="a"*40, batch="b"*64,
                         write_tag=lambda: self.fail("tag written"))
                 lookup.assert_not_called()
-
-    def test_existing_draft_is_resumed_by_release_id(self):
-        from ffbuild import publication
-        with tempfile.TemporaryDirectory() as tmp:
-            file = Path(tmp)/"fixture.zip"
-            file.write_bytes(b"fixture")
-            tag = "ffmpeg-9.1-261125"
-            draft = {"id": 42, "tag_name": tag, "draft": True, "prerelease": False}
-            public = dict(draft, draft=False)
-            asset = {"size": 7, "digest": "sha256:" + hashlib.sha256(b"fixture").hexdigest(),
-                     "browser_download_url": "https://example.com/fixture.zip"}
-            with (patch.object(github, "release_by_tag", return_value=draft),
-                  patch.object(github, "release_by_id", side_effect=[draft, public]) as lookup,
-                  patch.object(github, "release_asset_list", return_value={file.name: asset}),
-                  patch.object(publication, "_create_draft") as create,
-                  patch.object(github, "upload_release_asset") as upload,
-                  patch.object(publication, "_publish_draft") as finish):
-                self.assertEqual({file.name: asset["browser_download_url"]},
-                    publication._release_assets(tag, [file], upstream_version="9.1"))
-                create.assert_not_called()
-                upload.assert_not_called()
-                finish.assert_called_once()
-                self.assertEqual((42, tag), finish.call_args.args)
-                self.assertFalse(finish.call_args.kwargs["snapshot"])
-                self.assertIn("**Source:**", finish.call_args.kwargs["notes"])
-                self.assertEqual(2, lookup.call_count)
-                self.assertEqual((42, tag), lookup.call_args.args)
 
     def test_verified_release_publishes_real_download_matrix_then_updates_latest(self):
         from ffbuild import publication
@@ -963,7 +887,12 @@ class DatedPublication(unittest.TestCase):
                 source_dir = old_dir if source["recipe_hash"] == prior["recipe_hash"] else common_dir
                 for asset in source["assets"].values():
                     shutil.copyfile(source_dir / asset["file"], directory / asset["file"])
+            request={"yaml":"9.1","date":"2026-11-25","repository_commit":"a"*40}
             with patch.dict(os.environ, {"GH_TOKEN": "mock", "GITHUB_REPOSITORY": "test/repo"}), \
+                 patch("ffbuild.publication.authorize_publication",return_value=(request,"")), \
+                 patch("ffbuild.publication.git_text",return_value=request["repository_commit"]), \
+                 patch("ffbuild.release_trigger.automatic_publication_allowed",return_value=True), \
+                 patch("ffbuild.release_trigger.publication_tag_candidate",return_value=("ffmpeg-9.1-261125",True)), \
                  patch("ffbuild.publication._fetch_reused", side_effect=fetch), \
                  patch("ffbuild.publication._release_assets", side_effect=lambda tag, files, **kw: {f.name: catalog.github_asset_url(tag, f.name, repository="test/repo") for f in files}) as upload, \
                  patch("ffbuild.publication._push_data"):

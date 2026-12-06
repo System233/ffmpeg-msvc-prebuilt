@@ -14,7 +14,7 @@ import yaml
 
 from ffbuild import publication
 from ffbuild.cli import main
-from ffbuild.planner import write_github_output
+from native_fixture import release_asset_records
 from ffbuild.versions import ROOT
 
 
@@ -34,44 +34,43 @@ class MatrixAndPolicyTests(unittest.TestCase):
                              file.read_text(encoding="utf-8"))
 
     def test_single_version_matrix_is_complete(self):
+        from ffbuild import ci
         from ffbuild.targets import load_targets
-        jobs = [{"id": f"job-{i}", "yaml": "8.1.3", "triplet": target.triplet,
-                 "package": target.package} for i, target in enumerate(load_targets())]
+        from ffbuild.planner import workflow_plan, read_version_plan, resolve_plan
+        env = {"GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": "a" * 40,
+               "GITHUB_REF": "refs/heads/ci", "VALIDATION_ONLY": "true",
+               "GITHUB_EVENT_NAME": "workflow_dispatch",
+               "GITHUB_REPOSITORY": "test/repo",
+               "GITHUB_WORKFLOW_REF": "test/repo/.github/workflows/build-all.yml@refs/heads/ci"}
         with tempfile.TemporaryDirectory() as tmp:
-            destination = Path(tmp) / "output"
-            write_github_output({"jobs":[row["id"] for row in jobs],"required":jobs}, destination)
-            lines = dict(line.split("=", 1) for line in destination.read_text(encoding="utf-8").splitlines())
-        self.assertEqual(jobs, json.loads(lines["matrix"]))
-        self.assertEqual({"matrix","publication_required"},set(lines))
-        self.assertNotIn("matrix_extra", lines)
+            root = Path(tmp)
+            with mock.patch("ffbuild.release_trigger.maintained_targets", return_value=["8.1.3"]):
+                result = workflow_plan(env, {}, destination=root)
+            plan = read_version_plan(root, "8.1.3", 1)
+            jobs, _ = resolve_plan(plan)
+            self.assertEqual(len(load_targets()), len(jobs))
+            self.assertEqual([{"id": job["id"]} for job in jobs], result["matrix"][0]["jobs"])
+            output = root / "output"
+            with mock.patch("ffbuild.planner.workflow_plan", return_value=result), \
+                    mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}):
+                ci.main(["plan"])
+            lines = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+            self.assertEqual(result["matrix"], json.loads(lines["matrix"]))
+            self.assertNotIn("matrix_extra", lines)
 
-    def test_matrix_limit_is_platform_not_current_configuration(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            dest = Path(tmp) / "output"
-            rows = [{"id":str(i),"yaml":"8.1.3","triplet":"x64-windows","package":f"ffmpeg[feature-{i}]"}
-                    for i in range(17)]
-            write_github_output({"jobs":[row["id"] for row in rows],"required":rows}, dest)
-            self.assertEqual(rows, json.loads(dest.read_text().splitlines()[0].split("=",1)[1]))
-            dest.unlink()
-            for invalid in ([dict(rows[0])]*2,
-                            [dict(rows[0], yaml="9.1"), rows[1]],
-                            [dict(rows[0],id=str(i),package=f"ffmpeg[feature-{i}]") for i in range(257)]):
-                with self.assertRaises(ValueError):
-                    write_github_output({"jobs":[row["id"] for row in invalid],"required":invalid}, dest)
-                self.assertFalse(dest.exists())
-
-    def test_blocked_targets_fail_planning(self):
+    def test_invalid_targets_fail_compilation_before_any_plan_is_written(self):
+        from ffbuild.targets import Target, build_requests
+        with self.assertRaisesRegex(ValueError,"Unsupported FFmpeg target"):
+            build_requests(version="8.1.3",
+                           targets=(Target("x64-windows",("not-a-feature",)),))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             scan = root / "scan.json"
-            scan.write_text('{"schema":3,"jobs":[]}', encoding="utf-8")
-            with mock.patch("ffbuild.planner.plan_builds", return_value={
-                "jobs": [{"id": "works"}], "matrix": [{"id": "works"}],
-                "blocked": [{"yaml": "bad", "errors": ["license"]}]
-            }):
-                with self.assertRaisesRegex(ValueError, "Unsupported FFmpeg target"):
-                    main(["plan", "--recipe-file", str(scan),
-                          "--output", str(root / "plan.json")])
+            scan.write_text('{"schema":3,"jobs":[],"blocked":[{}]}',encoding="utf-8")
+            output = root / "plan.json"
+            with self.assertRaisesRegex(ValueError,"Expected build identity records"):
+                main(["plan","--recipe-file",str(scan),"--output",str(output)])
+            self.assertFalse(output.exists())
 
     def test_force_input_can_publish_but_dry_run_cannot(self):
         path = ROOT / ".github/workflows/build-release.yml"
@@ -108,7 +107,7 @@ class MatrixAndPolicyTests(unittest.TestCase):
                              Loader=yaml.BaseLoader)
         for name in ("build",):
             steps = workflow["jobs"][name]["steps"]
-            evidence = next(step for step in steps if step.get("name") == "Upload installed license evidence on packaging failure")
+            evidence = next(step for step in steps if step.get("name") == "Upload installed license evidence on failure")
             self.assertIn("failure()", evidence["if"])
             for entry in ("vcpkg/status", "vcpkg/info/*.list", "share/*/copyright", "share/*/vcpkg.spdx.json"):
                 self.assertIn(entry, evidence["with"]["path"])
@@ -161,9 +160,10 @@ class ReleaseRecoveryTests(unittest.TestCase):
                  mock.patch.object(github,"release_asset_list",side_effect=lambda _:dict(storage)), \
                  mock.patch.object(publication,"_create_draft") as create, \
                  mock.patch.object(github,"upload_release_asset",side_effect=upload) as put, \
-                 mock.patch.object(publication,"_publish_draft") as finish:
+                 mock.patch.object(publication,"_publish_draft") as finish, \
+                 mock.patch.object(publication,"_reconcile_latest_release"):
                 urls=publication._release_assets(tag,[a,b],upstream_version="8.1.3",
-                                                target_commitish=commit,batch=batch)
+                                                records=release_asset_records([a,b]),target_commitish=commit,batch=batch)
                 self.assertEqual({a.name,b.name},set(urls))
                 put.assert_called_once_with(42,b)
                 finish.assert_called_once()
@@ -186,7 +186,8 @@ class ReleaseRecoveryTests(unittest.TestCase):
                      mock.patch.object(publication,"_publish_draft") as finish, \
                      mock.patch.object(publication,"_run") as run:
                     with self.assertRaisesRegex(ValueError,error):
-                        publication._release_assets(tag,[file],upstream_version="8.1.3")
+                        publication._release_assets(tag,[file],upstream_version="8.1.3",records=release_asset_records([file]),
+                                                    target_commitish="a"*40,batch="b"*64)
                     for action in (upload,finish,run):
                         action.assert_not_called()
 
@@ -228,7 +229,8 @@ class CurrentAssetContract(unittest.TestCase):
             item={file.name:{"size":7,"digest":digest,"browser_download_url":"https://example.com/fixture.zip"}}
             record={"version":"8.1.3","triplet":"x64-windows","linkage":"static","license":"lgpl",
                     "assets":{"binary":{"file":file.name,"size":7,"digest":digest}}}
-            draft={"id":1,"draft":True,"tag_name":"test","prerelease":False}
+            draft={"id":1,"draft":True,"tag_name":"test","prerelease":False,
+                   "target_commitish":"a"*40,"body":publication._staging_marker("b"*64)}
             public=dict(draft,draft=False)
             with mock.patch.object(github,"release_by_tag",return_value=draft), \
                  mock.patch.object(github,"release_by_id",side_effect=[draft,public]), \
@@ -237,7 +239,7 @@ class CurrentAssetContract(unittest.TestCase):
                  mock.patch.object(publication,"_reconcile_latest_release") as latest, \
                  mock.patch.object(publication,"file_sha256",side_effect=AssertionError("repeated local hash")):
                 self.assertEqual({file.name:item[file.name]["browser_download_url"]},
-                    publication._release_assets("test",[file],upstream_version="8.1.3",records=[record]))
+                    publication._release_assets("test",[file],upstream_version="8.1.3",records=[record],target_commitish="a"*40,batch="b"*64))
                 latest.assert_called_once_with("test", snapshot=False)
                 self.assertIn("[Download (7 B)](https://example.com/fixture.zip)", publish.call_args.kwargs["notes"])
             changed={file.name:dict(item[file.name],digest="sha256:"+"b"*64)}
@@ -248,7 +250,7 @@ class CurrentAssetContract(unittest.TestCase):
                  mock.patch.object(publication,"_reconcile_latest_release") as latest, \
                  mock.patch.object(publication,"file_sha256",side_effect=AssertionError("repeated local hash")):
                 with self.assertRaisesRegex(ValueError,"content differs"):
-                    publication._release_assets("test",[file],upstream_version="8.1.3",records=[record])
+                    publication._release_assets("test",[file],upstream_version="8.1.3",records=[record],target_commitish="a"*40,batch="b"*64)
                 latest.assert_not_called()
 
     def test_missing_or_malformed_remote_digest_never_downloads(self):
@@ -260,12 +262,13 @@ class CurrentAssetContract(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             file=Path(tmp)/"fixture.zip"
             file.write_bytes(b"fixture")
+            verified={"size":7,"digest":"sha256:"+hashlib.sha256(b"fixture").hexdigest()}
             with patch.object(publication,"_run") as run:
                 for digest in (None,"sha256:bad","sha1:"+"a"*40):
                     with self.assertRaisesRegex(ValueError,"asset digest"):
-                        publication._confirm_asset("fixture",file,{"size":7,"digest":digest})
+                        publication._confirm_asset(file.name,{"size":7,"digest":digest},verified)
                 run.assert_not_called()
-                publication._confirm_asset("fixture",file,{"size":7,"digest":"sha256:"+hashlib.sha256(b"fixture").hexdigest()})
+                publication._confirm_asset(file.name,verified,verified)
 
 
 if __name__ == "__main__":

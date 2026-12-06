@@ -54,8 +54,11 @@ class VersionedPorts(unittest.TestCase):
     def test_generator_compiles_all_source_backed_versions(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            ports = generate_ports(output=directory)
-            self.assertEqual(sum(has_source(name) for name in versions()), len(ports))
+            generated = generate_ports(output=directory)
+            self.assertIn(directory / "ffmpeg-master", generated)
+            self.assertIn(directory / "ffmpeg-deps", generated)
+            ports = [port for port in generated if port.name != "ffmpeg-deps"]
+            self.assertEqual(sum(has_source(name) for name in versions()) + 1, len(ports))
             self.assertEqual(len(ports), len({port.name for port in ports}))
             for port in ports:
                 manifest = json.loads((port / 'vcpkg.json').read_text())
@@ -87,7 +90,7 @@ class VersionedPorts(unittest.TestCase):
 
 class NativePublication(unittest.TestCase):
     def test_abi_only_plan_and_package_are_rejected(self):
-        jobs,_=build_requests(version="8.1.3",targets=(Target("ffmpeg[base]","x64-windows",("base",)),))
+        jobs = build_requests(version="8.1.3",targets=(Target("x64-windows",("base",)),))
         job=jobs[0]
         job.update(abi_hash="a"*64,id=variant_name(job["version"],0,job["triplet"],
             job["linkage"],job["license"],abi_hash="a"*64))
@@ -102,7 +105,7 @@ class NativePublication(unittest.TestCase):
     def test_modern_build_rejects_observed_abi_as_input_and_never_reuses_abi_only_catalog(self):
         from ffbuild.native_build import load_job
         from native_fixture import scan_fixture, release_record
-        job=scan_fixture(version="8.1.3",targets=(Target("ffmpeg[base]","x64-windows",("base",)),))["jobs"][0]
+        job=scan_fixture(version="8.1.3",targets=(Target("x64-windows",("base",)),))["jobs"][0]
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             legacy=release_record(job)
@@ -126,10 +129,10 @@ class NativePublication(unittest.TestCase):
 
 
     def test_recipe_packaging_and_data_dedup_ignore_observed_abi(self):
-        requests, blocked = build_requests(
+        requests = build_requests(
             version='8.1.3',
-            targets=(Target('ffmpeg[base]', 'x64-windows', ('base',)),))
-        self.assertFalse(blocked)
+            targets=(Target('x64-windows', ('base',)),))
+
         job = requests[0]
         abi = 'a' * 64
         recipe_fixture(job,abi)
@@ -140,7 +143,7 @@ class NativePublication(unittest.TestCase):
             (package / 'bin').mkdir(parents=True)
             (package / 'lib').mkdir()
             (package / 'include').mkdir()
-            copyright = package / 'share' / job['port'] / 'copyright'
+            copyright = package / 'share' / 'ffmpeg' / 'copyright'
             copyright.parent.mkdir(parents=True)
             copyright.write_text(
                 'GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n',
@@ -154,7 +157,7 @@ class NativePublication(unittest.TestCase):
             (package / 'lib' / 'avcodec.lib').write_bytes(b'library')
             (package / 'include' / 'avcodec.h').write_bytes(b'header')
             (package / 'CONTROL').write_text(
-                f"Package: {job['port']}\nVersion: {job['version']}\n"
+                f"Package: {'ffmpeg'}\nVersion: {job['version']}\n"
                 f"Port-Version: {0}\n\n" +
                 '\n\n'.join('Feature: ' + f for f in job['features'] + ['core']),
                 encoding='utf-8')

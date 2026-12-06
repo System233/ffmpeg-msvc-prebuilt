@@ -169,7 +169,7 @@ class WorkflowWiringTests(unittest.TestCase):
         self.assertEqual("collect",wf["jobs"]["repair"]["needs"])
         self.assertNotIn("strategy",wf["jobs"]["repair"])
         for name in ("repair","audit","deliver"):
-            downloads=[step["with"]["name"] for step in wf["jobs"][name]["steps"]
+            downloads=[step["with"]["artifact-ids"] for step in wf["jobs"][name]["steps"]
                        if step.get("uses","").startswith("actions/download-artifact@")]
             self.assertIn("${{ needs.collect.outputs.artifact }}",downloads)
             for value in downloads:

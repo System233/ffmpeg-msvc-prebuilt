@@ -18,6 +18,7 @@ from pathlib import Path
 import yaml
 
 from .versions import ROOT
+from .identity import TESTER_PORT
 from .process import run_bounded, PRIVATE_RUNNER_ENV
 from .native_platform import (MSVC_GENERATOR, VS_PLATFORM as _ARCH, PE_MACHINE,
                               NATIVE_RUNTIME_TRIPLETS as _NATIVE_RUNTIME, pe_machine, can_execute)
@@ -86,7 +87,7 @@ def _extract(path: Path, prefix: Path, *, omit_symbols=False):
 
 _CORE_MODULES = {"avutil", "avcodec", "avformat", "avfilter", "avdevice", "swresample", "swscale"}
 _KNOWN_MODULES = _CORE_MODULES | {"avresample", "postproc"}
-_TESTER = ROOT / "ports/ffmpeg-tester"
+_TESTER = ROOT / "ports" / TESTER_PORT
 
 
 def expected_modules(features=()):
@@ -130,22 +131,35 @@ def installed_case_ids(modules, *, linkage, modes=None):
                       crt=(linkage == "shared" and mode == "CONFIG")))
 
 
-def assert_installed_evidence(results, modules, *, linkage, runtime, modes=None):
-    """Require every independent case exactly once; never accept count alone."""
-    expected = installed_case_ids(modules, linkage=linkage, modes=modes)
-    if (not isinstance(results, list) or not all(isinstance(row, dict) for row in results)
-            or any(not isinstance(row.get("id"), str) for row in results)
+def assert_cases(results, expected, *, runtime=None) -> str:
+    """One exact case-set and case-result contract for native and portable evidence."""
+    if (not isinstance(results,list) or not all(isinstance(row,dict) and
+            isinstance(row.get("id"),str) for row in results)
             or sorted(row["id"] for row in results) != expected):
-        raise ValueError("Incomplete independent SDK consumer evidence")
-    if runtime not in ("passed", "skipped"):
+        raise ValueError("Incomplete SDK validation case set")
+    runtimes = {row["runtime"] for row in results if isinstance(row.get("runtime"),str)}
+    if runtimes not in ({"passed"},{"skipped"}):
+        raise ValueError("Invalid or inconsistent SDK runtime results")
+    actual, = runtimes
+    if runtime is not None and runtime != actual:
         raise ValueError("Invalid SDK runtime expectation")
     for row in results:
-        required = {"id": row["id"], "configure": "passed", "compile_link": "passed",
-                    "runtime": runtime}
-        if runtime == "skipped":
+        required = {"id":row["id"],"runtime":actual}
+        if row["id"].startswith("cli."):
+            required["binary_inspection"] = "passed"
+        else:
+            required.update(configure="passed",compile_link="passed")
+        if actual == "skipped":
             required["reason"] = "host_architecture_incompatible"
         if row != required:
-            raise ValueError("Unverified independent SDK consumer case: " + row["id"])
+            raise ValueError("Unverified SDK case: " + row["id"])
+    return actual
+
+
+def assert_installed_evidence(results, modules, *, linkage, runtime, modes=None):
+    if runtime not in ("passed","skipped"):
+        raise ValueError("Invalid SDK runtime expectation")
+    assert_cases(results,installed_case_ids(modules,linkage=linkage,modes=modes),runtime=runtime)
 
 
 def public_case_ids(features, *, linkage):
@@ -183,31 +197,12 @@ def assert_report(record, suite: str, row: Mapping[str, Any]) -> None:
     results = record["results"]
     expected = (public_case_ids(row["features"], linkage=row["linkage"])
                 if suite == "verify-sdk" else installed_case_ids(modules, linkage=row["linkage"]))
-    if (not isinstance(results, list) or not all(isinstance(r, dict) and
-            isinstance(r.get("id"), str) for r in results) or
-            sorted(r["id"] for r in results) != expected):
-        raise ValueError("Incomplete SDK validation case set: " + suite)
-    if any(r.get("runtime") not in ("passed","skipped") for r in results):
-        raise ValueError("Invalid SDK runtime status")
-    runtimes = {r["runtime"] for r in results}
-    if runtimes not in ({"passed"}, {"skipped"}):
-        raise ValueError("Invalid or inconsistent SDK runtime results")
-    runtime, = runtimes
+    runtime = assert_cases(results,expected)
     if runtime == "skipped" and row["triplet"] in _NATIVE_RUNTIME:
         raise ValueError("Required native SDK runtime was skipped")
     skipped = len(results) if runtime == "skipped" else 0
     if type(record["runtime_skipped"]) is not int or record["runtime_skipped"] != skipped:
         raise ValueError("Incorrect SDK runtime skip count")
-    for result in results:
-        required = {"id": result["id"], "runtime": runtime}
-        if result["id"].startswith("cli."):
-            required["binary_inspection"] = "passed"
-        else:
-            required.update(configure="passed", compile_link="passed")
-        if runtime == "skipped":
-            required["reason"] = "host_architecture_incompatible"
-        if result != required:
-            raise ValueError("Unverified SDK case: " + result["id"])
 
 
 def _assert_selection(build: Path, config: str, selected: Path, *, modules=None, linkage="shared"):

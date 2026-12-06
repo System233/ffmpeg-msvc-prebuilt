@@ -29,8 +29,8 @@ from ffbuild.versions import ROOT, versions
 
 class NoLegacyImplementation(unittest.TestCase):
     def test_same_slot_distinct_recipe_cannot_share_public_release(self):
-        targets = (Target("ffmpeg[all-lgpl,static]", "x64-windows", ("all-lgpl","static")),
-                   Target("ffmpeg[base,static]", "x64-windows", ("base","static")))
+        targets = (Target("x64-windows", ("all-lgpl","static")),
+                   Target("x64-windows", ("base","static")))
         with tempfile.TemporaryDirectory() as temp:
             db = Path(temp)
             jobs = plan(version="8.1.3", targets=targets, state=PublishedState(directory=db))["required"]
@@ -110,10 +110,9 @@ from ffbuild.process import run_bounded
 from ffbuild.state import PublishedState
 with TemporaryDirectory() as temporary:
     from ffbuild.targets import Target
-    jobs, blocked = build_requests(version='8.1.3', targets=(Target('ffmpeg[all-lgpl,static]',
-                  'x64-windows', ('all-lgpl','static')),))
-    assert len(jobs) == 1 and not blocked
-    assert (generate_port('8.1.3', destination=Path(temporary)) / 'policy.cmake').is_file()
+    jobs = build_requests(version='8.1.3', targets=(Target('x64-windows', ('all-lgpl','static')),))
+    assert len(jobs) == 1
+    assert (generate_port('8.1.3', destination=Path(temporary)) / 'constraints.cmake').is_file()
 '''
         run = subprocess.run([sys.executable, "-c", probe], cwd=ROOT,
                              capture_output=True, text=True)
@@ -130,7 +129,7 @@ with TemporaryDirectory() as temporary:
                     graph = resolve_features(spec, version)
                     self.assertEqual(set(graph.definitions), set(manifest["features"]))
                     self.assertIn("base.yaml", {p.name for p in sources})
-                    self.assertTrue((port / "policy.cmake").is_file())
+                    self.assertTrue((port / "constraints.cmake").is_file())
                     self.assertTrue((port / "portfile.cmake").is_file())
 
     def test_feature_policy_is_not_automatic_dependency(self):
@@ -184,7 +183,7 @@ class PackageRoundTrip(unittest.TestCase):
             (package / "include").mkdir()
             (package / "lib").mkdir()
             (package / "debug" / "lib").mkdir(parents=True)
-            target = Target("ffmpeg[license-gpl]", "x64-windows", ("license-gpl",))
+            target = Target("x64-windows", ("license-gpl",))
             planned = plan(version="8.1.3", targets=(target,),
                            state=PublishedState(directory=root / "empty"))["required"][0]
             (package / "CONTROL").write_text(

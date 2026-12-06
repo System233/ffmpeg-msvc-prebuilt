@@ -1,9 +1,5 @@
 name: Set up native vcpkg environment
 description: Export the declared build configuration and shared runner cache paths
-inputs:
-  bootstrap:
-    description: Bootstrap the toolchain after configuration
-    default: 'true'
 outputs:
   vcpkg_tag:
     description: Configured vcpkg version
@@ -28,8 +24,28 @@ runs:
       id: config
       shell: pwsh
       run: python -m ffbuild.ci configure
-    - uses: ./.github/actions/vcpkg-bootstrap
-      if: inputs.bootstrap == 'true'
+    - name: Restore vcpkg root cache
+      id: vcpkg-root-restore
+      uses: actions/cache/restore@v5
       with:
-        tag: ${{ steps.config.outputs.vcpkg_tag }}
-        vcpkg-root: ${{ steps.config.outputs.vcpkg_root }}
+        path: ${{ steps.config.outputs.vcpkg_root }}
+        key: ${{ format('vcpkg-root-{0}', steps.config.outputs.vcpkg_tag) }}
+
+    - name: Install pinned vcpkg
+      if: steps.vcpkg-root-restore.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: |
+        git clone --branch "$env:VCPKG_TAG" --depth 1 https://github.com/microsoft/vcpkg.git "$env:VCPKG_ROOT"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & "$env:VCPKG_ROOT/bootstrap-vcpkg.bat"
+    - name: Save vcpkg root cache
+      if: steps.vcpkg-root-restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      continue-on-error: true
+      with:
+        path: ${{ steps.config.outputs.vcpkg_root }}
+        key: ${{ format('vcpkg-root-{0}', steps.config.outputs.vcpkg_tag) }}
+
+    - name: Ensure explicit source downloads directory exists
+      shell: pwsh
+      run: New-Item -ItemType Directory -Force -Path $env:VCPKG_DOWNLOADS | Out-Null

@@ -241,7 +241,7 @@ def check_contract(yaml: str, before: Path, after: Path, data: dict) -> tuple[di
     modified, _ = read_spec(yaml, directory=after / "ffmpeg")
     version = version_for(data)
     old_graph, new_graph = resolve_features(original, version), resolve_features(modified, version)
-    if (manifest_for(original, old_graph, version) != manifest_for(modified, new_graph, version)
+    if (manifest_for(old_graph, version) != manifest_for(new_graph, version)
             or _policy_script(old_graph) != _policy_script(new_graph)):
         raise ValueError("Candidate changes dependency/feature/license contract")
     return original, modified

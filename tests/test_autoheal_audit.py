@@ -165,6 +165,7 @@ class WorkflowAudit(unittest.TestCase):
         gate=next(i for i,s in enumerate(steps) if s.get("id")=="gate")
         token=next(i for i,s in enumerate(steps) if s.get("id")=="bot")
         self.assertLess(gate,token)
+        self.assertIn("autoheal deliver --check",steps[gate]["run"])
         self.assertIn("steps.gate.outputs.approved == 'true'",steps[token]["if"])
         for name in ("repair","audit","refresh-audit"):
             self.assertFalse(any("create-github-app-token" in s.get("uses","") for s in jobs[name]["steps"]))
@@ -177,6 +178,6 @@ class WorkflowAudit(unittest.TestCase):
         self.assertFalse(any("OPENAI_API_KEY" in s.get("env",{}) for s in steps))
         self.assertIn("collect", jobs["merge"]["needs"])
         self.assertEqual("read", yaml.safe_load((ROOT/".github/workflows/auto-heal.yml").read_text(encoding="utf-8"))["permissions"]["pull-requests"])
-        self.assertTrue(any(step.get("with", {}).get("name") == "${{ needs.repair.outputs.log_artifact }}"
+        self.assertTrue(any(step.get("with", {}).get("artifact-ids") == "${{ needs.repair.outputs.log_artifact }}"
                             for step in jobs["audit"]["steps"]))
         self.assertTrue(any('--logs "$RUNNER_TEMP/repair-logs"' in step.get("run", "") for step in jobs["audit"]["steps"]))

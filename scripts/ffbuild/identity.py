@@ -13,6 +13,9 @@ from datetime import date, datetime, timezone
 from typing import TypedDict
 
 
+FFMPEG_PORT = "ffmpeg"
+TESTER_PORT = "ffmpeg-tester"
+
 UPSTREAM_REPOSITORY = "ffmpeg/ffmpeg"
 UPSTREAM_URL = "https://github.com/" + UPSTREAM_REPOSITORY
 LINKAGES = ("static","shared")
@@ -251,8 +254,8 @@ def planned_metadata(job: Mapping[str, Any], *, release_date: str | None = None)
     remains part of this contract. Publication date is deliberately excluded.
     """
     result = {k:job[k] for k in ("version","triplet","linkage","license","features",
-                                "recipe_hash","source_pin","port")}
-    result.update(variant_id=job["id"], package_spec=job["package"],
+                                "recipe_hash","source_pin")}
+    result.update(variant_id=job["id"], package_spec=job["package"], port=FFMPEG_PORT,
                   arch=job["triplet"].split("-")[0],
                   channel="master" if job["yaml"]=="master" else "release",
                   release_date=release_date if release_date is not None else job["release_date"])
@@ -287,7 +290,7 @@ def validate_dated_record(record: Mapping[str, Any]) -> None:
     build_key(record)
     if "revision" in record or record.get("channel") not in ("master", "release"):
         raise ValueError("Invalid dated release identity")
-    if record.get("license") not in PUBLIC_LICENSES or record.get("port") != "ffmpeg":
+    if record.get("license") not in PUBLIC_LICENSES or record.get("port") != FFMPEG_PORT:
         raise ValueError("Invalid native package or license")
     expected = variant_name(record["version"], 0, record["triplet"],
                             record["linkage"], record["license"], recipe_hash=record["recipe_hash"])

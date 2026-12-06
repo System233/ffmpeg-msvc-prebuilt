@@ -11,6 +11,8 @@ from ffvcpkg import command, environment
 from .versions import ROOT
 from .builder import patch_arm_sdk
 from .targets import configured_triplets
+from .deps import DEPENDENCY_PORT, SEED_FILENAME
+from .planner import PLAN_DIR
 
 
 def prepare_profiles(port: Path, triplet: str, features: list[str], *,
@@ -29,7 +31,7 @@ def prepare_profiles(port: Path, triplet: str, features: list[str], *,
     root.mkdir(parents=True, exist_ok=True)
     for index, feature in enumerate(features, 1):
         with tempfile.TemporaryDirectory(prefix="seed-", dir=root, ignore_cleanup_errors=True) as installed:
-            args = ["install", f"ffmpeg-deps[{feature}]", f"--triplet={triplet}",
+            args = ["install", f"{DEPENDENCY_PORT}[{feature}]", f"--triplet={triplet}",
                     f"--x-install-root={installed}", f"--overlay-ports={port}",
                     f"--overlay-ports={ROOT / 'ports'}", "--no-print-usage"]
             if only_downloads:
@@ -48,7 +50,7 @@ def download_inventory(root: Path) -> dict[str, int]:
 
 
 def read_seed_plan(directory: Path) -> dict:
-    return json.loads((directory / "seed.json").read_text(encoding="utf-8"))
+    return json.loads((directory / SEED_FILENAME).read_text(encoding="utf-8"))
 
 
 def cache_settings(plan: dict, triplet: str) -> dict[str,str]:
@@ -69,15 +71,11 @@ def cache_settings(plan: dict, triplet: str) -> dict[str,str]:
     return result
 
 
-def worker_cache(directory: Path, triplet: str) -> dict[str,str]:
-    return cache_settings(read_seed_plan(directory),triplet)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("download", "prepare"))
     parser.add_argument("--triplet")
-    parser.add_argument("--directory", type=Path, default=Path("build-plan/dependencies"))
+    parser.add_argument("--directory", type=Path, default=PLAN_DIR / "dependencies")
     parser.add_argument("--key", default="")
     parser.add_argument("--matched-key", default="")
     args = parser.parse_args()
@@ -90,7 +88,7 @@ def main() -> None:
     for seed in selected:
         cache_settings(plan,seed["triplet"])
     for seed in selected:
-        prepare_profiles(args.directory / "ffmpeg-deps", seed["triplet"], seed["features"],
+        prepare_profiles(args.directory / DEPENDENCY_PORT, seed["triplet"], seed["features"],
                          cache=Path(os.environ["FFBUILD_CACHE_DIR"]), only_downloads=args.action == "download")
     if args.action == "download" and args.key and os.environ.get("GITHUB_OUTPUT"):
         changed = before != download_inventory(downloads)

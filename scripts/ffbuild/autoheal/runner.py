@@ -1,7 +1,6 @@
 """Pi session supervisor. Stream repair actions and collect a candidate for independent audit."""
 from __future__ import annotations
 
-import argparse
 import hashlib
 import time
 import json
@@ -272,15 +271,3 @@ def supervise(session: PiSession) -> int:
                 return 0
             break
     return 6
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
-    with PiSession(native.runtime_dir() / "pi") as session:
-        code = supervise(session)
-    raise SystemExit(code)
-
-
-if __name__ == "__main__":
-    main()

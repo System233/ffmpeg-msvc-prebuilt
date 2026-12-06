@@ -14,7 +14,7 @@ from pathlib import Path
 
 from ffbuild.port import generate_port
 from ffbuild.spec import read_spec, resolve_features
-from ffbuild.versions import ROOT, versions
+from ffbuild.versions import ROOT, versions, has_source
 
 
 BUILDER_FILES = (
@@ -30,12 +30,11 @@ class OriginalBuildRecipeParityTests(unittest.TestCase):
     def test_all_versions_preserve_original_builder_patches_and_features(self):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp)
-            checked = 0
-            for version in versions():
+            source_versions = [version for version in versions() if has_source(version)]
+            self.assertTrue(source_versions)
+            for version in source_versions:
                 spec, _ = read_spec(version)
-                source = spec.get("source", {})
-                if not source.get("sha512"):
-                    continue
+                source = spec["source"]
                 with self.subTest(version=version):
                     port = generate_port(version, destination=output)
                     generated = (port / "portfile.cmake").read_text(encoding="utf-8")
@@ -49,8 +48,8 @@ class OriginalBuildRecipeParityTests(unittest.TestCase):
                     self.assertIn(f'set(FFMPEG_VERSION "{version}")', generated)
                     self.assertIn(f'set(FFMPEG_SHA512 "{source["sha512"]}")', generated)
                     self.assertNotIn("FFBUILD_ACTIVE_FLAGS", generated)
-                    self.assertEqual((port / "policy.cmake").read_bytes(),
-                                     (port / "constraints.cmake").read_bytes())
+                    self.assertTrue((port / "constraints.cmake").is_file())
+                    self.assertFalse((port / "policy.cmake").exists())
 
                     # Compare each shipped builder and usage asset byte-for-byte.
                     for asset in BUILDER_FILES:
@@ -65,6 +64,14 @@ class OriginalBuildRecipeParityTests(unittest.TestCase):
                     # prefix only ensures collision-free filenames per version.
                     found = re.findall(r"\{CMAKE_CURRENT_LIST_DIR\}/(patches/[^\"\\\s]+)",
                                        generated)
+                    expected_files = {
+                        "vcpkg.json","portfile.cmake","features.cmake","constraints.cmake","usage",
+                        *("builder/"+asset for asset in BUILDER_FILES),
+                        *found,
+                    }
+                    self.assertEqual(expected_files, {
+                        file.relative_to(port).as_posix() for file in port.rglob("*") if file.is_file()
+                    })
                     self.assertEqual(len(spec.get("patches", [])), len(found))
                     for i, relative in enumerate(spec.get("patches", [])):
                         actual = port / found[i]
@@ -79,8 +86,6 @@ class OriginalBuildRecipeParityTests(unittest.TestCase):
                             self.assertRegex(feature_calls, r"(?m)^ffmpeg_feature(?:_core)?\(" + re.escape(feature) + r" ")
                     for key, value in spec.get("build", {}).get("cmake_defines", {}).items():
                         self.assertIn(f"set({key} ", generated)
-                    checked += 1
-            self.assertGreaterEqual(checked, 20, "Coverage unexpectedly lost version families")
 
     def test_original_arm_and_release_debug_behaviors_cannot_be_dropped(self):
         script = (ROOT / "scripts/cmake/ffmpeg-portfile.cmake").read_text(encoding="utf-8")

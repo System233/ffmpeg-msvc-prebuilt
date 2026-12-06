@@ -18,7 +18,7 @@ from ..identity import commit_sha, version_name, file_sha256
 from .scope import check_pr, version_recipe_changed, verify_pr_merge
 from ..process import git_text
 from ..acceptance import artifact_identity, target_identity
-from ..planner import require_coverage, scheduled_rows
+from ..planner import validate_version_plan
 from ..run_artifacts import plan_artifact_name, worker_variant
 from ..github import automatic_pr
 from ..master import snapshot
@@ -86,18 +86,15 @@ def read_collection(directory: Path, expected: str) -> dict:
                 artifact_identity(artifact)
                 if name not in plans:
                     path = safe_file(directory,name,8_000_000)
-                    raw = json.loads(path.read_text(encoding="utf-8"))
-                    require_coverage(raw)
+                    raw = validate_version_plan(json.loads(path.read_text(encoding="utf-8")),version,generation)
                     require_complete_targets(raw["required"],version=version,targets=load_targets())
-                    if raw.get("schema") != 3 or raw.get("blocked"):
-                        raise ValueError("Invalid collected Plan")
                     plans[name] = (file_sha256(path,8_000_000),raw)
                 digest,plan = plans[name]
                 req = plan["request"]
                 if (src.get("plan_sha256") != digest or src.get("request") != req
                         or req["yaml"] != version or req["plan_attempt"] != generation
                         or row.get("yaml") != version or row.get("release_date") != req["date"]
-                        or row not in (scheduled_rows(plan) if failed else plan["required"])):
+                        or row not in plan["required"] or (failed and row["id"] not in plan["jobs"])):
                     raise ValueError("Collected worker is not bound to its exact Plan")
                 identity = target_identity(row)
                 if identity in seen:

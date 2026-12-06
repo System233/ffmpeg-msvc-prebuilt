@@ -9,11 +9,13 @@ import re
 from pathlib import Path
 
 from .spec import _platform_applies
+from .identity import FFMPEG_PORT, TESTER_PORT
 from .targets import Target, load_targets, ci_setting
 from .versions import ROOT, versions, has_source
-from .recipe import digest, overlay_identity, triplet_recipe
+from .recipe import digest, tree_hash, resolver_recipe, triplet_recipe
 
 DEPENDENCY_PORT = "ffmpeg-deps"
+SEED_FILENAME = "seed.json"
 _DESCRIPTION = "Generated FFmpeg dependency-only Port"
 
 
@@ -62,7 +64,7 @@ def dependency_profile(manifest: dict, target: Target, tester: dict) -> frozense
     host, requested features and default-features. Never expand third-party
     transitive dependencies ourselves.
     """
-    if manifest.get("name") != "ffmpeg" or tester.get("name") != "ffmpeg-tester":
+    if manifest.get("name") != FFMPEG_PORT or tester.get("name") != TESTER_PORT:
         raise ValueError("Invalid FFmpeg dependency profile manifests")
     roots = list(target.roots) + manifest.get("default-features", [])
     selected = set()
@@ -75,12 +77,12 @@ def dependency_profile(manifest: dict, target: Target, tester: dict) -> frozense
         # it for native resolution. Target declarations keep their conditions.
         if platform and not dep.get("host") and not _platform_applies(platform, target.triplet):
             return
-        if dep["name"] == "ffmpeg":
+        if dep["name"] == FFMPEG_PORT:
             if dep.get("host") or set(dep) - {"name", "features", "platform", "default-features"}:
                 raise ValueError("Unsupported FFmpeg self-dependency declaration")
             roots.extend(dep.get("features", []))
             return
-        if dep["name"] in ("ffmpeg-tester", DEPENDENCY_PORT):
+        if dep["name"] in (TESTER_PORT, DEPENDENCY_PORT):
             raise ValueError("Unexpected target package in dependency profile")
         declarations.add(json.dumps(dep, sort_keys=True, separators=(",", ":")))
 
@@ -108,20 +110,12 @@ def maximal_profiles(profiles: set[frozenset[str]]) -> list[frozenset[str]]:
                   key=lambda p: (-len(p), sorted(p)))
 
 
-def generate_dependency_port(ports: list[Path], destination: Path, *,
-                             targets: tuple[Target, ...] | None = None,
-                             tester: dict | None = None) -> dict[str, list[str]]:
-    """Emit a virtual Port with isolated features per architecture/profile."""
-    manifests = [json.loads((port / "vcpkg.json").read_text(encoding="utf-8")) for port in ports]
-    return generate_dependency_manifest(manifests, destination, targets=targets, tester=tester)
-
-
 def generate_dependency_manifest(manifests: list[dict], destination: Path, *,
                                  targets: tuple[Target, ...] | None = None,
                                  tester: dict | None = None) -> dict[str, list[str]]:
     targets = load_targets() if targets is None else targets
     if tester is None:
-        tester = json.loads((ROOT / "ports/ffmpeg-tester/vcpkg.json").read_text(encoding="utf-8"))
+        tester = json.loads((ROOT / "ports" / TESTER_PORT / "vcpkg.json").read_text(encoding="utf-8"))
     if not manifests or not targets:
         raise ValueError("No generated FFmpeg Ports or dependency targets")
     features = {}
@@ -157,13 +151,30 @@ def cache_prefix(tag: str, triplet: str | None = None) -> str:
     return f"ffbuild-downloads-{tag}-" if triplet is None else f"ffbuild-seed-{tag}-{triplet}-"
 
 
-def dependency_plan(manifests: list[dict], targets, destination: Path, *, overlays: str | None = None):
+def dependency_identity(root: Path = ROOT) -> str:
+    """Global cache input for repository-owned external overlay Ports."""
+    entries = {}
+    for port in sorted((root/"ports").iterdir()):
+        manifest_path = port/"vcpkg.json"
+        if not manifest_path.is_file():
+            continue
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest["name"] in (FFMPEG_PORT,TESTER_PORT,DEPENDENCY_PORT):
+            continue
+        name = manifest["name"]
+        if name in entries:
+            raise ValueError("Duplicate external overlay Port: " + name)
+        entries[name] = tree_hash(port)
+    return digest({**resolver_recipe(root),"overlays":entries})
+
+
+def dependency_plan(manifests: list[dict], targets, destination: Path):
     """Generate dependency-only Port and stable cache identities; never query vcpkg."""
-    dep = destination / "ffmpeg-deps"
+    dep = destination / DEPENDENCY_PORT
     profiles = generate_dependency_manifest(manifests, dep, targets=tuple(targets))
     manifest = json.loads((dep / "vcpkg.json").read_text(encoding="utf-8"))
     tag = ci_setting("VCPKG_TAG")
-    overlays = overlays or overlay_identity()
+    overlays = dependency_identity()
     # Download identity is the global declaration set, not files, sources or
     # FFmpeg's version. Restores stay within the same vcpkg tag.
     all_declarations = sorted({json.dumps(entry, sort_keys=True, separators=(",", ":"))
@@ -195,9 +206,9 @@ def global_dependency_manifests(ports: dict[str,Path]) -> list[dict]:
         # Always retain the normalized Master declaration as well as a
         # selected real Master snapshot, deduplicated by dependency_plan.
         recipe = config(name)
-        profiles.append(manifest_for(recipe,resolve_features(recipe,name),name))
+        profiles.append(manifest_for(resolve_features(recipe,name),name))
     return profiles
 
 
-def global_dependency_plan(ports: dict[str,Path], destination: Path, *, overlays: str | None = None) -> dict:
-    return dependency_plan(global_dependency_manifests(ports),load_targets(),destination,overlays=overlays)
+def global_dependency_plan(ports: dict[str,Path], destination: Path) -> dict:
+    return dependency_plan(global_dependency_manifests(ports),load_targets(),destination)

@@ -15,7 +15,7 @@ from tempfile import TemporaryDirectory
 from .acceptance import artifact_identity, target_identity, WorkerEvidence
 from . import github
 from .identity import commit_sha
-from .planner import BuildPlan, require_coverage, plan_file, read_version_plan, scheduled_rows, reuse_rows
+from .planner import PLAN_FILENAME, BuildPlan, require_coverage, plan_file, read_version_plan, resolve_plan
 from . import run_artifacts
 from .run_artifacts import worker_evidence
 
@@ -151,7 +151,7 @@ def load_run(run: dict, wanted: Mapping[str, Mapping[str, Any]], *, pr_number: i
                     if authority is None or version not in authority[1]:
                         continue
                     source_commit = pr_plan_commit(run, authority, request)
-                for row in scheduled_rows(plan):
+                for row in resolve_plan(plan)[0]:
                     if row.get("yaml") != version or "source_pin" not in row or row["id"] not in workers:
                         continue
                     identity = target_identity(row)
@@ -219,7 +219,7 @@ def discover(rows: Sequence[Mapping[str, Any]], *, current_run: int, pr_number: 
 def apply_reuse(plan: BuildPlan, evidence: dict) -> None:
     """Keep required coverage unchanged and remove only exact accepted workers."""
     pending = []
-    for row in scheduled_rows(plan):
+    for row in resolve_plan(plan)[0]:
         identity = target_identity(row)
         source = evidence.get(identity)
         if (source and source["record"]["target"] == identity and
@@ -280,14 +280,15 @@ def collect_release(plan_attempt: int, dest: Path, plan_path: Path, version: str
         request = plan["request"]
         if request.get("repository_commit") != sha or request.get("production") is not True:
             raise ValueError("Plan differs from this production source and attempt")
-        records = run_artifacts.verify_workers(scheduled_rows(plan),history,number,listing,run_id=run_id,
+        jobs, reused = resolve_plan(plan)
+        records = run_artifacts.verify_workers(jobs,history,number,listing,run_id=run_id,
                                  plan_file_path=file,repository_commit=sha)
         if dest.exists() and any(dest.iterdir()):
             raise ValueError("Artifact destination must be empty")
         dest.mkdir(parents=True, exist_ok=True)
         for record in records.values():
             run_artifacts.download_verified_payload(record,dest)
-        recover(reuse_rows(plan), dest)
+        recover(reused, dest)
         plan_path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
 
 
@@ -296,7 +297,7 @@ def main():
     parser.add_argument("--yaml", required=True)
     parser.add_argument("--plan-attempt", required=True, type=int)
     parser.add_argument("--artifacts", type=Path, default=Path("artifacts"))
-    parser.add_argument("--plan", type=Path, default=Path("ffbuild-plan.json"))
+    parser.add_argument("--plan", type=Path, default=Path(PLAN_FILENAME))
     args = parser.parse_args()
     collect_release(args.plan_attempt, args.artifacts, args.plan, args.yaml)
 

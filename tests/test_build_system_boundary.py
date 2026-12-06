@@ -18,7 +18,7 @@ from ffbuild.versions import ROOT, has_source, versions
 class OriginalConsumerContract(unittest.TestCase):
     def test_all_versions_use_original_consumer_unchanged(self):
         source = ROOT / "ports" / "ffmpeg-tester"
-        source_files = sorted(p.relative_to(source) for p in source.rglob("*") if p.is_file())
+        source_files = {p.relative_to(source):p.read_bytes() for p in source.rglob("*") if p.is_file()}
         with tempfile.TemporaryDirectory() as temporary:
             destination = Path(temporary)
             for name in versions():
@@ -30,7 +30,8 @@ class OriginalConsumerContract(unittest.TestCase):
                     self.assertFalse(tester.exists(), "Never generate a versioned Consumer")
                     self.assertEqual("ffmpeg", json.loads(
                         (port / "vcpkg.json").read_text(encoding="utf-8"))["name"])
-                    self.assertTrue(all((source / relative).is_file() for relative in source_files))
+                    self.assertEqual(source_files,{p.relative_to(source):p.read_bytes()
+                                     for p in source.rglob("*") if p.is_file()})
                     tester_manifest = json.loads(
                         (source / "vcpkg.json").read_text(encoding="utf-8"))
                     self.assertEqual("ffmpeg", next(dep["name"] for dep in tester_manifest["dependencies"]
@@ -49,11 +50,10 @@ class OriginalConsumerContract(unittest.TestCase):
 
 
 class OriginalArchiveContract(unittest.TestCase):
-    def _fixture(self, root: Path, port: str) -> Path:
+    def _fixture(self, root: Path) -> Path:
         package = root / "package"
         for subdir, name in (
             ("tools/ffmpeg", "ffmpeg.exe"),
-            (f"tools/{port}", "ffmpeg.exe"),
             ("bin", "avcodec-61.dll"),
             ("bin", "avcodec.pdb"),
             ("lib", "avcodec.lib"),
@@ -67,9 +67,8 @@ class OriginalArchiveContract(unittest.TestCase):
             ("share/ffmpeg", "vcpkg-cmake-wrapper.cmake"),
             ("share/ffmpeg", "usage"),
             ("share/ffmpeg", "copyright"),
-            (f"share/{port}", "copyright"),
-            (f"share/{port}", "vcpkg_abi_info.txt"),
-            (f"share/{port}", "vcpkg.spdx.json"),
+            ("share/ffmpeg", "vcpkg_abi_info.txt"),
+            ("share/ffmpeg", "vcpkg.spdx.json"),
         ):
             path = package / subdir / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -80,8 +79,7 @@ class OriginalArchiveContract(unittest.TestCase):
 
     def test_static_and_shared_payload_matches_original_without_internal_metadata(self):
         with tempfile.TemporaryDirectory() as temporary:
-            port = "ffmpeg"
-            package = self._fixture(Path(temporary), port)
+            package = self._fixture(Path(temporary))
             for linkage, variant in (("static", "binary"),
                                      ("shared", "binary"),
                                      ("shared", "debug")):
@@ -97,8 +95,7 @@ class OriginalArchiveContract(unittest.TestCase):
                     expected_payload = {name: (package / ("tools/ffmpeg/ffmpeg.exe" if name in
                                         ("ffmpeg.exe", "bin/ffmpeg.exe") else name)).read_bytes()
                                         for name in names}
-                    actual = _files(package, linkage, kind=variant,
-                                    port=port)
+                    actual = _files(package, linkage, kind=variant)
                     self.assertEqual(set(expected_payload), set(actual),
                                      f"{linkage}/{variant} must preserve executable/SDK layout")
                     for name, expected in expected_payload.items():
@@ -106,11 +103,10 @@ class OriginalArchiveContract(unittest.TestCase):
 
     def test_no_static_sdk_and_shared_archive_keeps_original_cmake_targets(self):
         with tempfile.TemporaryDirectory() as temporary:
-            port = "ffmpeg"
-            package = self._fixture(Path(temporary), port)
-            static = _files(package, "static", kind="binary", port=port)
+            package = self._fixture(Path(temporary))
+            static = _files(package, "static", kind="binary")
             self.assertEqual({"ffmpeg.exe"}, set(static))
-            shared = _files(package, "shared", kind="binary", port=port)
+            shared = _files(package, "shared", kind="binary")
             self.assertIn("share/ffmpeg/FindFFmpeg.cmake", shared)
             self.assertIn("share/ffmpeg/FFmpegConfig.cmake", shared)
             self.assertIn("share/ffmpeg/FFmpegConfigVersion.cmake", shared)

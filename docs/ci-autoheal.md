@@ -200,5 +200,5 @@ Inside a prepared Repair Runner:
     python -m ffbuild autoheal build 8.1.3 "ffmpeg[all-gpl]:x64-windows"
     python -m ffbuild autoheal check-worktree
 
-The workflow owns prepare, repair, audit, audit-gate, deliver, merge, refresh-audit and refresh.
+The workflow owns prepare, preflight, repair, audit, deliver, merge, refresh-audit and refresh. Deliver, merge and refresh use --check for their read-only gates.
 Never use those steps to publish unverified releases or bypass PR CI.

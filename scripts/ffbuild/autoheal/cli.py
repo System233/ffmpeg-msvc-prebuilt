@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 from pathlib import Path
 from ..identity import file_sha256
@@ -17,12 +18,12 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="action", required=True)
     collect = commands.add_parser("collect", help="Collect all current trusted failed builds")
     collect.add_argument("--output", type=Path, required=True)
-    collect.add_argument("--github-output",action="store_true")
+
     prepare = commands.add_parser("prepare", help="Bind the collected source set and generate one dependency plan")
     prepare.add_argument("--collection",type=Path,required=True)
     prepare.add_argument("--collection-sha256",required=True)
-    prepare.add_argument("--github-output",action="store_true")
-    commands.add_parser("preflight", help="Require exact dependency cache coverage before starting Pi")
+
+    commands.add_parser("preflight", help="Prepare pinned source and toolchain before starting Pi")
     for action in ("build", "test", "smoke"):
         command = commands.add_parser(action, help="Validate a selected native FFmpeg target")
         command.add_argument("version", help="Authorized FFmpeg version or master")
@@ -32,18 +33,19 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("status", help="Show current candidate and target runtime capabilities")
     repair = commands.add_parser("repair", help="Repair authorized versions and export committed candidates")
     repair.add_argument("--output", type=Path, required=True)
-    repair.add_argument("--github-output",action="store_true")
-    for name in ("audit","audit-gate","deliver"):
+
+    for name in ("audit","deliver"):
         command=commands.add_parser(name,help="Review or deliver the exact projected commit series")
         command.add_argument("--collection",type=Path,required=True)
         command.add_argument("--collection-sha256",required=True)
         command.add_argument("--output",type=Path,required=True)
         command.add_argument("--audit-output",type=Path,required=True)
-        command.add_argument("--github-output",action="store_true")
+
         if name=="audit":
             command.add_argument("--logs",type=Path)
         else:
             command.add_argument("--audit-sha256",required=True)
+            command.add_argument("--check",action="store_true")
     check = commands.add_parser("check-pr", help="Validate a bot PR total file scope")
     check.add_argument("--yaml", required=True)
     check.add_argument("--base", required=True)
@@ -52,15 +54,15 @@ def build_parser() -> argparse.ArgumentParser:
     merge=commands.add_parser("merge",help="Verify and merge current accepted proposals")
     merge.add_argument("--check",action="store_true")
     merge.add_argument("--expected")
-    merge.add_argument("--github-output",action="store_true")
+
     refresh_audit=commands.add_parser("refresh-audit",help="Independently review stale proposal projections")
     refresh_audit.add_argument("--audit-output",type=Path,required=True)
-    refresh_audit.add_argument("--github-output",action="store_true")
+
     refresh=commands.add_parser("refresh",help="Verify and deliver exactly reviewed refresh projections")
     refresh.add_argument("--audit-output",type=Path,required=True)
     refresh.add_argument("--audit-sha256",required=True)
     refresh.add_argument("--check",action="store_true")
-    refresh.add_argument("--github-output",action="store_true")
+
     return parser
 
 
@@ -70,12 +72,7 @@ def main(argv: list[str] | None = None) -> None:
         from .collect import collect
         result = collect(args.output)
         outputs = {"main":result["main"],"collection_sha256":file_sha256(args.output/"collect.json"),
-                   "versions":len(result["incidents"]),
-                   "eligible":sum(i["repairable"] is True for i in result["incidents"]),
-                   "main_deferred":str(result["main_deferred"]).lower()}
-        if args.github_output:
-            write_outputs(outputs)
-        print(json.dumps(outputs))
+                   "eligible":sum(i["repairable"] is True for i in result["incidents"])}
     elif args.action == "check-worktree":
         from .scope import check_worktree
         from ..versions import ROOT
@@ -88,6 +85,7 @@ def main(argv: list[str] | None = None) -> None:
         except (ValueError, KeyError, OSError, yaml.YAMLError, subprocess.CalledProcessError) as exc:
             print(json.dumps({"ok": False, "violations": [str(exc)]}, ensure_ascii=False))
             raise SystemExit(1)
+        return
     elif args.action in ("preflight", "build", "test", "smoke", "status"):
         from . import build as native
         try:
@@ -106,10 +104,12 @@ def main(argv: list[str] | None = None) -> None:
         except (native.BuildFailure, ValueError, OSError, subprocess.CalledProcessError) as exc:
             print(f"validation_failed: {exc}")
             raise SystemExit(1)
+        return
     elif args.action == "check-pr":
         from .scope import check_pr
         from ..versions import ROOT
         print("Verified PR files:", check_pr({args.yaml:False}, args.base, args.head, ROOT))
+        return
     elif args.action in ("merge","refresh-audit","refresh"):
         from . import delivery, refresh, audit
         if args.action=="merge":
@@ -127,9 +127,6 @@ def main(argv: list[str] | None = None) -> None:
         else:
             refresh.deliver_current(Path.cwd(),args.audit_output,args.audit_sha256)
             outputs={"ready":"false"}
-        if args.github_output:
-            write_outputs(outputs)
-        print(json.dumps(outputs))
     else:
         from ..versions import ROOT
         from .. import github
@@ -137,6 +134,12 @@ def main(argv: list[str] | None = None) -> None:
         from .workspace import bind_collection, prepare_collected
         if args.action=="prepare":
             outputs=prepare_collected(args.collection,args.collection_sha256)
+            if os.environ.get("GITHUB_ENV"):
+                write_outputs({key:outputs.pop(field) for key,field in (
+                    ("FFBUILD_REPAIR_BASE","base"),
+                    ("FFBUILD_REPAIR_CONTEXT_SHA256","context_sha256"),
+                    ("FFBUILD_REPAIR_CONTRACT_SHA256","contract_sha256"))},
+                    Path(os.environ["GITHUB_ENV"]))
         elif args.action=="repair":
             from .repair import repair
             outputs={"candidate":str(repair(args.output)).lower()}
@@ -147,7 +150,7 @@ def main(argv: list[str] | None = None) -> None:
                                         repo=github.repository(),logs=args.logs)
                 outputs={"approved":str(bool(record["approved"])).lower(),
                          "audit_sha256":file_sha256(args.audit_output/"audit.json",audit.MAX_RECORD)}
-            elif args.action=="audit-gate":
+            elif args.check:
                 record=audit.verify(ROOT,workspace,args.output,args.audit_output,
                                            repo=github.repository(),expected_digest=args.audit_sha256)
                 outputs={"approved":str(bool(record["approved"])).lower()}
@@ -155,6 +158,6 @@ def main(argv: list[str] | None = None) -> None:
                 from .delivery import deliver
                 deliver(ROOT,workspace,args.output,args.audit_output,expected_digest=args.audit_sha256)
                 outputs={}
-        if args.github_output:
-            write_outputs(outputs)
-        print(json.dumps(outputs))
+    if os.environ.get("GITHUB_OUTPUT"):
+        write_outputs(outputs)
+    print(json.dumps(outputs))

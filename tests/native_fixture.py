@@ -9,7 +9,6 @@ def recipe_fixture(job, value=None):
     from ffbuild.identity import resolve_source_pin
     from ffbuild.versions import config
     job.pop("abi_hash", None)
-    job.setdefault("tester_port","ffmpeg-tester")
     from ffbuild.targets import parse_package
     _, roots = parse_package(job["package"])
     roots = set(roots)
@@ -31,8 +30,8 @@ def recipe_fixture(job, value=None):
 
 def scan_fixture(**kwargs):
     kwargs.setdefault("release_date", "2026-11-25")
-    jobs, blocked = build_requests(**kwargs)
-    return {"schema": 3, "jobs": [recipe_fixture(job) for job in jobs], "blocked": blocked}
+    jobs = build_requests(**kwargs)
+    return {"schema": 3, "jobs": [recipe_fixture(job) for job in jobs]}
 
 def plan_fixture(*, state, force=False, **kwargs):
     return plan_builds(scan_fixture(**kwargs), state=state, force=force)
@@ -44,7 +43,7 @@ def install_abi(package, job, content=b"native ABI"):
     return hashlib.sha256(content).hexdigest()
 
 def release_record(job, *, count=1):
-    row = dict(job, variant_id=job["id"], channel="master" if job["yaml"] == "master" else "release",
+    row = dict(job, port="ffmpeg", variant_id=job["id"], channel="master" if job["yaml"] == "master" else "release",
                package_format=1, assets={}, expected_variants=count)
     if row["channel"] == "master":
         row["source_commit"] = job["source_pin"]["ref"]
@@ -56,16 +55,13 @@ def release_record(job, *, count=1):
 
 def successful_worker(row, *, job_id=1, started="2026-12-01T00:00:00Z"):
     names = [
-        "Prepare architecture-specific MSVC host",
+        "Load target and prepare host",
         "Build and test via native vcpkg",
-        "Verify and package installed vcpkg result",
-        "Validate extracted public SDK and CLI",
+        "Package and test SDK",
         "Upload distribution and internal audit evidence",
         "Record completed worker acceptance",
         "Upload compact acceptance record",
     ]
-    if row["linkage"] == "static":
-        names.append("Validate independent installed SDK consumers")
     return {"id":job_id, "name":"build / ffbuild-"+row["id"], "conclusion":"success",
             "started_at":started, "steps":[{"name":name,"conclusion":"success"} for name in names]}
 
@@ -121,5 +117,13 @@ def simulated_worker_steps(commit=None):
     from ffbuild.run_artifacts import step_names
     # Independent fixture obligations: do not inherit the production verifier's list.
     return step_names(".github/workflows/build-version.yml","build",
-                      ("prepare-host","native-build","worker-package","verify-sdk",
-                       "distribution","record-acceptance","upload-acceptance","verify-installed-sdk"))
+                      ("target","native-build","worker-package",
+                       "distribution","record-acceptance","upload-acceptance"))
+
+
+def release_asset_records(files):
+    import hashlib
+    return [{"triplet":"x64-windows","license":"lgpl","linkage":"shared",
+             "assets":{kind:{"file":file.name,"size":file.stat().st_size,
+                             "digest":"sha256:"+hashlib.sha256(file.read_bytes()).hexdigest()}
+                       for kind,file in zip(("binary","debug"),files,strict=False)}}]

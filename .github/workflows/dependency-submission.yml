@@ -18,7 +18,6 @@ on:
       - requirements.txt
       - pyproject.toml
       - .github/actions/setup-vcpkg/**
-      - .github/actions/vcpkg-bootstrap/**
       - .github/ci.env
       - .github/workflows/dependency-submission.yml
   schedule:

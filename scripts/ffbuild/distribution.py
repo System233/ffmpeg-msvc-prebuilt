@@ -22,6 +22,7 @@ from .identity import (audit_name, validate_dated_record, require_planned_metada
                        METADATA_SUFFIX, metadata_name, public_version,
                        record_release_tag, PACKAGE_FORMAT_VERSION)
 from .state import check_reuse
+from .targets import BuildTarget
 from .store import release_index
 from .symbols import verify_symbols, verify_debug_layout
 from .license_policy import POLICY_VERSION, scoped_compatibility
@@ -236,15 +237,21 @@ def prepare_batch(artifacts_dir: Path, plan: dict | None = None) -> tuple[dict[s
     """Verify immutable local evidence and assemble complete dated batches."""
     artifacts_dir = artifacts_dir.resolve()
     promoted = {}
+    reuse: list[dict] = []
+    jobs: list[BuildTarget] = []
     if plan is not None:
-        from .planner import require_coverage, require_request_targets, scheduled_rows, reuse_rows
-        require_coverage(plan)
-        if plan.get("request") is not None:
-            require_request_targets(plan["request"],plan["required"])
-        from .targets import require_recipe_target
-        for row in plan["required"]:
-            require_recipe_target(row)
-        promoted = {entry["job"]["id"]: entry for entry in reuse_rows(plan) if "worker" in entry}
+        from .planner import validate_version_plan, resolve_plan
+        jobs, reuse = resolve_plan(plan)
+        if "request" in plan:
+            request = plan["request"]
+            if not isinstance(request,dict):
+                raise ValueError("Invalid distribution Plan request")
+            validate_version_plan(plan,request.get("yaml"),request.get("plan_attempt"))
+        else:
+            from .targets import require_recipe_target
+            for row in plan["required"]:
+                require_recipe_target(row)
+        promoted = {entry["job"]["id"]: entry for entry in reuse if "worker" in entry}
     records = {}
     for metadata in sorted(artifacts_dir.glob("*"+METADATA_SUFFIX)):
         if not metadata.is_file() or metadata.is_symlink():
@@ -277,7 +284,7 @@ def prepare_batch(artifacts_dir: Path, plan: dict | None = None) -> tuple[dict[s
 
     reused = []
     if plan is not None:
-        planned = [*scheduled_rows(plan), *(entry["job"] for entry in promoted.values())]
+        planned = [*jobs, *(entry["job"] for entry in promoted.values())]
         missing = {job["id"] for job in planned} - records.keys()
         if missing:
             raise RuntimeError(f"Missing planned variants: {sorted(missing)}" if records
@@ -293,7 +300,7 @@ def prepare_batch(artifacts_dir: Path, plan: dict | None = None) -> tuple[dict[s
 
         if set(records) - {job["id"] for job in planned}:
             raise ValueError("Unplanned build artifacts")
-        for entry in reuse_rows(plan):
+        for entry in reuse:
             if "worker" in entry:
                 continue
             job, source = entry["job"], entry["record"]

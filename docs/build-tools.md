@@ -6,10 +6,10 @@ Build All, scheduled Master, explicit releases and automatic PR validation
 call the same Build Release workflow. The root caller workflow path and event
 select the authorized mode; display names do not grant production permissions.
 One Ubuntu Plan runs per invocation. It generates each maintained FFmpeg Port once,
-combines its content, selected Feature set, project Overlay Ports, repository
-triplet and pinned vcpkg tag into a SHA256 recipe identity, and compares it with
-the published Data catalog. Official registry Port contents and host compiler
-fingerprints are not scanned. Each pending variant is emitted once. The plan
+combines its content, selected Feature roots, repository Triplet declaration
+and pinned resolver configuration into a SHA256 recipe identity, and compares
+it with the published Data catalog. Third-party Overlay and registry Port
+contents and host compiler fingerprints are not scanned by the recipe planner. Each pending variant is emitted once. The plan
 and generated Ports travel together in one run/attempt artifact. Build Version
 consumes them without replanning. Matrix entries contain only target IDs.
 Each native Worker loads its complete target from that immutable Plan, and
@@ -107,9 +107,13 @@ optional Master source pin, without depending on published state or
 GitHub. The catalog exposes a single build lookup for the complete target
 record; the planner, verifier, collector and publisher do not reconstruct
 the lookup key independently.
-The recipe identity combines the generated Port tree, global project overlay
-and registry identity, requested Feature roots and selected Triplet name
-and normalized CMake contents in a canonical JSON SHA256. It contains no
+The recipe identity combines the generated Port tree, pinned vcpkg tag and
+registry configuration, requested Feature roots and selected Triplet name
+and normalized CMake contents in a canonical JSON SHA256. External Overlay
+content is an input to the dependency Seed cache, not an FFmpeg recipe input.
+Changes only to external Overlay content do not schedule a new FFmpeg
+publication automatically; explicitly force a rebuild when desired. There
+is no previous-hash fallback or dual recipe identity. It contains no
 ARM SDK selection, ABI tool switches, CI or test implementation. The
 current verifier checks actual worker evidence against the required cases.
 Master uses a non-buildable symbolic "master" Port with a version-string
@@ -126,7 +130,7 @@ after planning requires replanning, rather than publishing incomplete assets.
 Public ZIP filenames and catalog format 1 are unchanged.
 
     python -m ffbuild package --job-env FFBUILD_JOB --port-dir <package> --installed-root <installed> --source-tree <source>
-    python -m ffbuild publish --artifacts-dir artifacts --data-dir data --plan-file ffbuild-plan.json --dry-run
+    python -m ffbuild publish --dry-run
 
 Ordinary PRs validate build-tool recipes and unit tests. Automatic version PRs
 validate their complete version matrix without publishing or repeating the
@@ -320,3 +324,89 @@ and Mypy checks build tooling for Windows and Linux (including unannotated
 function bodies). Static analysis tools are not native build dependencies.
 Local and remote retention share a single catalog selection and pruning
 implementation; remote deletion is confirmed before any catalog mutation.
+
+
+Plan generation stages the next generation separately and replaces only
+the generated output namespaces after successful calculation. Replanning a
+subset or an empty selection cannot retain old version Plans, Ports or
+dependency seed declarations. Failed replacement restores the previous
+generation; if restoration itself fails, its backup is retained for recovery.
+A version Plan requires its complete request,
+including the vcpkg version; the shared runtime validator is used for
+artifact reads, Worker acceptance and collected repair evidence. The
+native Worker recompiles its target using the trusted checkout and compares
+both the complete identity and native Port tree before native execution.
+This does not invoke upstream resolution, vcpkg or native ABI probes.
+Packaging and local Repair share the same native CONTROL/BUILD_INFO contract,
+and installed and public SDK acceptance share the exact case verifier.
+
+
+Generated Ports contain one CMake policy file, constraints.cmake. The
+native builder includes this file directly; Auto-Heal reads the same file.
+Historical published records remain immutable; current recipe and cache
+identities use only the current input contracts.
+
+
+Scan, Generate, CI and local Repair use the same VersionRecipe compiler.
+The compiler retains the symbolic Master recipe hash in memory and
+materializes its selected source snapshot in the normal version Port
+directory; a separate normalized output directory is unnecessary. CLI
+and workflow output generation share the same staged directory replacement
+operation. Native package names are fixed declarations, not BuildTarget
+fields. The public distribution record continues to identify the package
+as ffmpeg. Scheduled targets and reuse evidence are resolved together from
+a single Plan index.
+
+
+Target declarations contain only a Triplet and Feature roots; the native
+package specification is derived from those roots. Compilation consumes a
+resolved Feature graph. Invalid targets fail compilation immediately, before
+a Plan is written, so successful scan and Plan records have no redundant
+blocked-target collection. Version selection belongs to the CLI or workflow,
+not the single-version target compiler.
+
+
+### CI execution
+
+Build All, Build Master, explicit Release dispatch and automatic PR
+validation use one Plan → Seed → version-build workflow. Planning and
+dependency cache preparation are visible in their respective workflows,
+not hidden behind single-use composite actions. Shared Python and vcpkg
+setup remain reusable actions.
+
+Each native worker loads its target and prepares the host, restores
+dependency caches, runs the native vcpkg build/test, then packages and
+tests the SDK. Packaging performs installed static SDK acceptance, archive
+verification and public SDK/CLI acceptance in that order. The successful
+worker evidence contains the complete reports; separate SDK failure
+reports are uploaded only on failure. Distribution upload, acceptance
+record binding and publication remain separate operations because the
+record must bind the actual uploaded artifact identity.
+
+The sole validation-mode switch is dry_run. It disables publication, not
+compilation, packaging or consumer tests. Production still requires the
+complete authorized matrix and successful worker evidence.
+
+
+Auto-Heal preparation, cache restore and source preflight are explicit steps
+in its repair job. Preparation exports the supervisor binding once through
+GITHUB_ENV; only cache settings are step outputs. Preflight verifies the
+already generated baseline Port contract rather than regenerating Ports.
+Workflow orchestration commands automatically emit outputs when
+GITHUB_OUTPUT is present. Delivery uses the same command with --check for
+the read-only approval gate, like merge and refresh. Downstream jobs use
+the actual upload-artifact ID rather than reconstructing artifact names.
+
+The four native cache restores remain explicit: GitHub's restore-keys are
+fallback candidates, not a list of caches to merge. Repair needs all
+selected architectures in one environment, so collapsing these into one
+restore would discard useful dependency cache coverage.
+
+
+Publication has one remote execution mode: a complete, authorized,
+single-version production Plan. The publisher reads its verified archives
+and reuse evidence, allocates the dated release tag, uploads and verifies
+all assets, then publishes and records the release. The former local
+partial-matrix publication path and unbound draft mode have been removed.
+The publish command defaults to artifacts/, data/ and ffbuild-plan.json;
+--dry-run verifies a Plan without publishing.

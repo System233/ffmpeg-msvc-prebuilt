@@ -40,7 +40,7 @@ jobs:
         run: |
           git fetch --no-tags origin "refs/pull/$PR_NUMBER/head"
           test "$(git rev-parse FETCH_HEAD)" = "$PR_HEAD"
-          python -m ffbuild.release_trigger pr-gate --github-output
+          python -m ffbuild.release_trigger pr-gate
   validate:
     needs: scope
     if: needs.scope.outputs.versions == ''
@@ -75,7 +75,6 @@ jobs:
       pull-requests: read
     with:
       dry_run: true
-      skip_publish: true
 
   all-checks-passed:
     needs: [scope, validate, build]

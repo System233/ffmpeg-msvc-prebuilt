@@ -132,7 +132,7 @@ def current_workers(history: list, generation: int, rows: Sequence[Mapping[str, 
 
 
 # These are stable execution obligations, not human-readable step titles.
-WORKER_STEPS = ("prepare-host", "native-build", "worker-package",
+WORKER_STEPS = ("target", "native-build", "worker-package",
                 "distribution", "record-acceptance", "upload-acceptance")
 
 
@@ -165,9 +165,7 @@ def step_names(workflow: str, job: str, keys: tuple[str, ...], *, commit: str | 
 
 @lru_cache(maxsize=32)
 def worker_step_names(commit: str | None = None) -> dict[str, str]:
-    from .acceptance import SDK_REPORT_FILES
-    return step_names(".github/workflows/build-version.yml", "build",
-                      (*WORKER_STEPS, *SDK_REPORT_FILES), commit=commit)
+    return step_names(".github/workflows/build-version.yml","build",WORKER_STEPS,commit=commit)
 
 
 PR_GATE = "all-checks-passed"
@@ -185,12 +183,10 @@ def has_matrix_acceptance(jobs: list[dict], *, commit: str) -> bool:
 def require_worker_success(row: Mapping[str, Any], job: dict, *, commit: str | None = None) -> None:
     """The producer must have executed every required acceptance step."""
     names = worker_step_names(commit)
-    from .acceptance import required_reports
-    required = (*WORKER_STEPS, *required_reports(row))
     if (job.get("conclusion") != "success" or type(job.get("id")) is not int or job["id"] <= 0
             or worker_variant(job) != row["id"]):
         raise ValueError("Worker did not complete successfully")
-    for key in required:
+    for key in WORKER_STEPS:
         name = names[key]
         steps = [step for step in job.get("steps", []) if step.get("name") == name]
         if len(steps) != 1 or steps[0].get("conclusion") != "success":

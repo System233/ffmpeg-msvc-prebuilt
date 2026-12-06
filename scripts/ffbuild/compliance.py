@@ -27,6 +27,7 @@ from .spec import resolve_features
 from .port import ffmpeg_port_name
 from .license_policy import POLICY_VERSION, scoped_compatibility, same_expression
 from .identity import resolve_source_pin
+from .native_platform import HOST_TRIPLET, PE_MACHINE
 
 _NAME = re.compile(r"^[a-z0-9][a-z0-9+.-]*$")
 LICENSE_DECLARATIONS = ROOT / "licenses"
@@ -106,15 +107,6 @@ def _paragraphs(source: str) -> list[dict[str, str]]:
         if fields:
             result.append(fields)
     return result
-
-
-def _dependency_names(raw: str) -> set[str]:
-    names: set[str] = set()
-    for item in re.split(r",(?![^()]*\))", raw):
-        match = re.match(r"\s*([a-z0-9][a-z0-9+.-]*)", item)
-        if match:
-            names.add(match.group(1))
-    return names
 
 
 def _dependency_keys(raw: str, triplet: str) -> set[tuple[str, str]]:
@@ -273,7 +265,7 @@ def verified_role_manifests(installed_root: Path, selected: list[InstalledPort],
         for port in wanted.pop(digest):
             key = (port.name, port.triplet)
             hosts = verified_manifest_hosts(raw, documents[key], port.name, port.features)
-            if any(name in hosts and arch == "x64-windows" for name, arch in port.dependency_keys):
+            if any(name in hosts and arch == HOST_TRIPLET for name, arch in port.dependency_keys):
                 result[":".join(key)] = base64.b64encode(raw).decode("ascii")
         if not wanted:
             break
@@ -318,9 +310,9 @@ def dependency_scopes(edges: dict[tuple[str, str], set[tuple[str, str]]],
         for child in edges[key]:
             # CI host is x64-windows. Explicit cross-triplet host edges
             # are distinguishable; unexpected other cross edges are not.
-            cross_host = child[1] != key[1] and child[1] == "x64-windows"
+            cross_host = child[1] != key[1] and child[1] == HOST_TRIPLET
             manifest_hosts = (host_edges or {}).get(key, root_hosts if key == root else set())
-            declared_host = child[1] == "x64-windows" and child[0] in manifest_hosts
+            declared_host = child[1] == HOST_TRIPLET and child[0] in manifest_hosts
             stack.append((child, build_only or cross_host or declared_host))
     return scopes
 
@@ -412,8 +404,7 @@ def external_system_declaration(document: dict, name: str, version: str,
     The original package remains NOASSERTION in the SBOM.
     """
     port, _, triplet = name.partition(":")
-    if port != "opengl" or (version, revision) != ("2022-12-04", 3) or triplet not in (
-            "x86-windows", "x64-windows", "arm-windows", "arm64-windows"):
+    if port != "opengl" or (version, revision) != ("2022-12-04", 3) or triplet not in PE_MACHINE:
         return None
     if copyright_data != b"See https://developer.microsoft.com/windows/downloads/windows-10-sdk for the Windows 10 SDK license.":
         return None

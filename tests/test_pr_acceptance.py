@@ -4,12 +4,13 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from ffbuild.targets import ci_setting
 from unittest.mock import patch
 
 from ffbuild import acceptance, pr_acceptance, worker_reuse
-from ffbuild.planner import plan_builds, scheduled_rows, reuse_rows
-from ffbuild.recipe import overlay_identity, rows_for
-from ffbuild.recipe_plan import workflow_plan
+from ffbuild.planner import plan_builds, resolve_plan
+from ffbuild.recipe import rows_for, tree_hash
+from ffbuild.planner import workflow_plan
 from ffbuild.state import PublishedState
 from ffbuild.targets import load_targets
 from ffbuild.generation import generate_ports
@@ -44,7 +45,7 @@ class IncrementalPR(unittest.TestCase):
         self.root=Path(self.tmp.name)
         self.state=PublishedState(directory=self.root/"data")
         port,=generate_ports(["8.1.3"],output=self.root/"ports")
-        self.rows=rows_for("8.1.3",port,targets=load_targets(),date="2026-12-04")
+        self.rows=rows_for("8.1.3",tree_hash(port),targets=load_targets(),date="2026-12-04")
         self.path=self.root/"plan.json"
 
     def verify(self, plan, history=(), artifacts=()):
@@ -86,12 +87,15 @@ class IncrementalPR(unittest.TestCase):
 
     def test_shared_compiler_uses_candidate_recipe_data_not_candidate_build_engine(self):
         import shutil
-        from ffbuild.versions import ROOT, config, spec_files
+        from ffbuild.versions import ROOT, config
+        from ffbuild.spec import read_spec
         candidate=self.root/"candidate"
-        for path in [*spec_files("8.1.3"), *("patches/"+name for name in config("8.1.3")["patches"])]:
-            target=candidate/path
+        _, sources = read_spec("8.1.3")
+        patches = [ROOT / "patches" / name for name in config("8.1.3")["patches"]]
+        for source in [*sources, *patches]:
+            target = candidate / source.relative_to(ROOT)
             target.parent.mkdir(parents=True,exist_ok=True)
-            shutil.copyfile(ROOT/path,target)
+            shutil.copyfile(source,target)
         unrelated=candidate/"scripts/cmake/ffmpeg-portfile.cmake"
         unrelated.parent.mkdir(parents=True)
         unrelated.write_text('message(FATAL_ERROR "candidate engine must not run")',encoding="utf-8")
@@ -100,7 +104,7 @@ class IncrementalPR(unittest.TestCase):
         self.assertEqual(self.rows,pr_acceptance.derive_required("8.1.3",plan,
             pr=pr(),source=candidate,output=output))
         self.assertEqual((ROOT/"scripts/cmake/ffmpeg-portfile.cmake").read_bytes(),
-            (output/"ports/ffmpeg-8-1-3/builder/ffmpeg-portfile.cmake").read_bytes())
+            (output/"ffmpeg-8-1-3/builder/ffmpeg-portfile.cmake").read_bytes())
         with (candidate/"patches"/config("8.1.3")["patches"][0]).open("ab") as patch_file:
             patch_file.write(b"\n# changed candidate recipe\n")
         actual=pr_acceptance.derive_required("8.1.3",plan,pr=pr(),source=candidate,output=output)
@@ -184,7 +188,7 @@ class IncrementalPR(unittest.TestCase):
         import copy
         from ffbuild.planner import plan_file, read_version_plan
         plan=plan_builds({"schema":3,"jobs":self.rows},state=self.state,force=True)
-        plan["request"]={"yaml":"8.1.3","date":self.rows[0]["release_date"],"plan_attempt":2}
+        plan["request"]={"yaml":"8.1.3","date":self.rows[0]["release_date"],"plan_attempt":2,"repository_commit":SHA,"production":False,"ref":"","commit":"","sha512":"","vcpkg_tag":ci_setting("VCPKG_TAG")}
         file=plan_file(self.root,"8.1.3")
         file.parent.mkdir(parents=True)
         file.write_text(json.dumps(plan),encoding="utf-8")
@@ -192,6 +196,9 @@ class IncrementalPR(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"generation"):
             read_version_plan(self.root,"8.1.3",1)
         for mutation in (lambda p:p.pop("required"),lambda p:p["jobs"].pop(),
+                         lambda p:p.pop("publication_required"),lambda p:p.update(publication_required="true"),
+                         lambda p:p["request"].pop("repository_commit"),lambda p:p["request"].pop("vcpkg_tag"),lambda p:p["request"].update(production="false"),
+                         lambda p:p.update(unknown=True),lambda p:p["request"].update(unknown=True),
                          lambda p:p["request"].update(yaml="4.4.8"),
                          lambda p:p.update(blocked=[{}])):
             broken=copy.deepcopy(plan)
@@ -201,12 +208,11 @@ class IncrementalPR(unittest.TestCase):
                 read_version_plan(self.root,"8.1.3",2)
 
     def test_master_rederivation_matches_planner_and_checks_independent_pin(self):
-        from ffbuild.recipe_plan import make_version_plan
+        from ffbuild.planner import make_version_plan
         from ffbuild.versions import ROOT
         pin={"ref":"n9.1-1-gaaaaaaa","commit":"a"*40,"sha512":"b"*128}
         plan,_=make_version_plan("master",request={"date":"2026-12-04",**pin},
-            targets=load_targets(),state=self.state,force=True,destination=self.root/"master-plan",
-            overlays=overlay_identity())
+            targets=load_targets(),state=self.state,force=True,destination=self.root/"master-plan")
         with patch("ffbuild.release_trigger.master_pr_pin",return_value=pin):
             self.assertEqual(plan["required"],pr_acceptance.derive_required("master",plan,pr=pr(),
                 source=ROOT,output=self.root/"master-verify"))
@@ -226,7 +232,7 @@ class IncrementalPR(unittest.TestCase):
              "VALIDATION_ONLY":"true","TARGET_VERSION":"8.1.3","PR_HEAD":HEAD,"PR_BASE":BASE}
         gate={"version":"8.1.3","date":"2026-12-04","production":"false","ref":"","commit":"","sha512":""}
         with patch("ffbuild.release_trigger.build_gate",return_value=gate), \
-             patch("ffbuild.recipe_plan.PublishedState",return_value=self.state), \
+             patch("ffbuild.planner.PublishedState",return_value=self.state), \
              patch.object(worker_reuse,"discover",side_effect=discover), \
              patch("ffbuild.deps.dependency_plan",side_effect=AssertionError("Unexpected seed")):
             result=workflow_plan(env,{"pull_request":pr()},destination=self.root/"plan")
@@ -254,7 +260,7 @@ class IncrementalPR(unittest.TestCase):
              "GITHUB_EVENT_NAME":"pull_request","VALIDATION_ONLY":"true",
              "PR_HEAD":HEAD,"PR_BASE":BASE}
         with patch("ffbuild.release_trigger.build_gate",side_effect=gate), \
-             patch("ffbuild.recipe_plan.PublishedState",return_value=self.state), \
+             patch("ffbuild.planner.PublishedState",return_value=self.state), \
              patch.object(worker_reuse,"discover",side_effect=discover) as lookup:
             result=workflow_plan(env,{"pull_request":proposal},destination=self.root/"batch")
         lookup.assert_called_once()
@@ -281,7 +287,7 @@ class IncrementalPR(unittest.TestCase):
             plan=plan_builds({"schema":3,"jobs":rows},state=self.state,force=True)
             plan["request"]={"yaml":version,"date":"2026-12-04","pr_base":BASE,
                              "plan_attempt":1,"repository_commit":SHA,"production":False,
-                             "pr_head":HEAD,"ref":"","commit":"","sha512":""}
+                             "pr_head":HEAD,"ref":"","commit":"","sha512":"","vcpkg_tag":ci_setting("VCPKG_TAG")}
             file.write_text(json.dumps(plan),encoding="utf-8")
         event=self.root/"event.json"
         event.write_text(json.dumps({"pull_request":proposal}))
@@ -305,9 +311,10 @@ class IncrementalPR(unittest.TestCase):
 
     def test_only_missing_target_is_executed_and_others_are_rechecked(self):
         plan=plan_builds({"schema":3,"jobs":self.rows},state=self.state,validation=True)
-        missing=scheduled_rows(plan)[0]
+        jobs,_=resolve_plan(plan)
+        missing=jobs[0]
         evidence={}
-        for row in scheduled_rows(plan)[1:]:
+        for row in jobs[1:]:
             key=acceptance.target_identity(row)
             evidence[key]={"record":{"target":key,"variant":row["id"],"run_id":50},
                            "release_date":row["release_date"]}
@@ -320,7 +327,7 @@ class IncrementalPR(unittest.TestCase):
              patch.object(pr_acceptance,"verify_reuse") as reused:
             self.verify(plan,[(1,{},[job])],listing)
             proof.assert_called_once()
-            reused.assert_called_once_with(reuse_rows(plan),pr_number=42)
+            reused.assert_called_once_with(resolve_plan(plan)[1],pr_number=42)
             with self.assertRaisesRegex(ValueError,"not successful"):
                 self.verify(plan,[(1,{},[dict(job,conclusion="failure")])],listing)
 
@@ -339,7 +346,8 @@ class IncrementalPR(unittest.TestCase):
         plan=plan_builds({"schema":3,"jobs":self.rows},state=self.state,validation=True)
         self.assertEqual([fresh["id"]],plan["jobs"])
         self.assertEqual(15,len(plan["reuse"]))
-        plan["request"]={"repository_commit":SHA,"plan_attempt":1}
+        plan["request"]={"yaml":row["yaml"],"date":row["release_date"],"repository_commit":SHA,"plan_attempt":1,
+                         "production":False,"ref":"","commit":"","sha512":"","vcpkg_tag":ci_setting("VCPKG_TAG")}
         self.path.write_text(json.dumps(plan),encoding="utf-8")
         folder=self.root/"distribution"
         folder.mkdir()

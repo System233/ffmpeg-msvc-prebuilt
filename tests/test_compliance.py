@@ -14,7 +14,7 @@ import yaml
 
 from compliance_fixture import make_compliance_fixture
 from ffbuild.compliance import (
-    _dependency_names, _paragraphs, _spdx_license, compliance_files, find_ffmpeg_source,
+    _dependency_keys, _paragraphs, _spdx_license, compliance_files, find_ffmpeg_source,
     reachable_ports, distribution_evidence, PUBLIC_COPYRIGHT, PUBLIC_SPDX,
 )
 from ffbuild.identity import variant_name, audit_name
@@ -30,7 +30,7 @@ def fake_job() -> dict:
         "source_pin":resolve_source_pin(config("9.1")["source"],"9.1"),
         "yaml": "9.1", "version": "9.1", "release_date": "2026-11-25",
         "triplet": "arm64-windows",
-        "port": "ffmpeg", "package": "ffmpeg[base]",
+        "package": "ffmpeg[base]",
         "features": ["base"], "license": "lgpl", "linkage": "static",
         "abi_hash": "c" * 64,
         "id": variant_name("9.1", 0, "arm64-windows", "static", "lgpl",
@@ -44,8 +44,9 @@ class InstalledLicenseEvidenceTests(unittest.TestCase):
                            "Status: install ok installed\n\n"
                            "Package: x264\nVersion: 1\n\n")
         self.assertEqual("zlib, libpng", rows[0]["Depends"])
-        self.assertEqual({"zlib", "libpng", "x264"},
-                         _dependency_names("zlib, libpng, x264 (x64-windows)"))
+        self.assertEqual({("zlib", "arm64-windows"), ("libpng", "arm64-windows"),
+                          ("x264", "x64-windows")},
+                         _dependency_keys(rows[0]["Depends"] + ", x264:x64-windows", "arm64-windows"))
 
     def test_collects_reachable_only_and_provenance(self):
         with tempfile.TemporaryDirectory() as directory:
