@@ -463,12 +463,16 @@ are checked even for cross-compiled artifacts. Test-only source changes are
 excluded from dependency Seed cache keys; real native ABI coverage is
 still mandatory.
 
-Production SDK commands:
+Production packaging and SDK acceptance now use one command, after the
+native vcpkg build has completed and the worker environment is loaded:
 
 ```
-python -m ffbuild.ci verify-installed-sdk --job-env FFBUILD_JOB --installed-root <installed> --pkgconf <pkgconf.exe> --report installed-sdk-tests.json
-python -m ffbuild.ci verify-sdk --artifacts-dir Release --pkgconf <pkgconf.exe> --report public-sdk-tests.json
+python -m ffbuild package
 ```
+
+It validates the installed SDK for static builds, creates and checks the
+distribution archives, then runs the public SDK and CLI acceptance suite.
+The separate installed and public report files remain the evidence contract.
 
 Local implementation validation: real Windows x64 shared SDK archives for 4.4.8 LGPL and 8.1.3 GPL each passed 99 distinct CLI/consumer cases (24 Binary-only, 66 overlay, 6 overlay-removed, 3 CLI). Quick contracts passed 117/117 with no skips; the two targeted native Tester contracts passed. Full source-built static SDK validation and historical optional-module coverage remain CI acceptance requirements.
 

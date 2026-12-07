@@ -3,6 +3,7 @@
 Run on a VS 2022 host with FFBUILD_TEST_MSVC=1 and pkgconf on PATH
 (or FFBUILD_TEST_PKGCONF pointing to vcpkg's host pkgconf).
 """
+
 import os
 import shutil
 from cmake_blackbox_fixture import run as run_command
@@ -10,13 +11,18 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ffbuild.versions import ROOT
+ROOT = Path(__file__).resolve().parents[1]
 
 PKGCONF = os.environ.get("FFBUILD_TEST_PKGCONF") or shutil.which("pkgconf")
 
 
-@unittest.skipUnless(os.name == "nt" and os.environ.get("FFBUILD_TEST_MSVC") == "1"
-                     and shutil.which("cmake") and PKGCONF, "Opt-in MSVC + pkgconf test")
+@unittest.skipUnless(
+    os.name == "nt"
+    and os.environ.get("FFBUILD_TEST_MSVC") == "1"
+    and shutil.which("cmake")
+    and PKGCONF,
+    "Opt-in MSVC + pkgconf test",
+)
 class NativeLinkageTests(unittest.TestCase):
     def test_static_dependency_crt_and_system_library(self):
         with tempfile.TemporaryDirectory(prefix="ffmpeg-cmake-msvc-") as tmp:
@@ -67,7 +73,17 @@ extern "C" int avutil_version(void) {
 }
 """)
             generator = ["-G", "Visual Studio 17 2022", "-A", "x64"]
-            run(["cmake", "-S", producer, "-B", root / "pb", *generator, f"-DSDK={sdk.as_posix()}"])
+            run(
+                [
+                    "cmake",
+                    "-S",
+                    producer,
+                    "-B",
+                    root / "pb",
+                    *generator,
+                    f"-DSDK={sdk.as_posix()}",
+                ]
+            )
             for cfg in ("Release", "Debug"):
                 run(["cmake", "--build", root / "pb", "--config", cfg, "--parallel"])
 
@@ -77,12 +93,22 @@ extern "C" int avutil_version(void) {
             for cfg, name in (("", "third"), ("debug", "thirdd")):
                 pc = sdk / cfg / "lib/pkgconfig/libavutil.pc"
                 pc.parent.mkdir(parents=True)
-                pc.write_text("Name: libavutil\nDescription: Native fixture\nVersion: 56.1.0\n"
-                              f"Libs: -lavutil -l{name} -lws2_32\n")
+                pc.write_text(
+                    "Name: libavutil\nDescription: Native fixture\nVersion: 56.1.0\n"
+                    f"Libs: -lavutil -l{name} -lws2_32\n"
+                )
             metadata = sdk / "share/ffmpeg"
-            run(["cmake", f"-DCURRENT_PACKAGES_DIR={sdk.as_posix()}",
-                 f"-DCURRENT_INSTALLED_DIR={sdk.as_posix()}", f"-DPKGCONF={Path(PKGCONF).as_posix()}",
-                 f"-DOUTPUT_DIR={metadata.as_posix()}", "-P", ROOT / "tests/test_ffmpeg_deps.cmake"])
+            run(
+                [
+                    "cmake",
+                    f"-DCURRENT_PACKAGES_DIR={sdk.as_posix()}",
+                    f"-DCURRENT_INSTALLED_DIR={sdk.as_posix()}",
+                    f"-DPKGCONF={Path(PKGCONF).as_posix()}",
+                    f"-DOUTPUT_DIR={metadata.as_posix()}",
+                    "-P",
+                    ROOT / "tests/test_ffmpeg_deps.cmake",
+                ]
+            )
             (consumer / "CMakeLists.txt").write_text(r"""
 cmake_minimum_required(VERSION 3.21)
 project(consumer CXX)
@@ -109,7 +135,15 @@ int main() {
 }
 """)
             build = root / "cb"
-            args = ["cmake", "-S", consumer, "-B", build, *generator, f"-DCMAKE_PREFIX_PATH={sdk.as_posix()}"]
+            args = [
+                "cmake",
+                "-S",
+                consumer,
+                "-B",
+                build,
+                *generator,
+                f"-DCMAKE_PREFIX_PATH={sdk.as_posix()}",
+            ]
             run(args)
             for cfg in ("Release", "Debug"):
                 run(["cmake", "--build", build, "--config", cfg, "--parallel"])
@@ -121,8 +155,23 @@ int main() {
             # is not a restriction on consumers of the public shared SDK.
             debug_lib = sdk / "debug/lib/thirdd.lib"
             shutil.copyfile(sdk / "lib/third.lib", debug_lib)
-            run(["cmake", "--build", build, "--config", "Debug", "--target", "check-demand", "--clean-first"],
-                success=False, reason="LNK2038")
+            run(
+                [
+                    "cmake",
+                    "--build",
+                    build,
+                    "--config",
+                    "Debug",
+                    "--target",
+                    "check-demand",
+                    "--clean-first",
+                ],
+                success=False,
+                reason="LNK2038",
+            )
             debug_lib.unlink()
-            run(args + [f"-DCMAKE_LIBRARY_PATH={(sdk / 'lib').as_posix()}"],
-                success=False, reason="thirdd.lib")
+            run(
+                args + [f"-DCMAKE_LIBRARY_PATH={(sdk / 'lib').as_posix()}"],
+                success=False,
+                reason="thirdd.lib",
+            )
