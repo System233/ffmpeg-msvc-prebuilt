@@ -20,7 +20,7 @@ The generated Port directory identifies the version; its package name is always 
 
 ## CI
 
-Build Release computes the pending version matrix, prepares shared dependency caches, and calls Build Version for each selected version. Build Version invokes native vcpkg, tests the installed SDK, packages and tests the distribution, and uploads the result. Release publication checks the entire matrix and asset digests before creating a Tag. Only main publishes. Master snapshots are prereleases; Latest follows stable version order.
+Pushes to main only run Check Patches against all source-backed recipes. Build All is manual; Build Master retains its scheduled and manual triggers. Build Release computes the pending version matrix, then an independent Check Patches step validates each source to be built before shared dependency cache preparation. A failed patch excludes that version while allowing the remaining versions to build; the workflow reports failure and retains the original patch diagnostic. No Plan or recipe hash changes are needed. Build Release calls Build Version for each passing version. Build Version invokes native vcpkg, tests the installed SDK, packages and tests the distribution, and uploads the result. Release publication checks the entire matrix and asset digests before creating a Tag. Only main publishes. Master snapshots are prereleases; Latest follows stable version order.
 
 ```powershell
 python scripts/dependencies.py
@@ -40,4 +40,4 @@ The packaging script checks the installed vcpkg dependency graph and actual FFmp
 
 `versions.py` discovers upstream releases and prepares proposals. `retention.py` selects expired Master snapshots; without `--apply` it only reports them. `release.py --recover TAG` recovers the index from a verified published release annotation.
 
-Automatic repair collects failed native builds, runs Pi on an isolated Windows runner, checks the candidate diff in a scratch Git index, and uses a separate read-only review before PR delivery. The standard PR CI remains the merge gate. The new workflow still requires remote end-to-end validation.
+Automatic repair collects eligible patch failures and failed native builds, runs Pi on an isolated Windows runner, checks the candidate diff in a scratch Git index, and uses a separate read-only review before PR delivery. The standard PR CI remains the merge gate. The new workflow still requires remote end-to-end validation.

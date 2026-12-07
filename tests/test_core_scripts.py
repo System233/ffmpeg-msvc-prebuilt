@@ -1,9 +1,14 @@
 """Test the public behavior of the standalone build scripts."""
+import hashlib
+import io
 import json
+import os
+import tarfile
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from generate import ROOT, generate, recipe, versions
@@ -12,6 +17,73 @@ from dependencies import generate_dependencies, cache_keys, dependencies
 
 
 class CoreScripts(unittest.TestCase):
+    def test_patch_validation_applies_ordered_series_and_filters_original_plan(self):
+        import check_patches
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = io.BytesIO()
+            with tarfile.open(fileobj=archive, mode="w:gz") as stream:
+                data = b"first\n"
+                member = tarfile.TarInfo("upstream/configure")
+                member.size = len(data)
+                stream.addfile(member, io.BytesIO(data))
+            raw = archive.getvalue()
+            source = {"repository": "ffmpeg/ffmpeg", "ref": "n9.1",
+                      "sha512": hashlib.sha512(raw).hexdigest()}
+            pin = {"version": "9.2-dev-1", "ref": "a" * 40, "sha512": source["sha512"]}
+            stable = {"version": "9.1", "source": source, "pin": None, "jobs": [{"slot": "stable"}]}
+            master = {"version": "master", "source": {**source, "ref": pin["ref"]}, "pin": pin,
+                      "jobs": [{"slot": "master"}]}
+            reused = {**stable, "version": "8.1.3", "jobs": []}
+            plan_file, outputs = root / "plan.json", root / "outputs"
+            plan_file.write_text(json.dumps([master, stable, reused]), encoding="utf-8")
+            def generate_port(version, destination, pin):
+                port = destination / "port"
+                patches = port / "patches"
+                patches.mkdir(parents=True)
+                def write(name, before, after):
+                    (patches / name).write_text(
+                        f"diff --git a/configure b/configure\n--- a/configure\n+++ b/configure\n"
+                        f"@@ -1 +1 @@\n-{before}\n+{after}\n", encoding="utf-8")
+                write("000-first.patch", "first", "second")
+                write("001-second.patch", "second" if version == "9.1" else "absent", "third")
+                return port
+            with patch.object(check_patches, "generate", side_effect=generate_port) as generate_call, \
+                 patch.object(check_patches.urllib.request, "urlopen", side_effect=lambda *a, **k: io.BytesIO(raw)), \
+                 patch.object(sys, "argv", ["check_patches", "--plan", str(plan_file), "--failures", str(root / "failures")]), \
+                 patch.dict(os.environ, {"GITHUB_OUTPUT": str(outputs)}):
+                self.assertEqual(check_patches.main(), 1)
+                fields = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
+                self.assertEqual(json.loads(fields["matrix"]), [stable, reused])
+                self.assertEqual(fields["patch_failure"], "true")
+                self.assertEqual(generate_call.call_count, 2)
+                folder = root / "failures/master"
+                self.assertEqual(json.loads((folder / "pin.json").read_text()), pin)
+                self.assertEqual(json.loads((folder / "failure.json").read_text())["patch"], "001-second.patch")
+                self.assertIn("patch does not apply", (folder / "patch.log").read_text())
+                self.assertFalse((root / "failures/9.1").exists())
+                with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                    check_patches.check({**stable, "source": {**source, "sha512": "0" * 128}}, root / "bad-checksum")
+                self.assertFalse((root / "bad-checksum").exists())
+
+    def test_workflow_push_only_validates_and_build_all_is_manual(self):
+        import yaml
+        workflows = ROOT / ".github/workflows"
+        build_all = yaml.safe_load((workflows / "build-all.yml").read_text())
+        self.assertEqual(set(build_all[True]), {"workflow_dispatch"})
+        push = yaml.safe_load((workflows / "check-patches.yml").read_text())
+        self.assertEqual(set(push[True]), {"push"})
+        steps = push["jobs"]["check"]["steps"]
+        self.assertFalse(any("setup-vcpkg" in step.get("uses", "") for step in steps))
+        self.assertTrue(any("scripts/check_patches.py all" in step.get("run", "") for step in steps))
+        build = yaml.safe_load((workflows / "build-release.yml").read_text())["jobs"]
+        steps = build["plan"]["steps"]
+        ids = [step.get("id") for step in steps]
+        self.assertLess(ids.index("plan"), ids.index("patches"))
+        self.assertEqual(build["plan"]["outputs"]["matrix"], "${{ steps.patches.outputs.matrix }}")
+        self.assertIn("needs.plan.outputs.matrix != '[]'", build["seed"]["if"])
+        self.assertIn("needs.plan.outputs.matrix != '[]'", build["build"]["if"])
+
     def test_every_port_contains_original_builder_and_patches(self):
         with tempfile.TemporaryDirectory() as folder:
             for version in [*versions(), "master"]:

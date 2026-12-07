@@ -52,7 +52,7 @@ jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
+      matrix: ${{ steps.patches.outputs.matrix }}
       seeds: ${{ steps.plan.outputs.seeds }}
       date: ${{ steps.plan.outputs.date }}
     steps:
@@ -76,12 +76,6 @@ jobs:
           LICENSE: ${{ inputs.target_license }}
           MASTER_PIN: ${{ inputs.master_pin }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && -z "$VERSION" ]]; then
-            if [[ "$(git ls-remote origin refs/heads/main | cut -f1)" != "$GITHUB_SHA" ]]; then
-              printf 'matrix=[]\nseeds=[]\n' >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
           args=()
           if [[ "$DRY_RUN" == true ]]; then args+=(--validation); fi
           if [[ "$FORCE" == true ]]; then args+=(--force); fi
@@ -101,9 +95,25 @@ jobs:
             python scripts/plan.py --automatic "${args[@]}"
           fi
 
+      - name: Check Patches
+        id: patches
+        env:
+          PLAN: ${{ steps.plan.outputs.matrix }}
+        run: |
+          printf '%s' "$PLAN" > "$RUNNER_TEMP/plan.json"
+          python scripts/check_patches.py --plan "$RUNNER_TEMP/plan.json" --failures "$RUNNER_TEMP/patch-failures"
+      - name: Upload patch failures
+        if: failure() && steps.patches.outputs.patch_failure == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: patch-failures-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/patch-failures
+          retention-days: 7
+          if-no-files-found: error
+
   seed:
     needs: plan
-    if: needs.plan.outputs.seeds != '[]'
+    if: ${{ !cancelled() && needs.plan.outputs.matrix != '' && needs.plan.outputs.matrix != '[]' && needs.plan.outputs.seeds != '[]' }}
     uses: ./.github/workflows/seed-setup.yml
     with:
       seeds: ${{ needs.plan.outputs.seeds }}
@@ -111,7 +121,7 @@ jobs:
   build:
     name: build-${{ matrix.version }}
     needs: [plan, seed]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' }}
+    if: ${{ !cancelled() && needs.plan.outputs.matrix != '' && needs.plan.outputs.matrix != '[]' }}
     strategy:
       fail-fast: false
       max-parallel: ${{ inputs.parallel > 0 && inputs.parallel || 256 }}

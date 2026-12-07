@@ -1,0 +1,30 @@
+name: Check Patches
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python
+      - name: Check Patches
+        id: patches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/check_patches.py all --failures "$RUNNER_TEMP/patch-failures"
+      - name: Upload patch failures
+        if: failure() && steps.patches.outputs.patch_failure == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: patch-failures-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/patch-failures
+          retention-days: 7
+          if-no-files-found: error

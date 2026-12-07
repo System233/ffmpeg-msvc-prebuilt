@@ -155,6 +155,40 @@ class RepairTests(unittest.TestCase):
             self.assertEqual(repair.collect(Path(tmp) / "duplicate", 100)["incidents"], [])
             pending.assert_called_with(REPOSITORY, PIN)
 
+    def test_patch_failure_collection_preserves_one_version_level_incident(self):
+        main = "d" * 40
+        run = {"id": 100, "run_attempt": 2, "name": "Check Patches", "conclusion": "failure",
+               "head_branch": "main", "head_sha": main, "head_repository": {"full_name": REPOSITORY}}
+        job = {"id": 1, "name": "check", "conclusion": "failure", "steps": [
+            {"name": "Check Patches", "conclusion": "failure"},
+            {"name": "Upload patch failures", "conclusion": "success"}]}
+        failure_version = "master"
+        def download(args, **kwargs):
+            self.assertEqual(args[:8], ["gh", "run", "download", "100", "--repo", REPOSITORY,
+                                      "--name", "patch-failures-2"])
+            folder = Path(args[args.index("--dir") + 1]) / failure_version
+            folder.mkdir()
+            (folder / "failure.json").write_text(json.dumps({"version": failure_version, "patch": "001-test.patch"}))
+            (folder / "patch.log").write_text("error: patch does not apply")
+            (folder / "source.json").write_text(json.dumps(MASTER_SOURCE))
+            (folder / "pin.json").write_text(json.dumps(PIN))
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"GITHUB_REPOSITORY": REPOSITORY}), \
+             patch.object(repair, "git", return_value=main), patch.object(repair, "api", return_value=run), \
+             patch.object(repair.subprocess, "check_output", side_effect=lambda *a, **k: json.dumps([{"jobs": [job]}])), \
+             patch.object(repair.subprocess, "run", side_effect=download) as fetch, \
+             patch.object(repair, "existing_master_proposal", return_value=None):
+            root = Path(tmp)
+            context = repair.collect(root / "master", 100)
+            self.assertEqual(context["incidents"], [{"kind": "patch", "job": 1, "folder": "patch", "patch": "001-test.patch"}])
+            self.assertEqual(context["pin"], PIN)
+            self.assertEqual(context["source"], MASTER_SOURCE)
+            self.assertTrue((root / "master/patch/patch.log").is_file())
+            failure_version = "9.1"
+            self.assertEqual(repair.collect(root / "stable", 100)["incidents"], [])
+            job["steps"][1]["conclusion"] = "skipped"
+            self.assertEqual(repair.collect(root / "infrastructure", 100)["incidents"], [])
+            self.assertEqual(fetch.call_count, 2)
+
     def test_only_native_build_failure_is_eligible(self):
         job = {"name": "build / build-9.1 / build-x64-windows-shared-lgpl",
                "conclusion": "failure", "steps": [{"name": "Build FFmpeg", "conclusion": "failure"}]}

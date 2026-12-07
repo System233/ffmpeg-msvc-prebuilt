@@ -46,6 +46,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-vcpkg
+      - name: Check Patches
+        run: python scripts/check_patches.py all --failures "$env:RUNNER_TEMP/patch-failures"
       - name: Prepare native consumer test tools
         run: |
           & "$env:VCPKG_ROOT/vcpkg.exe" install pkgconf --triplet=x64-windows ($env:VCPKG_INSTALL_OPTIONS -split ' ')

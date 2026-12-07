@@ -1,7 +1,7 @@
 name: FFmpeg Auto-Heal
 on:
   workflow_run:
-    workflows: [Build All, Build Release, Build Master, Validate]
+    workflows: [Check Patches, Build All, Build Release, Build Master, Validate]
     types: [completed]
   workflow_dispatch:
     inputs:
@@ -46,7 +46,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-python
-      - name: Collect original native failures
+      - name: Collect original build failures
         id: collect
         env:
           GH_TOKEN: ${{ github.token }}

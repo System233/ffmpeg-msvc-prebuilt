@@ -1,7 +1,5 @@
 name: Build All
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       parallel:
@@ -14,7 +12,7 @@ permissions:
   pull-requests: read
 jobs:
   build:
-    if: github.event_name == 'push' || github.ref_type == 'branch'
+    if: github.ref_type == 'branch'
     uses: ./.github/workflows/build-release.yml
     with:
       dry_run: ${{ github.ref != 'refs/heads/main' }}

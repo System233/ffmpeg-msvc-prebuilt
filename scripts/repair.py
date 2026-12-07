@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -11,9 +12,10 @@ import yaml
 
 from generate import ROOT, feature_manifest, merge, recipe
 from dependencies import generate_dependencies, cache_keys
+from plan import settings
 from pr import bot_proposal, changes, existing_master_proposal, master_pin, proposal_target, proposal_version, scope
 
-WORKFLOWS = {"Build All", "Build Release", "Build Master"}
+WORKFLOWS = {"Check Patches", "Build All", "Build Release", "Build Master"}
 JOB = re.compile(r"(?:^| / )build-(master|\d+\.\d+(?:\.\d+)?) / build-((?:arm64|arm|x86|x64)-windows-(?:shared|static)-(?:lgpl|gpl))$")
 
 
@@ -37,6 +39,35 @@ def failed_jobs(jobs):
         failed = {step["name"] for step in job.get("steps", []) if step["conclusion"] == "failure"}
         if match and job["conclusion"] == "failure" and failed == {"Build FFmpeg"}:
             yield job, match[1], match[2]
+
+
+def collect_patch_failure(output, context, jobs, repository):
+    job = next((job for job in jobs if job["conclusion"] == "failure"
+                and any(step["name"] == "Check Patches" and step["conclusion"] == "failure"
+                        for step in job["steps"])
+                and any(step["name"] == "Upload patch failures" and step["conclusion"] == "success"
+                        for step in job["steps"])), None)
+    if job is None:
+        return
+    version = context["version"]
+    with tempfile.TemporaryDirectory() as temp:
+        subprocess.run(["gh", "run", "download", str(context["run"]), "--repo", repository,
+                        "--name", f"patch-failures-{context['attempt']}", "--dir", temp], check=True)
+        source_folder = Path(temp) / version
+        if not source_folder.is_dir():
+            return
+        failure = json.loads((source_folder / "failure.json").read_text(encoding="utf-8"))
+        source = json.loads((source_folder / "source.json").read_text(encoding="utf-8"))
+        pin = json.loads((source_folder / "pin.json").read_text(encoding="utf-8")) if version == "master" else None
+        proposal = context["proposal"]
+        if failure["version"] != version or (pin and (
+                pin["ref"] != source["ref"] or pin["sha512"] != source["sha512"]
+                or (proposal and pin != master_pin(proposal)))):
+            raise ValueError("Patch failure source identity mismatch")
+        shutil.copytree(source_folder, output / "patch")
+    context.update(source=source, pin=pin)
+    context["incidents"].append({"kind": "patch", "job": job["id"], "folder": "patch",
+                                 "patch": failure["patch"]})
 
 
 def proposal_context(run, repository, main):
@@ -80,7 +111,9 @@ def collect(output, run_id):
     if version:
         pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp",
             f"{prefix}/runs/{ident}/attempts/{attempt}/jobs?per_page=100"], text=True))
-        for job, name, slot in failed_jobs(j for page in pages for j in page["jobs"]):
+        jobs = [job for page in pages for job in page["jobs"]]
+        collect_patch_failure(output, context, jobs, repo)
+        for job, name, slot in failed_jobs(jobs):
             if name != version:
                 continue
             log = subprocess.check_output(["gh", "api", "--allow-escape-sequences", f"{prefix}/jobs/{job['id']}/logs"],
@@ -114,7 +147,7 @@ def collect(output, run_id):
             print(f"Master snapshot already has open repair PR #{pending['number']}")
             context["incidents"].clear()
     (output / "context.json").write_text(json.dumps(context, indent=2), encoding="utf-8")
-    print(f"Collected {len(context['incidents'])} failed native builds for {version or 'no eligible target'}")
+    print(f"Collected {len(context['incidents'])} build failures for {version or 'no eligible target'}")
     return context
 
 
@@ -187,7 +220,9 @@ if __name__ == "__main__":
                 if context["incidents"]:
                     with tempfile.TemporaryDirectory() as temp:
                         manifest = generate_dependencies(Path(temp))
-                        triplets = sorted({item["target"]["triplet"] for item in context["incidents"]})
+                        triplets = (settings()["TRIPLETS"].split() if any(
+                            item.get("kind") == "patch" for item in context["incidents"]) else
+                            sorted({item["target"]["triplet"] for item in context["incidents"]}))
                         seeds = [cache_keys(manifest, triplet) for triplet in triplets]
                     stream.write("download_key=" + seeds[0]["download_key"] + "\n")
                     stream.write("download_prefix=" + seeds[0]["download_prefix"] + "\n")
