@@ -42,7 +42,10 @@ export function describeAssets(
 }
 export function validAssetSet(variant: Variant, linkage: string): boolean {
   if (variant.debug && variant.develop) return false;
-  if ((variant.abi === undefined) !== (variant.format === undefined))
+  if (
+    (variant.abi !== undefined || variant.recipe_hash !== undefined) !==
+    (variant.format !== undefined)
+  )
     return false;
   if (variant.format !== undefined && variant.format !== 1) return false;
   if (linkage === "static") return !variant.debug && !variant.develop;

@@ -130,6 +130,10 @@ describe("asset set validation", () => {
     expect(validAssetSet({ binary, develop }, "shared")).toBe(true);
     expect(validAssetSet({ ...native, format: 1, debug }, "shared")).toBe(true);
     expect(validAssetSet({ ...native, format: 1 }, "static")).toBe(true);
+    const recipe = { binary, recipe_hash: "c".repeat(64), format: 1 as const };
+    expect(validAssetSet({ ...recipe, debug }, "shared")).toBe(true);
+    expect(validAssetSet(recipe, "static")).toBe(true);
+    expect(validAssetSet({ binary, format: 1, debug }, "shared")).toBe(false);
     for (const v of [
       { ...native, format: 1 as const, develop },
       { ...native, format: 1 as const },
