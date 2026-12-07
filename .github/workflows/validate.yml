@@ -1,82 +1,89 @@
 name: Validate
-
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
 
-# PR creation and labeling can arrive together; only the latest event should
-# continue validation. Label changes still recheck the authorization gate.
 concurrency:
-  group: ffbuild-validate-pr-${{ github.event.pull_request.number }}
+  group: validate-pr-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 permissions:
   contents: read
-  pull-requests: read
   actions: read
+  pull-requests: read
 
 jobs:
-  validate:
-    runs-on: windows-2022
+  scope:
+    runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.scope.outputs.version }}
+      master_pin: ${{ steps.scope.outputs.master_pin }}
+    if: ${{ github.event.pull_request.user.login == 'ffmpeg-dev[bot]' && github.event.pull_request.head.repo.full_name == github.repository }}
     steps:
-      # The guard must be loaded from the trusted base, never the PR.
       - uses: actions/checkout@v6
-        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login == 'ffmpeg-dev[bot]' && github.event.pull_request.head.repo.full_name == github.repository }}
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-python
-        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login == 'ffmpeg-dev[bot]' && github.event.pull_request.head.repo.full_name == github.repository }}
-      - name: Authenticate and scope automatic version PR
-        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login == 'ffmpeg-dev[bot]' && github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Check automatic proposal scope
         id: scope
-        shell: bash
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           git fetch --no-tags origin "refs/pull/$PR_NUMBER/head"
           test "$(git rev-parse FETCH_HEAD)" = "$PR_HEAD"
-          python -m ffbuild.release_trigger pr-gate --github-output
+          python scripts/pr.py "$PR_BASE" "$PR_HEAD"
+
+  validate:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.result == 'skipped' }}
+    runs-on: windows-2022
+    steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - uses: ./.github/actions/setup-python
-      - run: python -m ffbuild validate
-      - run: python -m unittest discover -s tests
+      - uses: ./.github/actions/setup-vcpkg
+      - name: Prepare native consumer test tools
+        run: |
+          & "$env:VCPKG_ROOT/vcpkg.exe" install pkgconf --triplet=x64-windows ($env:VCPKG_INSTALL_OPTIONS -split ' ')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "FFBUILD_TEST_PKGCONF=$env:VCPKG_ROOT/installed/x64-windows/tools/pkgconf/pkgconf.exe" >> $env:GITHUB_ENV
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          $lib = Get-ChildItem "$vs/VC/Tools/MSVC/*/bin/Hostx64/x64/lib.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $lib) { throw 'MSVC library tool not found' }
+          "FFBUILD_TEST_LIB_EXE=$($lib.FullName)" >> $env:GITHUB_ENV
+          "FFBUILD_TEST_MSVC=1" >> $env:GITHUB_ENV
+      - name: Validate generated ports
+        run: python scripts/generate.py all
+      - name: Test build scripts and CMake contracts
+        run: python -m unittest discover -s tests
 
   build:
-    needs: validate
-    if: ${{ needs.validate.outputs.version != '' }}
+    needs: scope
+    if: needs.scope.result == 'success'
     uses: ./.github/workflows/build-release.yml
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
     with:
-      yaml: ${{ needs.validate.outputs.version }}
+      yaml: ${{ needs.scope.outputs.version }}
+      master_pin: ${{ needs.scope.outputs.master_pin }}
       dry_run: true
-      force: true
-      skip_publish: true
 
   all-checks-passed:
-    needs: [validate, build]
+    needs: [scope, validate, build]
     if: always()
     runs-on: ubuntu-latest
+    env:
+      SCOPE: ${{ needs.scope.result }}
+      VALIDATE: ${{ needs.validate.result }}
+      BUILD: ${{ needs.build.result }}
     steps:
-      - name: Require correct event-specific checks
-        env:
-          VALIDATE_RESULT: ${{ needs.validate.result }}
-          BUILD_RESULT: ${{ needs.build.result }}
-          VERSION: ${{ needs.validate.outputs.version }}
+      - name: Require successful checks
         run: |
-          test "$VALIDATE_RESULT" = success
-          if [[ -n "$VERSION" ]]; then
-            test "$BUILD_RESULT" = success
+          if [[ "$SCOPE" == success ]]; then
+            test "$BUILD" = success
           else
-            test "$BUILD_RESULT" = skipped
+            test "$SCOPE" = skipped && test "$VALIDATE" = success
           fi

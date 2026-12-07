@@ -1,34 +1,15 @@
 name: FFmpeg Auto-Heal
-
 on:
   workflow_run:
-    workflows: [Validate]
+    workflows: [Build All, Build Release, Build Master, Validate]
     types: [completed]
-  workflow_call:
-    inputs:
-      yaml:
-        type: string
-        required: true
-      run_id:
-        type: string
-        required: true
-      attempt:
-        type: string
-        required: true
-      plan_attempt:
-        type: string
-        required: true
   workflow_dispatch:
     inputs:
-      run_id:
+      run:
+        description: Failed CI run to retry (leave empty to refresh open proposals)
         type: string
-        required: true
-      yaml:
-        type: string
-        required: true
-      attempt:
-        type: string
-        required: false
+  schedule:
+    - cron: '17,47 * * * *'
 
 permissions:
   contents: read
@@ -36,241 +17,342 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: autoheal-run-${{ inputs.yaml || 'pr' }}-${{ github.event.workflow_run.id || inputs.run_id }}-${{ github.event.workflow_run.run_attempt || inputs.attempt || 'latest' }}
+  group: autoheal
   cancel-in-progress: false
+  queue: max
 
 jobs:
-  triage:
-    if: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request') }}
+  collect:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.run != '') ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'failure' &&
+      (github.event.workflow_run.head_branch == 'main' ||
+      (github.event.workflow_run.name == 'Validate' && github.event.workflow_run.event == 'pull_request')) &&
+      github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     outputs:
-      repair_target: ${{ steps.analyze.outputs.repair_target }}
-      bot_pr: ${{ steps.analyze.outputs.bot_pr }}
-      bot_target: ${{ steps.analyze.outputs.bot_target }}
-      artifact: autoheal-triage-${{ inputs.yaml || steps.analyze.outputs.bot_target || 'pr' }}-a${{ github.run_attempt }}
+      count: ${{ steps.collect.outputs.count }}
+      base: ${{ steps.collect.outputs.base }}
+      download_key: ${{ steps.collect.outputs.download_key }}
+      download_prefix: ${{ steps.collect.outputs.download_prefix }}
+      seeds: ${{ steps.collect.outputs.seeds }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      artifact_name: repair-input-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-      - uses: ./.github/actions/setup-python
-      - name: Fetch failed run, native ABI plan, jobs and build logs
-        id: analyze
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
-          ATTEMPT: ${{ github.event.workflow_run.run_attempt || inputs.attempt }}
-          TARGET_YAML: ${{ inputs.yaml }}
-          PLAN_ATTEMPT: ${{ inputs.plan_attempt }}
-        shell: bash
-        run: |
-          args=(--run-id "$RUN_ID" --output autoheal-triage.json --github-output)
-          if [[ -n "$ATTEMPT" ]]; then args+=(--attempt "$ATTEMPT"); fi
-          if [[ -n "$TARGET_YAML" ]]; then args+=(--yaml "$TARGET_YAML"); fi
-          if [[ -n "$PLAN_ATTEMPT" ]]; then args+=(--plan-attempt "$PLAN_ATTEMPT"); fi
-          python -m ffbuild autoheal triage "${args[@]}"
-      - uses: actions/upload-artifact@v6
-        with:
-          name: autoheal-triage-${{ inputs.yaml || steps.analyze.outputs.bot_target || 'pr' }}-a${{ github.run_attempt }}
-          path: autoheal-triage.json
-          retention-days: 7
-
-  repair:
-    needs: triage
-    if: needs.triage.outputs.repair_target != ''
-    runs-on: windows-2022
-    outputs:
-      log_artifact: autoheal-repair-log-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
-      artifact: autoheal-proposal-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.workflow_sha }}
+          ref: main
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/setup-python
+      - name: Collect original native failures
+        id: collect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id || inputs.run }}
+        run: python scripts/repair.py "$RUNNER_TEMP/incidents" --run "$RUN"
+      - uses: actions/upload-artifact@v6
+        id: upload
+        if: steps.collect.outputs.count != '0'
+        with:
+          name: repair-input-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/incidents
+          retention-days: 30
+
+  repair:
+    needs: collect
+    if: needs.collect.outputs.count != '0'
+    runs-on: windows-2022
+    outputs:
+      candidate: ${{ steps.candidate.outputs.present }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      artifact_name: repair-candidate-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.collect.outputs.base }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-vcpkg
+        with:
+          arm: 'true'
       - uses: actions/download-artifact@v8
         with:
-          name: ${{ needs.triage.outputs.artifact }}
-      - uses: ./.github/actions/setup-vcpkg
-        id: config
-      - uses: ./.github/actions/prepare-repair
-        id: source
+          artifact-ids: ${{ needs.collect.outputs.artifact }}
+          path: ${{ runner.temp }}/incidents
+      - uses: actions/cache/restore@v5
         with:
-          target: ${{ needs.triage.outputs.repair_target }}
-          cache-dir: ${{ steps.config.outputs.cache_dir }}
-          downloads-dir: ${{ steps.config.outputs.downloads_dir }}
+          path: ${{ env.VCPKG_DOWNLOADS }}
+          key: ${{ needs.collect.outputs.download_key }}
+          restore-keys: ${{ needs.collect.outputs.download_prefix }}
+      - uses: actions/cache/restore@v5
+        if: fromJSON(needs.collect.outputs.seeds)[0] != null
+        with:
+          path: ${{ env.FFBUILD_CACHE_DIR }}
+          key: ${{ fromJSON(needs.collect.outputs.seeds)[0].binary_key }}
+          restore-keys: ${{ fromJSON(needs.collect.outputs.seeds)[0].binary_prefix }}
+      - uses: actions/cache/restore@v5
+        if: fromJSON(needs.collect.outputs.seeds)[1] != null
+        with:
+          path: ${{ env.FFBUILD_CACHE_DIR }}
+          key: ${{ fromJSON(needs.collect.outputs.seeds)[1].binary_key }}
+          restore-keys: ${{ fromJSON(needs.collect.outputs.seeds)[1].binary_prefix }}
+      - uses: actions/cache/restore@v5
+        if: fromJSON(needs.collect.outputs.seeds)[2] != null
+        with:
+          path: ${{ env.FFBUILD_CACHE_DIR }}
+          key: ${{ fromJSON(needs.collect.outputs.seeds)[2].binary_key }}
+          restore-keys: ${{ fromJSON(needs.collect.outputs.seeds)[2].binary_prefix }}
+      - uses: actions/cache/restore@v5
+        if: fromJSON(needs.collect.outputs.seeds)[3] != null
+        with:
+          path: ${{ env.FFBUILD_CACHE_DIR }}
+          key: ${{ fromJSON(needs.collect.outputs.seeds)[3].binary_key }}
+          restore-keys: ${{ fromJSON(needs.collect.outputs.seeds)[3].binary_prefix }}
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Install pinned Pi
-        shell: pwsh
-        run: |
-          npm install --prefix "$env:RUNNER_TEMP/ffbuild/pi" --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@1.0.0
-      - name: Investigate, repair and build with Pi
+      - name: Install Pi
+        run: npm install --global --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@1.0.0
+      - name: Repair in isolated native build environment
         env:
-          FFBUILD_REPAIR_TARGET: ${{ needs.triage.outputs.repair_target }}
-          FFBUILD_REPAIR_BASE: ${{ steps.source.outputs.base }}
-          FFBUILD_REPAIR_CONTEXT_SHA256: ${{ steps.source.outputs.context_sha256 }}
-          FFBUILD_REPAIR_CONTRACT_SHA256: ${{ steps.source.outputs.contract_sha256 }}
-          FFBUILD_PI_PACKAGE: ${{ runner.temp }}/ffbuild/pi/node_modules/@earendil-works/pi-coding-agent
-          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
           OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
-        shell: pwsh
         run: |
-          python -m ffbuild autoheal repair --triage autoheal-triage.json --yaml $env:FFBUILD_REPAIR_TARGET --output repair-output
+          $env:PI_CODING_AGENT_DIR = "$env:RUNNER_TEMP/pi"
+          $env:PI_CODING_AGENT_SESSION_DIR = "$env:RUNNER_TEMP/pi/sessions"
+          $context = "$env:RUNNER_TEMP/incidents/context.json"
+          $skill = Get-Content .agents/skills/ffmpeg-autoheal/SKILL.md -Raw
+          $prompt = "Read $context and all relevant failed logs. Repair the authorized recipes. Generate Ports with scripts/generate.py and build with the pinned vcpkg. Keep native build logs under $env:RUNNER_TEMP/repair-feedback. Write fix_report.md at repository root. Do not commit or push. Leave the final changes in the working tree."
+          pi --print --provider ffmpeg --model "$env:OPENAI_MODEL" --no-extensions --extension scripts/pi-provider.ts --no-approve --offline --no-context-files --no-skills --no-prompt-templates --tools read,write,edit,powershell --append-system-prompt "$skill" "$prompt"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Export exact candidate
+        id: candidate
+        env:
+          BASE: ${{ needs.collect.outputs.base }}
+        run: |
+          if ((git rev-parse HEAD) -ne $env:BASE) { throw 'Repair must not commit changes' }
+          $out = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/candidate"
+          git add -- ffmpeg patches
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --quiet
+          if ($LASTEXITCODE -ne 0) { throw 'Unexpected tracked changes outside the candidate' }
+          git diff --cached --binary --output="$($out.FullName)/repair.patch"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item fix_report.md "$out/report.md"
+          "present=$((Get-Item "$($out.FullName)/repair.patch").Length -gt 0)".ToLowerInvariant() >> $env:GITHUB_OUTPUT
+          if (Test-Path "$env:RUNNER_TEMP/repair-feedback") {
+            Copy-Item "$env:RUNNER_TEMP/repair-feedback" "$out/logs" -Recurse
+          }
       - uses: actions/upload-artifact@v6
-        if: always()
+        id: upload
         with:
-          name: autoheal-proposal-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
-          path: repair-output/
-          retention-days: 7
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v6
-        if: always()
-        with:
-          name: autoheal-repair-log-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
-          path: |
-            ${{ steps.config.outputs.repair_dir }}/pi/progress.log
-            ${{ steps.config.outputs.repair_dir }}/pi/build-logs/
-          retention-days: 7
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v6
-        if: always()
-        with:
-          name: native-abi-repair-proposal-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
-          path: ${{ steps.config.outputs.repair_dir }}/abi-evidence/
-          retention-days: 7
-          if-no-files-found: ignore
+          name: repair-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate
+          retention-days: 30
+          if-no-files-found: error
 
   audit:
-    needs: [triage, repair]
-    if: needs.repair.result == 'success' && needs.triage.outputs.repair_target != ''
+    needs: [collect, repair]
+    if: needs.repair.outputs.candidate == 'true'
     runs-on: ubuntu-latest
     outputs:
-      artifact: autoheal-audit-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
-      approved: ${{ steps.review.outputs.approved }}
-      attempt: ${{ github.run_attempt }}
-    permissions:
-      contents: read
-      actions: read
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.workflow_sha }}
-          fetch-depth: 0
+          ref: ${{ needs.collect.outputs.base }}
           persist-credentials: false
       - uses: ./.github/actions/setup-python
       - uses: actions/download-artifact@v8
         with:
-          name: ${{ needs.triage.outputs.artifact }}
+          artifact-ids: ${{ needs.collect.outputs.artifact }}
+          path: ${{ runner.temp }}/incidents
       - uses: actions/download-artifact@v8
         with:
-          name: ${{ needs.repair.outputs.artifact }}
-          path: repair-output
-      - uses: actions/download-artifact@v8
+          artifact-ids: ${{ needs.repair.outputs.artifact }}
+          path: ${{ runner.temp }}/candidate
+      - name: Verify candidate scope without execution
+        run: python scripts/repair.py "$RUNNER_TEMP/incidents" --candidate "$RUNNER_TEMP/candidate"
+      - uses: actions/setup-node@v6
         with:
-          name: ${{ needs.repair.outputs.log_artifact }}
-          path: repair-logs
-      - name: Check scope and independently audit the candidate
-        id: review
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install Pi
+        run: npm install --global --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@1.0.0
+      - name: Independent read-only review
         env:
-          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
-          OPENAI_AUDIT_MODEL: ${{ vars.OPENAI_AUDIT_MODEL }}
-          TARGET_YAML: ${{ needs.triage.outputs.repair_target }}
-        run: python -m ffbuild autoheal audit --triage autoheal-triage.json --yaml "$TARGET_YAML" --output repair-output --audit-output audit-output --logs repair-logs --github-output
+          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
+          OPENAI_MODEL: ${{ vars.OPENAI_AUDIT_MODEL || vars.OPENAI_MODEL }}
+        run: |
+          export PI_CODING_AGENT_DIR="$RUNNER_TEMP/pi"
+          export PI_CODING_AGENT_SESSION_DIR="$RUNNER_TEMP/pi/sessions"
+          mkdir -p "$RUNNER_TEMP/audit"
+          pi --print --provider ffmpeg --model "$OPENAI_MODEL" --no-extensions \
+            --extension scripts/pi-provider.ts --no-approve --offline --no-context-files \
+            --no-skills --no-prompt-templates --tools read \
+            --append-system-prompt "$(cat .agents/skills/ffmpeg-autoheal-audit/SKILL.md)" \
+            "Read the acceptance checklist in .agents/skills/ffmpeg-autoheal/SKILL.md as review criteria only. Read $RUNNER_TEMP/incidents/context.json, original logs, original-pr.patch when present, $RUNNER_TEMP/candidate/repair.patch, report.md and native feedback. Review the complete cumulative change against the trusted checkout. Return only JSON: decision (approve, reject, inconclusive), summary, findings, limitations." \
+            > "$RUNNER_TEMP/audit/verdict.json"
+          python scripts/audit.py "$RUNNER_TEMP/incidents" "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/audit"
       - uses: actions/upload-artifact@v6
+        id: upload
         if: always()
         with:
-          name: autoheal-audit-${{ needs.triage.outputs.repair_target }}-a${{ github.run_attempt }}
-          path: audit-output/
+          name: repair-audit-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/audit
           retention-days: 30
           if-no-files-found: ignore
 
   deliver:
-    needs: [triage, repair, audit]
-    if: needs.audit.result == 'success' && needs.audit.outputs.approved == 'true'
-    env:
-      FFBUILD_AUDIT_ATTEMPT: ${{ needs.audit.outputs.attempt }}
+    needs: [collect, repair, audit]
     runs-on: ubuntu-latest
-    concurrency:
-      group: autoheal-pr-state-${{ needs.triage.outputs.repair_target }}
-      cancel-in-progress: false
-      queue: max
-    permissions:
-      contents: read
-      actions: read
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.workflow_sha }}
-          fetch-depth: 0
+          ref: ${{ needs.collect.outputs.base }}
           persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          name: ${{ needs.triage.outputs.artifact }}
-      - uses: actions/download-artifact@v8
-        id: candidate
-        with:
-          name: ${{ needs.repair.outputs.artifact }}
-          path: repair-output
       - uses: ./.github/actions/setup-python
       - uses: actions/download-artifact@v8
-        id: audit
         with:
-          name: ${{ needs.audit.outputs.artifact }}
-          path: audit-output
-      - name: Require exact independent approval before write credentials
-        id: gate
-        env:
-          TARGET_YAML: ${{ needs.triage.outputs.repair_target }}
-        run: |
-          python -m ffbuild autoheal audit-gate --triage autoheal-triage.json --yaml "$TARGET_YAML" --output repair-output --audit-output audit-output --github-output
+          artifact-ids: ${{ needs.collect.outputs.artifact }}
+          path: ${{ runner.temp }}/incidents
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.repair.outputs.artifact }}
+          path: ${{ runner.temp }}/candidate
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.audit.outputs.artifact }}
+          path: ${{ runner.temp }}/audit
+      - name: Check exact audit and scope
+        run: python scripts/audit.py "$RUNNER_TEMP/incidents" "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/audit" --verify
       - uses: actions/create-github-app-token@v3
-        if: ${{ steps.gate.outputs.approved == 'true' }}
         id: bot
         with:
           client-id: ${{ secrets.CI_BOT_CLIENT_ID }}
           private-key: ${{ secrets.CI_BOT_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
-      - name: Deliver audited patch to PR
-        if: ${{ steps.gate.outputs.approved == 'true' }}
+      - name: Submit reviewed candidate to full PR CI
+        id: delivery
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
-          TARGET_YAML: ${{ needs.triage.outputs.repair_target }}
+          INPUT_ARTIFACT: ${{ needs.collect.outputs.artifact_name }}
+          CANDIDATE_ARTIFACT: ${{ needs.repair.outputs.artifact_name }}
+          GIT_AUTHOR_NAME: ffmpeg-dev[bot]
+          GIT_AUTHOR_EMAIL: 295689149+ffmpeg-dev[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: ffmpeg-dev[bot]
+          GIT_COMMITTER_EMAIL: 295689149+ffmpeg-dev[bot]@users.noreply.github.com
         run: |
-          python -m ffbuild autoheal deliver \
-            --triage autoheal-triage.json --yaml "$TARGET_YAML" \
-            --output repair-output --audit-output audit-output
+          python scripts/audit.py "$RUNNER_TEMP/incidents" "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/audit" --deliver
+          if [[ -f "$RUNNER_TEMP/audit/delivery.json" ]]; then
+            echo 'delivered=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Upload reviewed delivery
+        uses: actions/upload-artifact@v6
+        if: steps.delivery.outputs.delivered == 'true'
+        with:
+          name: repair-delivery-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/audit/pr.md
+            ${{ runner.temp }}/audit/delivery.json
+            ${{ runner.temp }}/audit/approval.json
+            ${{ runner.temp }}/audit/verdict.json
+          retention-days: 30
+          if-no-files-found: error
 
   merge:
-    needs: triage
-    if: needs.triage.outputs.bot_pr != ''
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.name == 'Validate' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
-    concurrency:
-      group: autoheal-pr-state-${{ needs.triage.outputs.bot_target }}
-      cancel-in-progress: false
-      queue: max
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.workflow_sha }}
+          ref: main
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: ./.github/actions/setup-python
+      - name: Check exact accepted PR and independent audit
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: python scripts/pr.py --accepted-run "$RUN" --review-dir "$RUNNER_TEMP/review"
+      - uses: actions/setup-node@v6
+        if: steps.gate.outputs.renew == 'true'
         with:
-          name: ${{ needs.triage.outputs.artifact }}
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install Pi for renewed review
+        if: steps.gate.outputs.renew == 'true'
+        run: npm install --global --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@1.0.0
+      - name: Renew independent audit of changed effective recipe
+        if: steps.gate.outputs.renew == 'true'
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
+          OPENAI_MODEL: ${{ vars.OPENAI_AUDIT_MODEL || vars.OPENAI_MODEL }}
+        run: |
+          export PI_CODING_AGENT_DIR="$RUNNER_TEMP/pi"
+          export PI_CODING_AGENT_SESSION_DIR="$RUNNER_TEMP/pi/sessions"
+          pi --print --provider ffmpeg --model "$OPENAI_MODEL" --no-extensions \
+            --extension scripts/pi-provider.ts --no-approve --offline --no-context-files \
+            --no-skills --no-prompt-templates --tools read \
+            --append-system-prompt "$(cat .agents/skills/ffmpeg-autoheal-audit/SKILL.md)" \
+            "Read the shared acceptance checklist in .agents/skills/ffmpeg-autoheal/SKILL.md. Read $RUNNER_TEMP/review/current.json, current.patch, generated Port, original evidence, candidate and delivery records. Review the entire cumulative repair against the current trusted main checkout, the changed effective recipe and the exact successful PR CI. Prior native feedback pertains to the old recipe. Return only the independent JSON verdict." \
+            > "$RUNNER_TEMP/review/verdict.json"
+          python scripts/audit.py --review-verdict "$RUNNER_TEMP/review/verdict.json" > "$RUNNER_TEMP/review/pr.md"
+      - uses: actions/upload-artifact@v6
+        if: always() && steps.gate.outputs.renew == 'true'
+        with:
+          name: repair-renewal-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/review/current.json
+            ${{ runner.temp }}/review/verdict.json
+            ${{ runner.temp }}/review/pr.md
+          retention-days: 30
+          if-no-files-found: error
+      - uses: actions/create-github-app-token@v3
+        if: steps.gate.outputs.number != ''
+        id: bot
+        with:
+          client-id: ${{ secrets.CI_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.CI_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Merge the validated head
+        if: steps.gate.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          PR: ${{ steps.gate.outputs.number }}
+          HEAD: ${{ steps.gate.outputs.head }}
+          BASE: ${{ steps.gate.outputs.base }}
+          RENEW: ${{ steps.gate.outputs.renew }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$BASE"
+          if [[ "$RENEW" == true ]]; then
+            printf '\n\nRenewed for commit %s: https://github.com/%s/actions/runs/%s/attempts/%s\n' "$HEAD" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$RUNNER_TEMP/review/pr.md"
+            gh pr comment "$PR" --body-file "$RUNNER_TEMP/review/pr.md"
+          fi
+          gh pr merge "$PR" --rebase --match-head-commit "$HEAD"
+
+
+  refresh:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run == ''))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
       - uses: ./.github/actions/setup-python
       - uses: actions/create-github-app-token@v3
         id: bot
@@ -278,9 +360,12 @@ jobs:
           client-id: ${{ secrets.CI_BOT_CLIENT_ID }}
           private-key: ${{ secrets.CI_BOT_PRIVATE_KEY }}
           permission-contents: write
-          permission-pull-requests: write
-      - name: Merge the exact PR after full CI passes
+          permission-pull-requests: read
+      - name: Refresh unchanged reviewed proposals
         env:
-          GH_TOKEN: ${{ github.token }}
-          FFBUILD_MERGE_TOKEN: ${{ steps.bot.outputs.token }}
-        run: python -m ffbuild autoheal merge --triage autoheal-triage.json
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          GIT_AUTHOR_NAME: ffmpeg-dev[bot]
+          GIT_AUTHOR_EMAIL: 295689149+ffmpeg-dev[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: ffmpeg-dev[bot]
+          GIT_COMMITTER_EMAIL: 295689149+ffmpeg-dev[bot]@users.noreply.github.com
+        run: python scripts/pr.py --refresh

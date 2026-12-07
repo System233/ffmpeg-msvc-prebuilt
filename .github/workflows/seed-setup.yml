@@ -1,64 +1,94 @@
 name: Seed Setup
-
 on:
   workflow_call:
-    outputs:
-      attempt:
-        value: ${{ jobs.plan.outputs.attempt }}
-      download_key:
-        value: ${{ jobs.download.outputs.download_key }}
-
+    inputs:
+      seeds:
+        type: string
+        required: true
 permissions:
   contents: read
-  actions: read
 
 jobs:
-  plan:
-    runs-on: windows-2022
-    outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
-      attempt: ${{ steps.plan.outputs.attempt }}
-      download_key: ${{ steps.plan.outputs.download_key }}
-      download_prefix: ${{ steps.plan.outputs.download_prefix }}
-    steps:
-      - uses: actions/checkout@v6
-      - uses: ./.github/actions/seed-plan
-        id: plan
-
   download:
-    needs: plan
-    outputs:
-      download_key: ${{ steps.download.outputs.download_key }}
     runs-on: windows-2022
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@v6
-      - uses: ./.github/actions/seed-download
-        id: download
         with:
-          download_key: ${{ needs.plan.outputs.download_key }}
-          download_prefix: ${{ needs.plan.outputs.download_prefix }}
-          plan_artifact: ffbuild-seed-plan-global-a${{ needs.plan.outputs.attempt }}
+          persist-credentials: false
+      - uses: actions/cache/restore@v5
+        id: cache
+        with:
+          path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
+          key: ${{ fromJSON(inputs.seeds)[0].download_key }}
+          lookup-only: true
+      - uses: ./.github/actions/setup-vcpkg
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          arm: 'true'
+      - uses: actions/cache/restore@v5
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
+          key: ${{ fromJSON(inputs.seeds)[0].download_key }}
+          restore-keys: ${{ fromJSON(inputs.seeds)[0].download_prefix }}
+      - name: Download shared dependency sources
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: python scripts/dependencies.py --prepare --only-downloads
+      - uses: actions/cache/save@v5
+        if: steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
+          key: ${{ fromJSON(inputs.seeds)[0].download_key }}
 
   prepare:
-    needs: [plan, download]
+    needs: download
+    if: ${{ !cancelled() }}
+    runs-on: windows-2022
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    runs-on: windows-2022
-    permissions:
-      contents: read
+        include: ${{ fromJSON(inputs.seeds) }}
     steps:
       - uses: actions/checkout@v6
-      - uses: ./.github/actions/seed-prepare
         with:
-          scope: global
-          triplet: ${{ matrix.triplet }}
-          seed_abi: ${{ matrix.abi }}
-          seed_key: ${{ matrix.seed_key }}
-          seed_prefix: ${{ matrix.prefix }}
-          plan_attempt: ${{ needs.plan.outputs.attempt }}
-          download_key: ${{ needs.download.outputs.download_key }}
-          plan_artifact: ffbuild-seed-plan-global-a${{ needs.plan.outputs.attempt }}
+          persist-credentials: false
+      - uses: actions/cache/restore@v5
+        id: cache
+        with:
+          path: ${{ runner.temp }}/ffbuild/vcpkg-cache
+          key: ${{ matrix.binary_key }}
+          lookup-only: true
+      - uses: ./.github/actions/setup-vcpkg
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          arm: ${{ matrix.triplet == 'arm-windows' }}
+      - uses: actions/cache/restore@v5
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/ffbuild/vcpkg/downloads
+          key: ${{ matrix.download_key }}
+          restore-keys: ${{ matrix.download_prefix }}
+      - uses: actions/cache/restore@v5
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/ffbuild/vcpkg-cache
+          key: ${{ matrix.binary_key }}
+          restore-keys: ${{ matrix.binary_prefix }}
+      - name: Build missing dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          TRIPLET: ${{ matrix.triplet }}
+        run: python scripts/dependencies.py --prepare --triplet "$env:TRIPLET"
+      - uses: actions/cache/save@v5
+        if: steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/ffbuild/vcpkg-cache
+          key: ${{ matrix.binary_key }}
+      - uses: actions/upload-artifact@v6
+        if: failure()
+        with:
+          name: build-logs-seed-${{ matrix.triplet }}
+          path: ${{ runner.temp }}/ffbuild/vcpkg/buildtrees/**/*.log
+          if-no-files-found: ignore

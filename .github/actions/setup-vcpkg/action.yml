@@ -1,25 +1,9 @@
 name: Set up native vcpkg environment
 description: Export the declared build configuration and shared runner cache paths
 inputs:
-  bootstrap:
-    description: Bootstrap the toolchain after configuration
-    default: 'true'
-outputs:
-  vcpkg_tag:
-    description: Configured vcpkg version
-    value: ${{ steps.config.outputs.vcpkg_tag }}
-  vcpkg_root:
-    description: vcpkg installation directory
-    value: ${{ steps.config.outputs.vcpkg_root }}
-  cache_dir:
-    description: Native binary cache directory
-    value: ${{ steps.config.outputs.cache_dir }}
-  downloads_dir:
-    description: Source download cache directory
-    value: ${{ steps.config.outputs.downloads_dir }}
-  repair_dir:
-    description: Native repair working directory
-    value: ${{ steps.config.outputs.repair_dir }}
+  arm:
+    description: Apply the pinned ARM32 Windows SDK workaround
+    default: 'false'
 runs:
   using: composite
   steps:
@@ -27,9 +11,64 @@ runs:
     - name: Configure native CI environment
       id: config
       shell: pwsh
-      run: python -m ffbuild.ci configure
-    - uses: ./.github/actions/vcpkg-bootstrap
-      if: inputs.bootstrap == 'true'
+      run: |
+        Get-Content .github/ci.env | Where-Object { $_ -match '^[A-Z][A-Z0-9_]*=' } | ForEach-Object {
+          $name, $value = $_ -split '=', 2
+          if (-not [Environment]::GetEnvironmentVariable($name)) {
+            [Environment]::SetEnvironmentVariable($name, $value)
+          }
+          "$name=$([Environment]::GetEnvironmentVariable($name))" >> $env:GITHUB_ENV
+        }
+        $root = "$env:RUNNER_TEMP/ffbuild/vcpkg"
+        $cache = "$env:RUNNER_TEMP/ffbuild/vcpkg-cache"
+        "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+        "VCPKG_DOWNLOADS=$root/downloads" >> $env:GITHUB_ENV
+        "FFBUILD_CACHE_DIR=$cache" >> $env:GITHUB_ENV
+        "VCPKG_BINARY_SOURCES=clear;files,$cache,readwrite" >> $env:GITHUB_ENV
+        New-Item -ItemType Directory -Force -Path $cache | Out-Null
+        "vcpkg_tag=$env:VCPKG_TAG" >> $env:GITHUB_OUTPUT
+        "vcpkg_root=$root" >> $env:GITHUB_OUTPUT
+    - name: Restore vcpkg root cache
+      id: vcpkg-root-restore
+      uses: actions/cache/restore@v5
       with:
-        tag: ${{ steps.config.outputs.vcpkg_tag }}
-        vcpkg-root: ${{ steps.config.outputs.vcpkg_root }}
+        path: ${{ steps.config.outputs.vcpkg_root }}
+        key: ${{ format('vcpkg-root-{0}', steps.config.outputs.vcpkg_tag) }}
+
+    - name: Install pinned vcpkg
+      if: steps.vcpkg-root-restore.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: |
+        git clone --branch "$env:VCPKG_TAG" --depth 1 https://github.com/microsoft/vcpkg.git "$env:VCPKG_ROOT"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & "$env:VCPKG_ROOT/bootstrap-vcpkg.bat"
+    - name: Save vcpkg root cache
+      if: steps.vcpkg-root-restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      continue-on-error: true
+      with:
+        path: ${{ steps.config.outputs.vcpkg_root }}
+        key: ${{ format('vcpkg-root-{0}', steps.config.outputs.vcpkg_tag) }}
+
+    - name: Prepare downloads directory
+      shell: pwsh
+      run: New-Item -ItemType Directory -Force -Path $env:VCPKG_DOWNLOADS | Out-Null
+
+    - name: Pin ARM Windows SDK
+      if: inputs.arm == 'true'
+      shell: pwsh
+      run: |
+        $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+        $patched = $false
+        & $vswhere -all -legacy -property installationPath | ForEach-Object {
+          $file = Join-Path $_ 'VC/Auxiliary/Build/vcvarsall.bat'
+          if (Test-Path $file) {
+            $old = Get-Content $file -Raw
+            $new = $old -replace '(?im)(set\s+__VCVARSALL_WINSDK\s*=)\S*', ('${1}' + $env:ARM_WINDOWS_SDK)
+            if ($old -match '(?im)set\s+__VCVARSALL_WINSDK\s*=') {
+              if ($new -ne $old) { [IO.File]::WriteAllText($file, $new) }
+              $patched = $true
+            }
+          }
+        }
+        if (-not $patched) { throw 'ARM SDK assignment not found in vcvarsall.bat' }

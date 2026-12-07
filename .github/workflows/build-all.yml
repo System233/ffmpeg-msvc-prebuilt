@@ -1,5 +1,4 @@
 name: Build All
-
 on:
   push:
     branches: [main]
@@ -9,58 +8,16 @@ on:
         description: 'Concurrent version pipelines (0 = unlimited)'
         type: number
         default: 0
-
 permissions:
   contents: read
   actions: read
   pull-requests: read
-
 jobs:
-  validate:
-    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch')
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: ./.github/actions/setup-python
-      - run: python -m unittest discover -s tests
-
-  scan:
-    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch')
-    runs-on: ubuntu-latest
-    outputs:
-      versions: ${{ steps.scan.outputs.versions }}
-      parallel: ${{ steps.scan.outputs.parallel }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: ./.github/actions/setup-python
-      - run: python -m ffbuild validate
-      - id: scan
-        run: python -m ffbuild.release_trigger maintained --github-output
-
-  seed-setup:
-    needs: [scan, validate]
-    if: needs.scan.outputs.versions != '[]'
-    uses: ./.github/workflows/seed-setup.yml
-
   build:
-    needs: [scan, seed-setup]
-    if: needs.scan.outputs.versions != '[]'
-    strategy:
-      fail-fast: false
-      max-parallel: ${{ fromJSON(needs.scan.outputs.parallel) }}
-      matrix:
-        version: ${{ fromJSON(needs.scan.outputs.versions) }}
+    if: github.event_name == 'push' || github.ref_type == 'branch'
     uses: ./.github/workflows/build-release.yml
     with:
-      yaml: ${{ matrix.version }}
-      shared_seed_attempt: ${{ needs.seed-setup.outputs.attempt }}
-      shared_download_key: ${{ needs.seed-setup.outputs.download_key }}
       dry_run: ${{ github.ref != 'refs/heads/main' }}
-      skip_publish: ${{ github.ref != 'refs/heads/main' }}
+      parallel: ${{ inputs.parallel || 0 }}
+      force: ${{ github.ref != 'refs/heads/main' }}
     secrets: inherit
