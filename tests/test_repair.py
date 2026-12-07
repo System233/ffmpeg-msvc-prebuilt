@@ -119,12 +119,12 @@ class RepairTests(unittest.TestCase):
         def response(args, **kwargs):
             if "--paginate" in args:
                 return json.dumps([{"jobs": jobs}])
-            if args[:2] == ["gh", "api"] and args[2].endswith("/logs"):
-                job = int(args[2].split("/")[-2])
-                self.assertEqual(args, ["gh", "api", f"repos/{REPOSITORY}/actions/jobs/{job}/logs"])
+            if args[:3] == ["gh", "api", "--allow-escape-sequences"] and args[3].endswith("/logs"):
+                job = int(args[3].split("/")[-2])
+                self.assertEqual(args, ["gh", "api", "--allow-escape-sequences", f"repos/{REPOSITORY}/actions/jobs/{job}/logs"])
                 self.assertEqual(kwargs["encoding"], "utf-8-sig")
                 logs.append(job)
-                return "error: building " + ("zlib" if job == 3 else "ffmpeg") + ":x64-windows failed with: BUILD_FAILED\n"
+                return "\x1b[31merror: building " + ("zlib" if job == 3 else "ffmpeg") + ":x64-windows failed with: BUILD_FAILED\x1b[0m\n"
             raise AssertionError(args)
         def download(args, **kwargs):
             folder = Path(args[args.index("--dir") + 1])
@@ -148,7 +148,9 @@ class RepairTests(unittest.TestCase):
             self.assertEqual(result["base"], main)
             self.assertEqual(result, json.loads((Path(tmp) / "context.json").read_text()))
             for incident in result["incidents"]:
-                self.assertTrue((Path(tmp) / incident["folder"] / "job.log").is_file())
+                log = (Path(tmp) / incident["folder"] / "job.log").read_text()
+                self.assertNotIn("\x1b", log)
+                self.assertIn("building ffmpeg", log)
             pending.return_value = {"number": 7}
             self.assertEqual(repair.collect(Path(tmp) / "duplicate", 100)["incidents"], [])
             pending.assert_called_with(REPOSITORY, PIN)
@@ -199,7 +201,7 @@ class RepairTests(unittest.TestCase):
                             return real_output(args, **kwargs)
                         if "--paginate" in args:
                             return json.dumps([{"jobs": jobs}])
-                        self.assertEqual(args, ["gh", "api", f"repos/{REPOSITORY}/actions/jobs/1/logs"])
+                        self.assertEqual(args, ["gh", "api", "--allow-escape-sequences", f"repos/{REPOSITORY}/actions/jobs/1/logs"])
                         return "error: building ffmpeg:x64-windows failed with: BUILD_FAILED\n"
 
                     def download(args, **kwargs):
