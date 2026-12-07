@@ -1,0 +1,578 @@
+"""Exercise upstream adaptation with disposable Git repositories and mocked GitHub."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import repair
+import audit
+from pr import accepted, audit_reference, diff_hash, merged_master_pin, proposal_version, recipe_identity, refresh_head, reviewed_delivery
+
+REPOSITORY = "example/ffmpeg"
+PIN = {"version": "9.2-dev-1", "ref": "a" * 40, "sha512": "b" * 128}
+MASTER_SOURCE = {"repository": "ffmpeg/ffmpeg", "ref": PIN["ref"], "sha512": PIN["sha512"]}
+STABLE_SOURCE = {"repository": "ffmpeg/ffmpeg", "ref": "n9.1.1", "sha512": "c" * 128}
+REPORT = "## Root cause\nFixture diagnostic\n\n## Changes\nFixture patch\n\n## Validation\nFixture build"
+
+
+def init_repo(repo):
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    return git
+
+
+def recipes(repo, git):
+    (repo / "ffmpeg").mkdir()
+    (repo / "ffmpeg/base.yaml").write_text("build:\n  base_options: --enable-pic\n  debug:\n    options: --disable-optimizations\nfeatures:\n  codec:\n    depends: [zlib]\n    flag: --enable-codec\n")
+    (repo / "ffmpeg/9.1.yaml").write_text("extends: base\npatches: []\n")
+    (repo / "ffmpeg/master.yaml").write_text(
+        'extends: base\nsource:\n  repo: ffmpeg/ffmpeg\n  ref: "${FFMPEG_REF}"\n  head_ref: master\npatches: []\n')
+    (repo / "patches/9.x").mkdir(parents=True)
+    (repo / "patches/9.x/existing.patch").write_text("existing patch fixture")
+    (repo / "README.md").write_text("base\n")
+    (repo / "scripts/cmake").mkdir(parents=True)
+    (repo / "scripts/cmake/usage.in").write_text("fixture")
+    (repo / "scripts/cmake/ffmpeg-portfile.cmake").write_text("# fixture")
+    root = Path(__file__).resolve().parents[1]
+    shutil.copytree(root / "triplets", repo / "triplets")
+    (repo / ".github").mkdir()
+    shutil.copyfile(root / ".github/ci.env", repo / ".github/ci.env")
+    (repo / "vcpkg-configuration.json").write_text("{}")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    return git("rev-parse", "HEAD")
+
+
+def stable_recipe(repo):
+    path = repo / "ffmpeg/9.1.1.yaml"
+    path.write_text('extends: "9.1"\npatches: []\nsource:\n  repo: ffmpeg/ffmpeg\n'
+                    '  ref: "n${VERSION}"\n  sha512: ' + STABLE_SOURCE["sha512"] + "\n")
+    return path
+
+
+def proposal(pr_head, main, version="9.1.1"):
+    branch = "auto/repair-101" if version == "master" else f"auto/ffmpeg-{version}"
+    return {"number": 7, "state": "open", "draft": False, "user": {"login": "ffmpeg-dev[bot]"},
+            "base": {"ref": "main", "sha": main},
+            "head": {"repo": {"full_name": REPOSITORY}, "sha": pr_head, "ref": branch},
+            "labels": [{"name": "version:" + version}],
+            "body": "Original report" + ("\n\nMaster-Pin: " + json.dumps(PIN) if version == "master" else "")}
+
+
+def export_patch(repo, git, candidate, base):
+    git("add", ".")
+    (candidate / "repair.patch").write_bytes(subprocess.check_output(
+        ["git", "diff", "--cached", "--binary"], cwd=repo))
+    git("reset", "--hard", base)
+
+
+class RepairTests(unittest.TestCase):
+    def test_main_collection_only_repairs_master_and_collects_all_eligible_targets(self):
+        main = "d" * 40
+        run = {"id": 100, "run_attempt": 2, "name": "Build All", "conclusion": "failure",
+               "head_branch": "main", "head_sha": main, "head_repository": {"full_name": REPOSITORY}}
+        slots = ["x64-windows-shared-lgpl", "arm64-windows-static-gpl", "x86-windows-shared-gpl",
+                 "arm-windows-shared-lgpl"]
+        jobs = [{"id": i, "name": f"build / build-{version} / build-{slot}", "conclusion": "failure",
+                 "steps": [{"name": "Build FFmpeg", "conclusion": "failure"}]}
+                for i, (version, slot) in enumerate(zip(("master", "master", "master", "9.1"), slots), 1)]
+        jobs.append({"id": 5, "name": "build / build-master / build-arm-windows-static-gpl",
+                     "conclusion": "failure", "steps": [{"name": "Test and package SDK", "conclusion": "failure"}]})
+        logs = []
+        def response(args, **kwargs):
+            if "--paginate" in args:
+                return json.dumps([{"jobs": jobs}])
+            if "--job" in args:
+                job = int(args[args.index("--job") + 1])
+                logs.append(job)
+                return "error: building " + ("zlib" if job == 3 else "ffmpeg") + ":x64-windows failed with: BUILD_FAILED\n"
+            raise AssertionError(args)
+        def download(args, **kwargs):
+            folder = Path(args[args.index("--dir") + 1])
+            slot = folder.name
+            (folder / "target.json").write_text(json.dumps({"slot": slot, "triplet": slot.split("-")[0] + "-windows"}))
+            (folder / "source.json").write_text(json.dumps(MASTER_SOURCE))
+            (folder / "pin.json").write_text(json.dumps(PIN))
+            (folder / "build.log").write_text("compiler diagnostic fixture")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"GITHUB_REPOSITORY": REPOSITORY}), \
+             patch.object(repair, "git", return_value=main), patch.object(repair, "api", return_value=run), \
+             patch.object(repair.subprocess, "check_output", side_effect=response), \
+             patch.object(repair.subprocess, "run", side_effect=download) as fetch, \
+             patch.object(repair, "existing_master_proposal", return_value=None) as pending:
+            result = repair.collect(Path(tmp), 100)
+            self.assertEqual(result["version"], "master")
+            self.assertEqual(result["pin"], PIN)
+            self.assertEqual(result["source"], MASTER_SOURCE)
+            self.assertEqual([i["slot"] for i in result["incidents"]], slots[:2])
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(logs, [1, 2, 3])
+            self.assertEqual(result["base"], main)
+            self.assertEqual(result, json.loads((Path(tmp) / "context.json").read_text()))
+            for incident in result["incidents"]:
+                self.assertTrue((Path(tmp) / incident["folder"] / "job.log").is_file())
+            pending.return_value = {"number": 7}
+            self.assertEqual(repair.collect(Path(tmp) / "duplicate", 100)["incidents"], [])
+            pending.assert_called_with(REPOSITORY, PIN)
+
+    def test_only_native_build_failure_is_eligible(self):
+        job = {"name": "build / build-9.1 / build-x64-windows-shared-lgpl",
+               "conclusion": "failure", "steps": [{"name": "Build FFmpeg", "conclusion": "failure"}]}
+        self.assertEqual([(v, s) for _, v, s in repair.failed_jobs([job])],
+                         [("9.1", "x64-windows-shared-lgpl")])
+        job["steps"][0]["name"] = "Test and package SDK"
+        self.assertEqual(list(repair.failed_jobs([job])), [])
+
+    def test_stable_pr_collection_requires_a_new_recipe_and_current_bot_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            git = init_repo(repo)
+            main = recipes(repo, git)
+            git("switch", "-c", "auto/ffmpeg-9.1.1")
+            stable_recipe(repo)
+            git("add", ".")
+            git("commit", "-qm", "new version")
+            head = git("rev-parse", "HEAD")
+            pr = proposal(head, main)
+            run = {"id": 101, "run_attempt": 1, "name": "Validate", "event": "pull_request",
+                   "conclusion": "failure", "head_branch": "auto/ffmpeg-9.1.1",
+                   "head_sha": head, "head_repository": {"full_name": REPOSITORY},
+                   "pull_requests": [{"number": 7, "head": {"sha": head}, "base": {"sha": main}}]}
+            git("switch", "--detach", main)
+            original_cwd = Path.cwd()
+            os.chdir(repo)
+            try:
+                def fetch(*args):
+                    if args[0] == "fetch":
+                        return ""
+                    if args == ("rev-parse", "FETCH_HEAD"):
+                        return head
+                    return git(*args)
+                with patch.object(repair, "git", side_effect=fetch), patch.object(repair, "api", return_value=pr):
+                    self.assertEqual(repair.proposal_context(run, REPOSITORY, main)["version"], "9.1.1")
+                    slot = "x64-windows-shared-lgpl"
+                    jobs = [{"id": 1, "name": f"build / build-9.1.1 / build-{slot}",
+                             "conclusion": "failure", "steps": [{"name": "Build FFmpeg", "conclusion": "failure"}]}]
+                    real_output, real_run = subprocess.check_output, subprocess.run
+
+                    def output(args, **kwargs):
+                        if args[0] != "gh":
+                            return real_output(args, **kwargs)
+                        if "--paginate" in args:
+                            return json.dumps([{"jobs": jobs}])
+                        return "error: building ffmpeg:x64-windows failed with: BUILD_FAILED\n"
+
+                    def download(args, **kwargs):
+                        if args[0] != "gh":
+                            return real_run(args, **kwargs)
+                        folder = Path(args[args.index("--dir") + 1])
+                        (folder / "target.json").write_text(json.dumps({"slot": slot, "triplet": "x64-windows"}))
+                        (folder / "source.json").write_text(json.dumps(STABLE_SOURCE))
+                        return subprocess.CompletedProcess(args, 0)
+
+                    with patch.object(repair, "ROOT", repo), patch.dict(os.environ, {"GITHUB_REPOSITORY": REPOSITORY}), \
+                         patch.object(repair, "api", side_effect=[run, pr]), \
+                         patch.object(subprocess, "check_output", side_effect=output), \
+                         patch.object(subprocess, "run", side_effect=download):
+                        result = repair.collect(root / "incidents", 101)
+                    self.assertEqual(result["source"], STABLE_SOURCE)
+                    self.assertEqual(result["base"], head)
+                    self.assertEqual(result["version"], "9.1.1")
+                    self.assertEqual([item["slot"] for item in result["incidents"]], [slot])
+                    self.assertTrue((root / "incidents/original-pr.patch").is_file())
+                    pr["user"]["login"] = "ordinary-user"
+                    self.assertIsNone(repair.proposal_context(run, REPOSITORY, main))
+                    pr["user"]["login"] = "ffmpeg-dev[bot]"
+                    pr["labels"].append({"name": "version:master"})
+                    self.assertIsNone(repair.proposal_context(run, REPOSITORY, main))
+                    pr["labels"].pop()
+                git("switch", "--detach", main)
+                (repo / "ffmpeg/9.1.yaml").write_text("extends: base\npatches: [9.x/existing.patch]\n")
+                git("add", ".")
+                git("commit", "-qm", "historical recipe edit")
+                old = git("rev-parse", "HEAD")
+                with self.assertRaisesRegex(ValueError, "Unauthorized"):
+                    proposal_version(main, old, "9.1")
+                git("switch", "--detach", main)
+                head = old
+                pr = proposal(head, main, "9.1")
+                run["head_sha"] = head
+                run["pull_requests"][0]["head"]["sha"] = head
+                with patch.object(repair, "git", side_effect=fetch), patch.object(repair, "api", return_value=pr):
+                    self.assertIsNone(repair.proposal_context(run, REPOSITORY, main))
+            finally:
+                os.chdir(original_cwd)
+
+    def test_version_discovery_recovers_orphan_branch_without_duplicate_pr(self):
+        import versions
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            git = init_repo(repo)
+            main = recipes(repo, git)
+            remote = root / "remote.git"
+            git("init", "--bare", str(remote))
+            git("remote", "add", "origin", str(remote))
+            git("push", "origin", "main")
+            branch = "auto/ffmpeg-9.1.1"
+            created = []
+            commands = []
+            real_run = subprocess.run
+            def run(args, **kwargs):
+                commands.append(tuple(args))
+                if args[:3] == ["gh", "pr", "list"]:
+                    return subprocess.CompletedProcess(args, 0, stdout=json.dumps(created))
+                if args[:3] == ["gh", "pr", "create"]:
+                    if not created and sum(c[:3] == ("gh", "pr", "create") for c in commands) == 1:
+                        raise subprocess.CalledProcessError(1, args)
+                    created.append({"number": 7, "state": "OPEN", "url": "https://github.com/example/ffmpeg/pull/7"})
+                    return subprocess.CompletedProcess(args, 0)
+                if args[0] == "gh":
+                    return subprocess.CompletedProcess(args, 0)
+                return real_run(args, **kwargs)
+            def git_call(*args, **kwargs):
+                if args[:3] == ("ls-remote", "--exit-code", "--tags"):
+                    return "upstream tag fixture"
+                return git(*args)
+            docs = {"9.1.1": {"extends": "9.1", "source": {"repo": "ffmpeg/ffmpeg",
+                     "ref": "n${VERSION}", "sha512": STABLE_SOURCE["sha512"]}}}
+            previous = Path.cwd()
+            os.chdir(repo)
+            try:
+                with patch.object(versions, "ROOT", repo), patch.object(versions, "git", side_effect=git_call), \
+                     patch.object(versions, "versions", return_value=["9.1"]), \
+                     patch.object(versions, "proposal", return_value=docs), \
+                     patch.object(subprocess, "run", side_effect=run):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        versions.apply("9.1.1", STABLE_SOURCE["sha512"], root)
+                    orphan = git("ls-remote", "origin", branch).split()[0]
+                    self.assertFalse(created)
+                    self.assertEqual(git("rev-parse", "HEAD"), main)
+                    git("branch", "-D", branch)
+                    versions.apply("9.1.1", STABLE_SOURCE["sha512"], root)
+                    self.assertEqual(len(created), 1)
+                    self.assertEqual(git("rev-parse", "main"), main)
+                    self.assertIn(f"--force-with-lease=refs/heads/{branch}:{orphan}",
+                                  [x for c in commands for x in c])
+                    before = len(commands)
+                    versions.apply("9.1.1", STABLE_SOURCE["sha512"], root)
+                    self.assertEqual(len(created), 1)
+                    self.assertFalse(any(c[:2] == ("git", "push") for c in commands[before:]))
+            finally:
+                os.chdir(previous)
+
+    def test_merge_requires_exact_current_bot_pr_and_successful_gate(self):
+        main, head = "a" * 40, "b" * 40
+        run = {"name": "Validate", "event": "pull_request", "conclusion": "success",
+               "pull_requests": [{"number": 7, "head": {"sha": head}, "base": {"sha": main}}]}
+        pr = proposal(head, main)
+        jobs = [{"name": "all-checks-passed", "conclusion": "success"}]
+        self.assertTrue(accepted(run, pr, jobs, REPOSITORY, main))
+        self.assertFalse(accepted(run, pr, [], REPOSITORY, main))
+        self.assertFalse(accepted(run, pr, jobs, REPOSITORY, "c" * 40))
+        pr["head"]["sha"] = "d" * 40
+        self.assertFalse(accepted(run, pr, jobs, REPOSITORY, main))
+
+    def test_merged_master_repair_reuses_original_source(self):
+        commit = "c" * 40
+        pr = {**proposal("d" * 40, "e" * 40, "master"),
+              "merged_at": "2026-12-07", "merge_commit_sha": commit}
+        self.assertEqual(merged_master_pin([pr], REPOSITORY, commit), PIN)
+        self.assertIsNone(merged_master_pin([pr], REPOSITORY, "d" * 40))
+        self.assertIsNone(merged_master_pin([{**pr, "merged_at": None}], REPOSITORY, commit))
+        with self.assertRaisesRegex(ValueError, "one exact"):
+            merged_master_pin([{**pr, "body": "missing"}], REPOSITORY, commit)
+
+    def test_refresh_preserves_new_version_patch_and_rejects_conflict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            git = init_repo(repo)
+            base = recipes(repo, git)
+            spec = stable_recipe(repo)
+            git("add", ".")
+            git("commit", "-qm", "feat(ffmpeg): add 9.1.1 build spec")
+            head = git("rev-parse", "HEAD")
+            git("switch", "--detach", base)
+            (repo / "README.md").write_text("new main\n")
+            git("add", ".")
+            git("commit", "-qm", "unrelated main update")
+            main = git("rev-parse", "HEAD")
+            previous = Path.cwd()
+            os.chdir(repo)
+            try:
+                refreshed = refresh_head(main, head, "9.1.1")
+                self.assertEqual(git("rev-parse", refreshed + "^"), main)
+                self.assertEqual(git("show", "-s", "--format=%B", refreshed), "feat(ffmpeg): add 9.1.1 build spec")
+                self.assertEqual(git("diff", "--binary", base, head), git("diff", "--binary", main, refreshed))
+                self.assertEqual(git("rev-parse", "HEAD"), main)
+                self.assertEqual(git("status", "--porcelain"), "")
+                self.assertIsNone(refresh_head(main, refreshed, "9.1.1"))
+                spec.write_text("patches: [9.x/other.patch]\n")
+                git("add", ".")
+                git("commit", "-qm", "conflicting main update")
+                self.assertIsNone(refresh_head(git("rev-parse", "HEAD"), head, "9.1.1"))
+            finally:
+                os.chdir(previous)
+
+    def test_candidate_preserves_dependencies_and_pins_and_binds_all_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, context, candidate, review = [root / n for n in ("repo", "context", "candidate", "audit")]
+            for folder in (context, candidate, review):
+                folder.mkdir()
+            git = init_repo(repo)
+            main = recipes(repo, git)
+            spec = stable_recipe(repo)
+            original = spec.read_text()
+            git("add", ".")
+            git("commit", "-qm", "new version proposal")
+            base = git("rev-parse", "HEAD")
+            info = {"base": base, "main": main, "version": "9.1.1", "proposal": {"head": base},
+                    "source": STABLE_SOURCE, "pin": None, "incidents": [{"slot": "x64-windows-shared-lgpl"}]}
+            (context / "context.json").write_text(json.dumps(info))
+            report = "# fix(9.1.1): correct alignment declaration\n\n" + REPORT
+            (candidate / "report.md").write_text(report)
+            (candidate / "native.log").write_text("fixture build evidence")
+            (context / "job.log").write_text("fixture original failure")
+            (review / "verdict.json").write_text(json.dumps({
+                "decision": "approve", "summary": "Checked", "findings": [], "limitations": []}))
+            previous = Path.cwd()
+            os.chdir(repo)
+            try:
+                with patch.object(repair, "ROOT", repo):
+                    # Changing a compiler definition or feature flag is allowed
+                    # when source identity and the generated contract are preserved.
+                    spec.write_text(original.replace("patches: []", "patches: [9.x/fix.patch]") +
+                                    "\nbuild:\n  cmake_defines:\n    COMPATIBILITY_FIX: ON\n"
+                                    "features:\n  codec:\n    flag: --enable-codec-new\n")
+                    (repo / "patches/9.x/fix.patch").write_text("new patch fixture")
+                    export_patch(repo, git, candidate, base)
+                    record = audit.approval(context, candidate, review)
+                    (review / "approval.json").write_text(json.dumps(record))
+                    self.assertEqual(audit.verify(context, candidate, review)["version"], "9.1.1")
+                    self.assertEqual(git("status", "--porcelain"), "")
+                    for file in (candidate / "report.md", candidate / "native.log", context / "job.log"):
+                        content = file.read_text()
+                        file.write_text(content + "\nChanged after review")
+                        with self.assertRaisesRegex(ValueError, "changed after review"):
+                            audit.verify(context, candidate, review)
+                        file.write_text(content)
+                    for content, message in [
+                        (original.replace(STABLE_SOURCE["sha512"], "d" * 128), "Source"),
+                        (original + "\nbuild:\n  cmake_defines:\n    FFMPEG_REF: wrong\n", "Source override"),
+                        (original + "\nbuild:\n  host_deps: [new-dependency]\n", "dependency contract"),
+                        (original + "\nfeatures:\n  codec:\n    depends: []\n", "dependency contract"),
+                    ]:
+                        spec.write_text(content)
+                        export_patch(repo, git, candidate, base)
+                        with self.assertRaisesRegex(ValueError, message):
+                            repair.check_candidate(info, candidate)
+                    for file in (repo / "ffmpeg/9.1.yaml", repo / "patches/9.x/existing.patch", repo / "README.md"):
+                        spec.write_text(original.replace("patches: []", "patches: [9.x/existing.patch]"))
+                        file.write_text("unauthorized edit")
+                        export_patch(repo, git, candidate, base)
+                        with self.assertRaisesRegex(ValueError, "Unauthorized"):
+                            repair.check_candidate(info, candidate)
+                    self.assertEqual(git("status", "--porcelain"), "")
+                    with self.assertRaisesRegex(ValueError, "Only Master"):
+                        repair.check_candidate({**info, "main": base, "proposal": None}, candidate)
+            finally:
+                os.chdir(previous)
+
+    def test_delivery_new_master_and_existing_version_prs(self):
+        for version, existing, orphan in (("master", False, False), ("master", True, False),
+                                          ("master", False, True), ("9.1.1", True, False)):
+            with self.subTest(version=version, existing=existing, orphan=orphan), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo, context, candidate, review = [root / n for n in ("repo", "context", "candidate", "audit")]
+                for folder in (context, candidate, review):
+                    folder.mkdir()
+                git = init_repo(repo)
+                main = recipes(repo, git)
+                remote = root / "remote.git"
+                git("init", "--bare", str(remote))
+                git("remote", "add", "origin", str(remote))
+                git("push", "origin", "main")
+                branch = "auto/repair-101" if version == "master" else "auto/ffmpeg-9.1.1"
+                spec = repo / f"ffmpeg/{version}.yaml"
+                if existing:
+                    git("switch", "-c", branch)
+                    if version == "master":
+                        spec.write_text(spec.read_text() + "\nbuild:\n  cmake_defines:\n    PREVIOUS_FIX: ON\n")
+                    else:
+                        stable_recipe(repo)
+                    git("add", ".")
+                    git("commit", "-qm", "original proposal")
+                    git("push", "origin", branch)
+                base = git("rev-parse", "HEAD")
+                git("switch", "--detach", base)
+                if orphan:
+                    spec.write_text(spec.read_text().replace("patches: []", "patches: [9.x/existing.patch]"))
+                    git("add", ".")
+                    git("commit", "-qm", "fix(master): previous repair", "-m", "Repair-Audit: 102/1")
+                    git("push", "origin", f"HEAD:refs/heads/{branch}")
+                    orphan_head = git("rev-parse", "HEAD")
+                    git("switch", "--detach", base)
+                if existing:
+                    git("branch", "-D", branch)
+                spec.write_text(spec.read_text().replace("patches: []", "patches: [9.x/fix.patch]"))
+                (repo / "patches/9.x/fix.patch").write_text("patch fixture")
+                export_patch(repo, git, candidate, base)
+                title = f"fix({version}): correct alignment declaration"
+                (candidate / "report.md").write_text("# " + title + "\n\n" + REPORT)
+                info = {"base": base, "main": main, "version": version, "run": 101, "attempt": 2,
+                        "source": MASTER_SOURCE if version == "master" else STABLE_SOURCE,
+                        "pin": PIN if version == "master" else None, "incidents": [{"slot": "x64-windows-shared-lgpl"}],
+                        "proposal": {"branch": branch, "number": 7, "head": base, "body": proposal(base, main, version)["body"]}
+                        if existing else None}
+                (context / "context.json").write_text(json.dumps(info))
+                (review / "verdict.json").write_text(json.dumps(
+                    {"decision": "approve", "summary": "Checked source correction", "findings": [], "limitations": []}))
+                commands = []
+                real_run = subprocess.run
+
+                def invoke(args, **kwargs):
+                    commands.append(tuple(args))
+                    if args[:3] == ["gh", "pr", "view"]:
+                        return subprocess.CompletedProcess(args, 0, stdout=json.dumps({
+                            "state": "OPEN", "headRefOid": base, "author": {"login": "ffmpeg-dev[bot]"}, "baseRefName": "main"}))
+                    if args[:3] == ["gh", "pr", "create"]:
+                        return subprocess.CompletedProcess(args, 0, stdout="https://github.com/example/ffmpeg/pull/7\n")
+                    if args[:3] == ["gh", "pr", "list"]:
+                        return subprocess.CompletedProcess(args, 0, stdout="[]")
+                    if args[:2] == ["gh", "api"]:
+                        return subprocess.CompletedProcess(args, 0, stdout='[[]]')
+                    if args[0] == "gh":
+                        return subprocess.CompletedProcess(args, 0)
+                    return real_run(args, **kwargs)
+
+                previous = Path.cwd()
+                os.chdir(repo)
+                try:
+                    with patch.object(audit, "ROOT", repo), patch.object(repair, "ROOT", repo), \
+                         patch.object(subprocess, "run", side_effect=invoke), \
+                         patch.dict(os.environ, {"GITHUB_REPOSITORY": REPOSITORY, "GITHUB_RUN_ID": "102",
+                                                 "GITHUB_RUN_ATTEMPT": "2", "INPUT_ARTIFACT": "repair-input-1",
+                                                 "CANDIDATE_ARTIFACT": "repair-candidate-1"}):
+                        (review / "approval.json").write_text(json.dumps(audit.approval(context, candidate, review)))
+                        audit.deliver(context, candidate, review)
+                finally:
+                    os.chdir(previous)
+                self.assertEqual(git("show", "-s", "--format=%s"), title)
+                self.assertEqual(git("show", "-s", "--format=%b"),
+                                 REPORT.split("\n## Validation")[0].strip() + "\n\nRepair-Audit: 102/2")
+                self.assertEqual(git("rev-parse", "HEAD^"), base)
+                self.assertEqual(git("rev-parse", "main"), main)
+                body = (review / "pr.md").read_text()
+                self.assertIn(REPORT, body)
+                self.assertIn("## Independent security audit\nChecked source correction", body)
+                self.assertIn("/actions/runs/101/attempts/2", body)
+                self.assertIn("/actions/runs/102/attempts/2", body)
+                self.assertEqual(body.count("Master-Pin: "), int(version == "master"))
+                record = json.loads((review / "delivery.json").read_text())
+                self.assertEqual(record["head"], git("rev-parse", "HEAD"))
+                self.assertEqual(record["pr"], "https://github.com/example/ffmpeg/pull/7")
+                self.assertEqual(record["input_artifact"], "repair-input-1")
+                self.assertEqual(record["candidate_artifact"], "repair-candidate-1")
+                self.assertEqual(len(record["recipe"]), 16)
+                self.assertEqual(record["pin"], PIN if version == "master" else None)
+                if orphan:
+                    self.assertIn(f"--force-with-lease=refs/heads/{branch}:{orphan_head}",
+                                  next(c for c in commands if c[:2] == ("git", "push")))
+                    self.assertEqual(git("ls-remote", "origin", branch).split()[0], record["head"])
+                pr_action = "edit" if existing else "create"
+                pr_call = next(c for c in commands if c[:3] == ("gh", "pr", pr_action))
+                self.assertEqual(pr_call[pr_call.index("--title") + 1], title)
+                if existing:
+                    self.assertIn("Original report", body)
+                    push = next(c for c in commands if c[:2] == ("git", "push"))
+                    self.assertLess(commands.index(pr_call), commands.index(push))
+
+                # Read the actual delivery receipt in the merge gate, not a mock approval.
+                current = proposal(record["head"], main, version)
+                current["body"] = body
+                workflow = {"path": ".github/workflows/auto-heal.yml", "head_branch": "main",
+                            "head_repository": {"full_name": REPOSITORY}, "conclusion": "success"}
+                jobs = [{"name": "deliver", "conclusion": "success", "steps": [
+                    {"name": name, "conclusion": "success"} for name in
+                    ("Check exact audit and scope", "Upload reviewed delivery")]}]
+                def api(args, **kwargs):
+                    if args[0] != "gh":
+                        return original_output(args, **kwargs)
+                    return json.dumps([{"jobs": jobs}] if "--paginate" in args else workflow)
+                def download(args, **kwargs):
+                    if args[:3] != ["gh", "run", "download"]:
+                        return real_run(args, **kwargs)
+                    name = args[args.index("--name") + 1]
+                    folder = Path(args[args.index("--dir") + 1])
+                    src = {"repair-delivery-2": review, "repair-input-1": context,
+                           "repair-candidate-1": candidate}[name]
+                    shutil.copytree(src, folder)
+                    return subprocess.CompletedProcess(args, 0)
+
+                original_output = subprocess.check_output
+                previous = Path.cwd()
+                os.chdir(repo)
+                try:
+                    with patch.object(subprocess, "check_output", side_effect=api), \
+                         patch.object(subprocess, "run", side_effect=download):
+                        reference = audit_reference(main, record["head"], version)
+                        self.assertEqual(reference, ("102", "2"))
+                        ci = {"id": 103, "run_attempt": 1}
+                        def gate(folder, base=main, head=record["head"]):
+                            return reviewed_delivery(REPOSITORY, reference, current, base, head,
+                                                     version, root / folder, ci, [])
+                        self.assertFalse(gate("exact"))
+                        jobs[0]["steps"][1]["conclusion"] = "skipped"
+                        with self.assertRaisesRegex(ValueError, "delivery did not complete"):
+                            gate("missing-delivery")
+                        jobs[0]["steps"][1]["conclusion"] = "success"
+                        if version == "master":
+                            current["body"] = body.replace(PIN["ref"], "e" * 40)
+                            with self.assertRaisesRegex(ValueError, "no longer matches"):
+                                gate("wrong-pin")
+                            current["body"] = body
+                        if version == "9.1.1":
+                            git("switch", "--detach", main)
+                            (repo / "README.md").write_text("unrelated update\n")
+                            git("add", ".")
+                            git("commit", "-qm", "docs")
+                            new_main = git("rev-parse", "HEAD")
+                            refreshed = refresh_head(new_main, record["head"], version)
+                            self.assertIsNotNone(refreshed)
+                            self.assertFalse(gate("docs-refresh", new_main, refreshed))
+                            base_recipe = repo / "ffmpeg/base.yaml"
+                            base_recipe.write_text(base_recipe.read_text().replace("--enable-pic", "--enable-pic --enable-runtime-cpudetect"))
+                            git("add", ".")
+                            git("commit", "-qm", "change inherited build input")
+                            new_main = git("rev-parse", "HEAD")
+                            refreshed = refresh_head(new_main, record["head"], version)
+                            self.assertEqual(diff_hash(main, record["head"]), diff_hash(new_main, refreshed))
+                            self.assertTrue(gate("recipe-refresh", new_main, refreshed))
+                            self.assertEqual(json.loads((root / "recipe-refresh/current.json").read_text())["head"], refreshed)
+                            self.assertTrue((root / "recipe-refresh/generated/ffmpeg-9-1-1/portfile.cmake").is_file())
+                            (candidate / "report.md").write_text("tampered")
+                            with self.assertRaisesRegex(ValueError, "evidence no longer matches"):
+                                gate("tampered-evidence", new_main, refreshed)
+                            git("switch", "--detach", refreshed)
+                            spec.write_text(spec.read_text() + "\n# changed after review\n")
+                            git("add", ".")
+                            git("commit", "-qm", "unreviewed change")
+                            with self.assertRaisesRegex(ValueError, "no longer matches"):
+                                gate("wrong-diff", new_main, git("rev-parse", "HEAD"))
+                finally:
+                    os.chdir(previous)
+
+
+if __name__ == "__main__":
+    unittest.main()

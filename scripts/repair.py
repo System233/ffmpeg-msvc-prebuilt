@@ -1,0 +1,193 @@
+"""Collect one new-version or Master failure and check its repair candidate."""
+import argparse
+import json
+import os
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+import yaml
+
+from generate import ROOT, feature_manifest, merge, recipe
+from dependencies import generate_dependencies, cache_keys
+from pr import bot_proposal, changes, existing_master_proposal, master_pin, proposal_target, proposal_version, scope
+
+WORKFLOWS = {"Build All", "Build Release", "Build Master"}
+JOB = re.compile(r"(?:^| / )build-(master|\d+\.\d+(?:\.\d+)?) / build-((?:arm64|arm|x86|x64)-windows-(?:shared|static)-(?:lgpl|gpl))$")
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+
+
+def api(path):
+    return json.loads(subprocess.check_output(["gh", "api", path], text=True))
+
+
+def eligible(run, repository, head):
+    return (run["name"] in WORKFLOWS and run["conclusion"] == "failure"
+            and run["head_branch"] == "main" and run["head_sha"] == head
+            and run["head_repository"]["full_name"] == repository)
+
+
+def failed_jobs(jobs):
+    for job in jobs:
+        match = JOB.search(job["name"])
+        failed = {step["name"] for step in job.get("steps", []) if step["conclusion"] == "failure"}
+        if match and job["conclusion"] == "failure" and failed == {"Build FFmpeg"}:
+            yield job, match[1], match[2]
+
+
+def proposal_context(run, repository, main):
+    if run["name"] != "Validate" or run["event"] != "pull_request" or run["conclusion"] != "failure":
+        return None
+    if run["head_repository"]["full_name"] != repository or len(run["pull_requests"]) != 1:
+        return None
+    item = run["pull_requests"][0]
+    pr = api(f"repos/{repository}/pulls/{item['number']}")
+    if (not bot_proposal(pr, repository) or pr["base"]["sha"] != main
+            or item["base"]["sha"] != main or item["head"]["sha"] != pr["head"]["sha"]):
+        return None
+    git("fetch", "--no-tags", "origin", f"refs/pull/{pr['number']}/head")
+    head = git("rev-parse", "FETCH_HEAD")
+    if head != pr["head"]["sha"] or git("merge-base", main, head) != main:
+        return None
+    try:
+        version = proposal_version(main, head, proposal_target(pr))
+    except ValueError as error:
+        print(f"Skipping PR #{pr['number']}: {error}")
+        return None
+    return {"number": pr["number"], "branch": pr["head"]["ref"], "head": head,
+            "version": version, "body": pr.get("body") or ""}
+
+
+def collect(output, run_id):
+    repo, main = os.environ["GITHUB_REPOSITORY"], git("rev-parse", "HEAD")
+    prefix = f"repos/{repo}/actions"
+    run = api(f"{prefix}/runs/{run_id}")
+    main_failure = eligible(run, repo, main)
+    proposal = None if main_failure else proposal_context(run, repo, main)
+    version = proposal["version"] if proposal else "master" if main_failure else None
+    ident, attempt = run["id"], run["run_attempt"]
+    context = {"main": main, "base": proposal["head"] if proposal else main,
+               "version": version, "proposal": proposal, "run": ident, "attempt": attempt,
+               "source": None, "pin": None, "incidents": []}
+    output.mkdir(parents=True, exist_ok=True)
+    if proposal:
+        (output / "original-pr.patch").write_bytes(subprocess.check_output(
+            ["git", "diff", "--binary", main, proposal["head"]], cwd=ROOT))
+    if version:
+        pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp",
+            f"{prefix}/runs/{ident}/attempts/{attempt}/jobs?per_page=100"], text=True))
+        for job, name, slot in failed_jobs(j for page in pages for j in page["jobs"]):
+            if name != version:
+                continue
+            log = subprocess.check_output(["gh", "run", "view", str(ident), "--repo", repo,
+                                           "--job", str(job["id"]), "--log"], text=True, errors="replace")
+            if not log.strip():
+                raise ValueError("Failed build has no readable log")
+            failures = re.findall(r"(?im)building\s+([a-z0-9-]+)(?:\[[^\]]+\])?(?::[\w-]+)?\s+failed\b", log)
+            if not failures or any(name.lower() != "ffmpeg" for name in failures):
+                continue
+            folder = output / slot
+            folder.mkdir()
+            subprocess.run(["gh", "run", "download", str(ident), "--repo", repo,
+                            "--name", f"build-logs-{version}-{slot}-{attempt}", "--dir", str(folder)], check=True)
+            (folder / "job.log").write_text(log, encoding="utf-8")
+            target = json.loads(next(folder.rglob("target.json")).read_text(encoding="utf-8"))
+            source = json.loads(next(folder.rglob("source.json")).read_text(encoding="utf-8"))
+            if target["slot"] != slot:
+                raise ValueError("Failed job target does not match its artifact")
+            pin = json.loads(next(folder.rglob("pin.json")).read_text(encoding="utf-8")) if version == "master" else None
+            if pin and (pin["ref"] != source["ref"] or pin["sha512"] != source["sha512"]
+                        or (proposal and pin != master_pin(proposal))):
+                raise ValueError("Master source pin mismatch")
+            if context["incidents"] and (source != context["source"] or pin != context["pin"]):
+                raise ValueError("Failed targets do not share the same source identity")
+            context.update(source=source, pin=pin)
+            context["incidents"].append({"slot": slot, "target": target, "job": job["id"], "folder": folder.name})
+    if version == "master" and not proposal and context["incidents"]:
+        pending = existing_master_proposal(repo, context["pin"])
+        if pending:
+            print(f"Master snapshot already has open repair PR #{pending['number']}")
+            context["incidents"].clear()
+    (output / "context.json").write_text(json.dumps(context, indent=2), encoding="utf-8")
+    print(f"Collected {len(context['incidents'])} failed native builds for {version or 'no eligible target'}")
+    return context
+
+
+def dependency_contract(config, version):
+    """Compare actual generated feature/dependency declarations, not YAML spelling."""
+    manifest = feature_manifest(config, version)
+    entries = lambda items: sorted(json.dumps(item, sort_keys=True) for item in items)
+    return (entries(manifest["dependencies"]), manifest["default-features"],
+            {name: entries(info.get("dependencies", [])) for name, info in manifest["features"].items()})
+
+
+def check_candidate(context, candidate):
+    """Check one repair and the complete PR diff without executing candidate code."""
+    base, main, version = context["base"], context["main"], context["version"]
+    if git("rev-parse", "HEAD") != base or git("status", "--porcelain", "--untracked-files=no"):
+        raise ValueError("Candidate check requires a clean trusted base")
+    if not context["incidents"]:
+        raise ValueError("No authorized build failure")
+    if context.get("proposal"):
+        proposal_version(main, base, version)
+    elif version != "master" or base != main:
+        raise ValueError("Only Master may be repaired directly from main")
+    patch = candidate / "repair.patch"
+    if not patch.stat().st_size or not (candidate / "report.md").read_text(encoding="utf-8").strip():
+        raise ValueError("Empty repair candidate or report")
+    with tempfile.TemporaryDirectory() as temp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(temp) / "index")}
+        subprocess.run(["git", "read-tree", base], cwd=ROOT, env=env, check=True)
+        subprocess.run(["git", "apply", "--cached", str(patch)], cwd=ROOT, env=env, check=True)
+        tree = subprocess.check_output(["git", "write-tree"], cwd=ROOT, env=env, text=True).strip()
+        scope(changes(base, tree), version)
+        scope(changes(main, tree), version, proposal=True)
+        old = yaml.safe_load(git("show", f"{base}:ffmpeg/{version}.yaml"))
+        new = yaml.safe_load(git("show", f"{tree}:ffmpeg/{version}.yaml"))
+        if old.get("source") != new.get("source") or old.get("extends") != new.get("extends"):
+            raise ValueError(f"Source or recipe inheritance changed: {version}")
+        parent = version.rsplit(".", 1)[0] if version.count(".") == 2 else old.get("extends", "base")
+        inherited = recipe(parent, ROOT / "ffmpeg")
+        before, after = merge(inherited, old), merge(inherited, new)
+        for key in ("FFMPEG_REF", "FFMPEG_SHA512", "FFMPEG_VERSION"):
+            if before["build"].get("cmake_defines", {}).get(key) != after["build"].get("cmake_defines", {}).get(key):
+                raise ValueError(f"Source override changed: {key}")
+        pin, source = context["pin"], before["source"]
+        expected = {"repository": source["repo"],
+                    "ref": pin["ref"] if pin else source["ref"].replace("${VERSION}", version),
+                    "sha512": pin["sha512"] if pin else source["sha512"]}
+        if expected != context["source"]:
+            raise ValueError("Source identity differs from failed build")
+        label = pin["version"].split("-", 1)[0] if pin else version
+        if dependency_contract(before, label) != dependency_contract(after, label):
+            raise ValueError("Generated feature or dependency contract changed")
+        return version
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--run", type=int)
+    mode.add_argument("--candidate", type=Path)
+    args = parser.parse_args()
+    if args.candidate:
+        context = json.loads((args.output / "context.json").read_text(encoding="utf-8"))
+        print("Authorized candidate:", check_candidate(context, args.candidate.resolve()))
+    else:
+        context = collect(args.output, args.run)
+        if os.environ.get("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+                stream.write(f"count={len(context['incidents'])}\nbase={context['base']}\n")
+                if context["incidents"]:
+                    with tempfile.TemporaryDirectory() as temp:
+                        manifest = generate_dependencies(Path(temp))
+                        triplets = sorted({item["target"]["triplet"] for item in context["incidents"]})
+                        seeds = [cache_keys(manifest, triplet) for triplet in triplets]
+                    stream.write("download_key=" + seeds[0]["download_key"] + "\n")
+                    stream.write("download_prefix=" + seeds[0]["download_prefix"] + "\n")
+                    stream.write("seeds=" + json.dumps(seeds, separators=(",", ":")) + "\n")

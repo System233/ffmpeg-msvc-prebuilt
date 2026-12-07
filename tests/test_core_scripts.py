@@ -28,6 +28,14 @@ class CoreScripts(unittest.TestCase):
                         self.assertEqual((port / "patches" / f"{index:03d}-{Path(patch).name}").read_bytes(),
                                          (ROOT / "patches" / patch).read_bytes())
 
+    def test_review_uses_the_same_recipe_hash_as_build_ci(self):
+        from pr import recipe_identity
+        with tempfile.TemporaryDirectory() as folder:
+            for version in ("9.1", "master"):
+                rows = targets(version, generate(version, Path(folder)))
+                self.assertEqual(recipe_identity("HEAD", version),
+                                 {row["slot"]: row["recipe_hash"] for row in rows})
+
     def test_recipe_identity_stable_and_specific_to_target(self):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder)

@@ -1,108 +1,27 @@
-# FFmpeg CI Auto-Heal
+# FFmpeg CI automatic repair
 
-## Workflow
+The Auto-Heal workflow is built from native GitHub Actions jobs. It does not implement a separate agent runtime or build scheduler.
 
-Auto-Heal repairs failed FFmpeg source builds. It reuses the existing ffbuild
-planner, native vcpkg dependency Seed, and MSVC build helpers. Standard PR CI
-is the independent build and test gate; there is no second verification matrix.
+| Job | Responsibility |
+| --- | --- |
+| Collect | Read failed native FFmpeg jobs, original artifacts and logs from trusted runs. Record the exact repository and upstream source identities. |
+| Repair | Run Pi in an isolated Windows environment, generate the selected Port, and compile representative affected variants using native vcpkg and the CMake consumer. |
+| Audit | Check the candidate patch against the trusted base using a temporary Git index. A separate Pi instance with read-only tools reviews the actual diff, original diagnostics and repair feedback. |
+| Deliver | Verify the approved candidate and original source context, then use the bot credentials to create or update a scoped PR. |
+| Merge | Require the current bot PR head, current main base, successful Validate gate, and trusted Git diff scope. Repaired PRs also require the delivery receipt and independent audit. If the effective recipe changed, renew the independent review before requesting a normal rebase merge. |
 
-| Job | Responsibility | Output |
-| --- | --- | --- |
-| Triage | Identify the exact failed version, build plan, variant and logs. | Triage report |
-| Repair | Investigate errors, modify the allowed recipe/patches, and build representative variants with Pi. | Candidate diff, local feedback, repair report |
-| Audit | Independently review scope, upstream patches, dependency/feature/license contracts and security. | Approval or rejection, audit report |
-| Deliver | Apply only the approved diff to the matching PR branch; create a PR only when no automatic PR owns the version. | PR commit |
-| Merge | After ordinary PR Validate passes the complete matrix, check the exact head, current main inputs and matching audit, then squash merge. | Merged PR |
+The repair agent has no GitHub write credentials. The audit does not execute the candidate; it independently reviews the shared acceptance checklist and additional security requirements. Only the delivery and merge jobs request write credentials after their gates succeed. Existing patches and every non-target YAML must remain unchanged. Compatibility settings can change if the generated dependency/feature contract and required behavior are preserved. The upstream source pin must not change; Master validation uses the original failed snapshot. The approval binds input and candidate evidence. The repair commit references its exact audit run and attempt. Delivery retains the approval, verdict, PR text, commit, cumulative diff hash, source pin and normal CI recipe hashes in `repair-delivery-ATTEMPT`. Input, candidate, audit and delivery artifacts are retained for 30 days. A failed-job rerun can retain references to input artifacts from an earlier attempt.
 
-The first four jobs form the repair path. Merge runs separately after a
-successful Validate event; it is not a prerequisite for Repair.
+Automatic repair processes one failed CI run and one target version at a time. Only Master build failures on main, or failed authenticated PRs adding a new stable version (or adapting Master), are eligible. A stable YAML already in main is never repaired automatically. Every eligible failed native target from the run is collected together. A manual dispatch with a run ID can retry the same collection; scheduled dispatch only refreshes stale proposals. Refresh uses Git's three-way merge without executing the candidate, preserving the cumulative patch, and requires full PR CI again. If the inherited effective recipe changes, the successful PR CI triggers a renewed read-only audit of the actual new configuration; missing or rejected review evidence blocks automatic merge. Conflicting or changed patches require renewed repair/review. Open Master proposals are deduplicated by source pin. A branch left behind before PR creation can be recovered with a lease after checking its scope and provenance.
 
-Build Release invokes Auto-Heal for its own failed production version, without
-waiting for sibling versions. Automatic version PRs trigger it after Validate
-completes. Manual dispatch identifies a completed run and version. Human/fork
-PRs and failures in shared planning, downloads, Seed, runner infrastructure,
-packaging or publication do not enter source repair.
+Local investigation uses the same independent scripts as normal builds:
 
-New-version proposals first run ordinary PR CI. If compilation fails, Repair
-updates that existing proposal; no new PR containing the same broken version
-is created. Production failures are repaired and audited before creating a
-repair PR. Failed PR CI may trigger another scoped repair round; the existing
-two-repair limit counts only actual bot repair commits, not merges from main.
-Repair also stops after three incomplete Agent turns. The normal GitHub Actions limits apply; Auto-Heal adds no job timeout.
+```powershell
+python scripts/generate.py 8.1.3
+python scripts/generate.py master --pin pin.json
+& "$env:VCPKG_ROOT/vcpkg.exe" install "ffmpeg[all-gpl]" --triplet=x64-windows --overlay-ports=_work/generated-ports/ffmpeg-8-1-3 --overlay-ports=ports --overlay-triplets=triplets --x-abi-tools-use-exact-versions
+```
 
-## Repair constraints
+Use separate native install, package and buildtree directories for each representative variant. The repair report explains actual results and unresolved failures. The independent full PR CI, not the agent's report, is the build acceptance gate.
 
-The Agent may modify only the failed version YAML and newly added,
-version-exclusive FFmpeg patches. Existing patches, inherited recipes,
-third-party Ports, CI/workflow code, and unrelated versions are outside scope.
-The existing dependency/feature/license contract must be preserved.
-
-Repair starts from the exact authenticated failed checkout (the CI merge tree
-for a PR), restores the pinned dependency environment, and performs actual
-native builds. The final candidate must match the tree of a successful
-representative build. Local feedback is not independent approval; no additional
-validation-plan or self-issued verification receipt is required. Standard PR CI
-proves all variants pass.
-
-If the failure cannot be fixed within scope, the Agent restores the baseline
-and reports Decision: no_safe_fix. Nothing is delivered.
-
-Audit runs with trusted repository code in a separate read-only job. It
-replays the candidate as inert Git data, checks the actual changes and
-contract, and uses an independent model to review the whole PR diff. It
-does not execute candidate code or rebuild it. Approval binds the exact source
-build, candidate tree, patch and report. Rejection/inconclusive prevents
-delivery. Repair and Audit have no GitHub write credentials.
-
-Delivery checks approval before requesting an App token, verifies the
-destination head and applies the exact patch without executing candidate code.
-It pushes normally, never force-pushes, and cannot overwrite a moved PR. A retry reuses an existing commit only when its parent, message, bot author and actual tree match the approved patch. A pushed branch without a PR can resume PR creation.
-Commit messages retain only source-run and audit-run pointers. PR comments
-explain the fix; they are not state or authorization records. Ordinary Git
-history and GitHub run/PR state replace the old ledger. Main sync merges
-do not consume repair rounds or require a linear commit chain.
-
-Merge always uses squash. The independent Audit Agent writes the concrete repair title and final body from the cumulative PR diff, and Deliver uses that title for its repair commit. Merge reads the verified audit record, not the PR title or intermediate commit messages. New versions use feat(ffmpeg): add VERSION; their repaired proposals retain the audited technical body. An untouched version proposal has no repair body. Missing or invalid audit messages block delivery and merge; no generic fallback is generated. Internal repair history stays in the PR, not main. Merge requires the complete standard PR matrix, exact validated head and
-compatible current main inputs. For a repair, it loads the independent audit
-artifact referenced by the latest repair commit and checks the audited diff.
-An untouched trusted version proposal needs ordinary CI, not a repair audit.
-If build inputs changed or the audit artifact is unavailable, automatic merge
-is withheld. After merge, production builds and publication continue under
-the existing release rules.
-
-## Observing a repair
-
-Open the Auto-Heal run in GitHub Actions:
-
-- Triage prints failed target counts, classification, eligibility and next step.
-- Repair prints Agent tool actions and selected live build feedback, and exports
-  a progress log plus each native attempt's helper, compiler and result logs. Private model transcripts,
-  arbitrary tool arguments and credentials are not published.
-- Audit reads the attempt-specific native logs as untrusted supporting evidence and prints scope/contract checks and the independent verdict.
-- Deliver prints whether a candidate was submitted. Full PR CI is still pending.
-- Merge runs only after full successful PR CI.
-
-Download the attempt-specific artifacts:
-
-- autoheal-triage: original failed run, target and diagnostic references.
-- autoheal-proposal: repair.patch, manifest.json and repair-report.md.
-- autoheal-repair-log: progress.log and per-attempt native build/helper logs.
-- autoheal-audit: audit.json and audit-report.md; retained for 30 days.
-
-Source build logs remain in the original run. A failed explanatory comment
-does not block repair or validation. If a new branch was pushed but PR creation failed, rerun Deliver; it verifies the existing commit and resumes PR creation without pushing again.
-
-## Commands
-
-    python -m ffbuild autoheal triage --run-id RUN --yaml VERSION --attempt N
-    python -m ffbuild autoheal inspect --triage autoheal-triage.json
-
-Inside a prepared Repair Runner:
-
-    python -m ffbuild autoheal status
-    python -m ffbuild autoheal build "ffmpeg[all-gpl]:x64-windows"
-    python -m ffbuild autoheal check-worktree
-
-The Agent uses build, test and smoke for local feedback. The workflow owns
-prepare, repair, audit, audit-gate, deliver and merge. Never use those steps to
-publish an unverified release or bypass normal PR CI.
+The rewritten workflow requires remote end-to-end validation before deployment.
