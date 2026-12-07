@@ -18,4 +18,6 @@ jobs:
     uses: ./.github/workflows/build-release.yml
     with:
       dry_run: ${{ github.ref != 'refs/heads/main' }}
+      parallel: ${{ inputs.parallel || 0 }}
+      force: ${{ github.ref != 'refs/heads/main' }}
     secrets: inherit

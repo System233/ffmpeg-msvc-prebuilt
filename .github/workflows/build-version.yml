@@ -2,157 +2,140 @@ name: Build Version
 on:
   workflow_call:
     inputs:
-      yaml:
+      version:
         type: string
         required: true
-      planned:
+      seeds:
         type: string
         required: true
-      plan_attempt:
+      date:
         type: string
         required: true
       dry_run:
         type: boolean
         default: false
+
 concurrency:
-  group: ffbuild-${{ inputs.dry_run && format('validation-{0}-{1}', github.run_id, inputs.yaml) || inputs.yaml }}
+  group: ffbuild-${{ inputs.dry_run && format('validation-{0}-{1}', github.run_id, fromJSON(inputs.version).version) || fromJSON(inputs.version).version }}
   cancel-in-progress: false
   queue: max
 
 jobs:
   build:
-    name: ffbuild-${{ matrix.id }}
-    if: ${{ !cancelled() && fromJSON(inputs.planned).has_jobs }}
+    name: build-${{ matrix.slot }}
+    if: ${{ toJSON(fromJSON(inputs.version).jobs) != '[]' }}
     runs-on: windows-2022
     permissions:
       contents: read
-      actions: read
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.planned).jobs }}
+        include: ${{ fromJSON(inputs.version).jobs }}
+    env:
+      VERSION: ${{ fromJSON(inputs.version).version }}
+      TRIPLET: ${{ matrix.triplet }}
+      FFMPEG_PACKAGE: ${{ matrix.package }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-vcpkg
-        id: config
-      - uses: actions/download-artifact@v8
         with:
-          name: ffbuild-plans-a${{ inputs.plan_attempt }}
-          path: build-plan
-      - name: Load target and prepare host
-        id: target
+          arm: ${{ matrix.triplet == 'arm-windows' }}
+      - name: Generate Port
+        id: generate
         env:
-          TARGET_VERSION: ${{ inputs.yaml }}
-          TARGET_ID: ${{ matrix.id }}
-          PLAN_ATTEMPT: ${{ inputs.plan_attempt }}
-        run: python -m ffbuild.ci worker-context
-      - name: Restore shared dependency source downloads
-        uses: actions/cache/restore@v5
+          PLAN: ${{ inputs.version }}
+          TARGET: ${{ toJSON(matrix) }}
+          SEEDS: ${{ inputs.seeds }}
+        run: |
+          $plan = $env:PLAN | ConvertFrom-Json -AsHashtable
+          $env:TARGET | Set-Content target.json -Encoding utf8NoBOM
+          $plan.source | ConvertTo-Json | Set-Content source.json -Encoding utf8NoBOM
+          $args = @($env:VERSION)
+          if ($plan.pin) {
+            $plan.pin | ConvertTo-Json | Set-Content pin.json -Encoding utf8NoBOM
+            $args += @('--pin', 'pin.json')
+          }
+          $port = python scripts/generate.py @args
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "FFMPEG_PORT=$port" >> $env:GITHUB_ENV
+          $seed = ($env:SEEDS | ConvertFrom-Json) | Where-Object triplet -eq $env:TRIPLET
+          foreach ($key in @('download_key','download_prefix','binary_key','binary_prefix')) {
+            "$key=$($seed.$key)" >> $env:GITHUB_OUTPUT
+          }
+      - uses: actions/cache/restore@v5
         with:
-          path: ${{ steps.config.outputs.downloads_dir }}
-          key: ${{ steps.target.outputs.download_key }}
-          restore-keys: ${{ steps.target.outputs.download_prefix }}
-      - name: Restore dependency binaries
-        uses: actions/cache/restore@v5
+          path: ${{ env.VCPKG_DOWNLOADS }}
+          key: ${{ steps.generate.outputs.download_key }}
+          restore-keys: ${{ steps.generate.outputs.download_prefix }}
+      - uses: actions/cache/restore@v5
         with:
-          path: ${{ steps.config.outputs.cache_dir }}
-          key: ${{ steps.target.outputs.seed_key }}
-          restore-keys: ${{ steps.target.outputs.seed_prefix }}
-      - name: Build and test via native vcpkg
-        id: native-build
-        run: python -m ffbuild.ci worker-build
-      - name: Package and test SDK
-        id: worker-package
-        run: python -m ffbuild.ci worker-package
-      - name: Upload distribution and internal audit evidence
-        id: distribution
-        uses: actions/upload-artifact@v6
+          path: ${{ env.FFBUILD_CACHE_DIR }}
+          key: ${{ steps.generate.outputs.binary_key }}
+          restore-keys: ${{ steps.generate.outputs.binary_prefix }}
+      - name: Build FFmpeg
+        run: |
+          & "$env:VCPKG_ROOT/vcpkg.exe" install "$env:FFMPEG_PACKAGE" `
+            "--triplet=$env:TRIPLET" "--overlay-ports=$env:FFMPEG_PORT" `
+            --overlay-ports=ports --overlay-triplets=triplets ($env:VCPKG_INSTALL_OPTIONS -split ' ')
+      - name: Test and package SDK
+        env:
+          BUILD_DATE: ${{ inputs.date }}
+        run: |
+          $args = @($env:VERSION,'--target','target.json','--source','source.json','--port',$env:FFMPEG_PORT,'--date',$env:BUILD_DATE)
+          if (Test-Path pin.json) { $args += @('--pin','pin.json') }
+          python scripts/package.py @args
+      - uses: actions/upload-artifact@v6
         with:
-          name: ${{ matrix.id }}-a${{ github.run_attempt }}
-          # Includes the internal *.audit.zip; only record.assets is published.
-          path: |
-            Release/*.zip
-            Release/*.var.yaml
+          name: ${{ env.VERSION }}-${{ matrix.slot }}
+          path: Release/
+          overwrite: true
           if-no-files-found: error
           retention-days: 5
           compression-level: 0
-      - name: Record completed worker acceptance
-        id: record-acceptance
-        env:
-          PLAN_ATTEMPT: ${{ inputs.plan_attempt }}
-          DISTRIBUTION_ID: ${{ steps.distribution.outputs.artifact-id }}
-          DISTRIBUTION_DIGEST: ${{ steps.distribution.outputs.artifact-digest }}
-        run: python -m ffbuild.acceptance
-      - name: Upload compact acceptance record
-        id: upload-acceptance
-        uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v6
+        if: always()
         with:
-          name: acceptance-a${{ github.run_attempt }}-${{ matrix.id }}
-          path: worker-acceptance.json
-          if-no-files-found: error
-          retention-days: 5
-      - name: Upload SDK failure reports
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@v6
-        continue-on-error: true
-        with:
-          name: sdk-consumer-a${{ github.run_attempt }}-${{ matrix.id }}
-          path: |
-            installed-sdk-tests.json
-            public-sdk-tests.json
+          name: license-audit-${{ env.VERSION }}-${{ matrix.slot }}-${{ github.run_attempt }}
+          path: audit/
           if-no-files-found: ignore
           retention-days: 7
-      - name: Upload installed license evidence on failure
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v6
+        if: failure()
         continue-on-error: true
         with:
-          name: license-evidence-a${{ github.run_attempt }}-${{ matrix.id }}
+          name: build-logs-${{ env.VERSION }}-${{ matrix.slot }}-${{ github.run_attempt }}
           path: |
-            ${{ steps.config.outputs.vcpkg_root }}/installed/vcpkg/status
-            ${{ steps.config.outputs.vcpkg_root }}/installed/vcpkg/info/*.list
-            ${{ steps.config.outputs.vcpkg_root }}/installed/*/share/*/copyright
-            ${{ steps.config.outputs.vcpkg_root }}/installed/*/share/*/vcpkg.spdx.json
-          retention-days: 7
+            ${{ runner.temp }}/ffbuild/vcpkg/buildtrees/**/*.log
+            ${{ runner.temp }}/ffbuild/vcpkg/buildtrees/**/*.err
+            target.json
+            source.json
+            pin.json
           if-no-files-found: ignore
-      - name: Upload native build logs
-        uses: actions/upload-artifact@v6
-        continue-on-error: true
-        if: success() || failure()
-        with:
-          name: build-logs-a${{ github.run_attempt }}-${{ inputs.yaml }}-${{ matrix.id }}
-          path: |
-            ${{ steps.config.outputs.vcpkg_root }}/buildtrees/**/*.log
-            ${{ steps.config.outputs.vcpkg_root }}/buildtrees/**/*.err
           retention-days: 7
-          if-no-files-found: ignore
 
   publish:
     needs: build
-    if: >-
-      ${{ !cancelled() && !inputs.dry_run && github.ref == 'refs/heads/main'
-          && fromJSON(inputs.planned).publication_required
-          && fromJSON(inputs.planned).production
-          && (needs.build.result == 'success'
-              || (!fromJSON(inputs.planned).has_jobs && needs.build.result == 'skipped')) }}
+    if: ${{ !cancelled() && !inputs.dry_run && github.ref == 'refs/heads/main' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-latest
     concurrency:
       group: data-branch
       cancel-in-progress: false
       queue: max
-    runs-on: ubuntu-latest
-    # GitHub App token (created below) performs publication writes. Keeping
-    # GITHUB_TOKEN read-only permits safe reuse by an unprivileged caller.
     permissions:
       contents: read
       actions: read
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-python
+      - uses: actions/download-artifact@v8
+        if: needs.build.result == 'success'
+        with:
+          pattern: ${{ fromJSON(inputs.version).version }}-*-windows-*
+          path: artifacts
       - uses: actions/create-github-app-token@v3
         id: bot
         with:
@@ -163,22 +146,16 @@ jobs:
         with:
           ref: data
           path: data
-          fetch-depth: 0
           token: ${{ steps.bot.outputs.token }}
-      - name: Recover successful matrix artifacts from the exact plan
+      - name: Publish complete version
         env:
-          GH_TOKEN: ${{ github.token }}
-          TARGET_VERSION: ${{ inputs.yaml }}
-          PLAN_ATTEMPT: ${{ inputs.plan_attempt }}
-        run: python -m ffbuild.worker_reuse --yaml "$TARGET_VERSION" --plan-attempt "$PLAN_ATTEMPT"
-      - name: Publish verified single-version Release
-        env:
+          PLAN: ${{ inputs.version }}
+          BUILD_DATE: ${{ inputs.date }}
           GH_TOKEN: ${{ steps.bot.outputs.token }}
-          FFBUILD_PUBLISH: "true"
-          FFBUILD_PUBLISH_VERSION: ${{ inputs.yaml }}
-          FFBUILD_PUBLISH_DATE: ${{ fromJSON(inputs.planned).date }}
           GIT_AUTHOR_NAME: ffmpeg-dev
           GIT_AUTHOR_EMAIL: ffmpeg-dev@users.noreply.github.com
           GIT_COMMITTER_NAME: ffmpeg-dev
           GIT_COMMITTER_EMAIL: ffmpeg-dev@users.noreply.github.com
-        run: python -m ffbuild publish
+        run: |
+          printf '%s' "$PLAN" > plan.json
+          python scripts/release.py --plan plan.json --date "$BUILD_DATE"

@@ -1,40 +1,28 @@
 name: Build Release
-
 on:
   workflow_dispatch:
     inputs:
       yaml:
-        description: 'Exactly one source-backed FFmpeg version or master'
+        description: FFmpeg version or master
         type: string
         required: true
       dry_run:
-        description: 'Validate without publishing; permits optional target filters'
+        description: Validate without publishing
         type: boolean
         default: false
       force:
-        description: Rebuild regardless of existing recipe
+        description: Rebuild existing recipes
         type: boolean
         default: false
       target_arch:
-        description: 'Optional validation Triplet (blank means all)'
+        description: Optional validation Triplet
         type: string
-        required: false
       target_license:
-        description: 'Optional validation license: lgpl or gpl (blank means both)'
+        description: Optional validation license
         type: string
-        required: false
   workflow_call:
     inputs:
       yaml:
-        description: Single version for explicit builds; PR scope is authenticated from the event
-        type: string
-        default: ''
-      target_arch:
-        description: Optional validation Triplet
-        type: string
-        default: ''
-      target_license:
-        description: Optional validation license
         type: string
         default: ''
       dry_run:
@@ -43,7 +31,18 @@ on:
       force:
         type: boolean
         default: false
-
+      target_arch:
+        type: string
+        default: ''
+      target_license:
+        type: string
+        default: ''
+      parallel:
+        type: number
+        default: 0
+      master_pin:
+        type: string
+        default: ''
 permissions:
   contents: read
   actions: read
@@ -55,63 +54,73 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       seeds: ${{ steps.plan.outputs.seeds }}
-      download_key: ${{ steps.plan.outputs.download_key }}
-      download_prefix: ${{ steps.plan.outputs.download_prefix }}
-      parallel: ${{ steps.plan.outputs.parallel }}
-      attempt: ${{ steps.plan.outputs.attempt }}
+      date: ${{ steps.plan.outputs.date }}
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-python
       - uses: actions/checkout@v6
-        if: ${{ !inputs.force && (!inputs.dry_run || github.event_name == 'pull_request') }}
         with:
           ref: data
           path: data
           persist-credentials: false
-      - name: Plan builds
+      - name: Select builds
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          TARGET_VERSION: ${{ inputs.yaml }}
-          REQUESTED_FORCE: ${{ inputs.force }}
-          VALIDATION_ONLY: ${{ inputs.dry_run }}
-          TARGET_ARCH: ${{ inputs.target_arch }}
-          TARGET_LICENSE: ${{ inputs.target_license }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-        run: python -m ffbuild.ci plan
-      - uses: actions/upload-artifact@v6
-        if: steps.plan.outputs.matrix != '[]'
-        with:
-          name: ffbuild-plans-a${{ steps.plan.outputs.attempt }}
-          path: build-plan/
-          retention-days: 30
-          if-no-files-found: error
+          VERSION: ${{ inputs.yaml }}
+          DRY_RUN: ${{ inputs.dry_run || github.ref != 'refs/heads/main' }}
+          FORCE: ${{ inputs.force }}
+          ARCH: ${{ inputs.target_arch }}
+          LICENSE: ${{ inputs.target_license }}
+          MASTER_PIN: ${{ inputs.master_pin }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && -z "$VERSION" ]]; then
+            if [[ "$(git ls-remote origin refs/heads/main | cut -f1)" != "$GITHUB_SHA" ]]; then
+              printf 'matrix=[]\nseeds=[]\n' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          args=()
+          if [[ "$DRY_RUN" == true ]]; then args+=(--validation); fi
+          if [[ "$FORCE" == true ]]; then args+=(--force); fi
+          if [[ -n "$ARCH$LICENSE" && "$DRY_RUN" != true ]]; then
+            echo "Target filters require dry run" >&2; exit 1
+          fi
+          if [[ -n "$ARCH" ]]; then args+=(--arch "$ARCH"); fi
+          if [[ -n "$LICENSE" ]]; then args+=(--license "$LICENSE"); fi
+          if [[ -n "$MASTER_PIN" ]]; then
+            printf '%s' "$MASTER_PIN" > master-pin.json
+            args+=(--pin master-pin.json)
+          fi
+          if [[ -n "$VERSION" ]]; then
+            read -ra versions <<< "$VERSION"
+            python scripts/plan.py "${versions[@]}" "${args[@]}"
+          else
+            python scripts/plan.py --automatic "${args[@]}"
+          fi
+
   seed:
     needs: plan
     if: needs.plan.outputs.seeds != '[]'
     uses: ./.github/workflows/seed-setup.yml
     with:
       seeds: ${{ needs.plan.outputs.seeds }}
-      plan_attempt: ${{ needs.plan.outputs.attempt }}
-      download_key: ${{ needs.plan.outputs.download_key }}
-      download_prefix: ${{ needs.plan.outputs.download_prefix }}
+
   build:
     name: build-${{ matrix.version }}
     needs: [plan, seed]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ fromJSON(needs.plan.outputs.parallel) }}
+      max-parallel: ${{ inputs.parallel > 0 && inputs.parallel || 256 }}
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     uses: ./.github/workflows/build-version.yml
     with:
-      yaml: ${{ matrix.version }}
-      planned: ${{ toJSON(matrix) }}
-      plan_attempt: ${{ needs.plan.outputs.attempt }}
-      dry_run: ${{ inputs.dry_run || false }}
+      version: ${{ toJSON(matrix) }}
+      seeds: ${{ needs.plan.outputs.seeds }}
+      date: ${{ needs.plan.outputs.date }}
+      dry_run: ${{ inputs.dry_run || github.ref != 'refs/heads/main' }}
     secrets: inherit

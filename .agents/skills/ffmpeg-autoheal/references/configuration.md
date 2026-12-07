@@ -1,13 +1,21 @@
-# Resolve and compare actual configuration
+# Version recipe configuration
 
-Use the repository's resolver; do not implement your own YAML inheritance. Run from the checkout:
+Read the effective inherited configuration:
 
-    python -c "import json; from ffbuild.spec import read_spec; c,p=read_spec('master'); print(json.dumps(c,indent=2)); print(*p,sep='\n')"
+    python -c "import json; from ffbuild.recipe import read_recipe; print(json.dumps(read_recipe('master'),indent=2))"
 
-Replace master with the bound target. read_spec returns effective configuration and ordered source documents. It recursively merges maps, replaces lists and removes keys set to null. A stable X.Y.Z release loads its family first and then its exact document; Master follows its actual extends chain. Preserve the complete effective patch list when overriding an inherited list.
+Use ffbuild gen VERSION to inspect the generated vcpkg.json, features.cmake,
+constraints.cmake, portfile.cmake and copied builder. Use ffbuild scan VERSION
+to inspect the planned Feature roots, closure, Triplet, license and linkage.
+These declarations are not proof of the contents of a compiled binary.
 
-Read the effective source, patches, build options, features, define and dep_overrides. Inspect the generated vcpkg.json, features.cmake, constraints.cmake, portfile.cmake and copied builder. Trace requested Feature roots to effective closure using ffbuild.targets.compile_target and the exact source version/triplet. The Build Plan lists planned Features, not proof that a failed binary contained them.
+For Master, the generator and scanner use a symbolic recipe. Native repair
+uses the exact source_snapshot from agent_context.json. For baseline/candidate
+comparison use read_recipe(version, directory=Path(...)) and
+compile_version(version, destination, snapshot=pin, source_root=checkout).
+Keep the same pinned source and compare the complete configured matrix.
 
-To compare a baseline and candidate, use ffbuild.spec.read_spec with directory=Path(<baseline ffmpeg directory>) and directory=Path(<candidate ffmpeg directory>) in a scratch script. Save the baseline configuration before changes. Use ffbuild.targets.load_targets() and compile_target(config, version, target) for the entire configured matrix (for Master use the numeric release prefix of the pinned describe, without leading n). Compare package, triplet, features, license and linkage, along with effective dependency edges in the generated manifests and configure options. Record the intended difference and justify every other changed field. Preserve functionality; identical feature names alone do not prove identical behavior.
-
-Only change the target's YAML; never edit inherited shared YAML. Directly referencing a new patch requires the full effective ordered list, not an appended fragment that drops inherited patches. Changing a dependency selection must be justified against the actual registry/overlay and preserve the requested capability and license. Do not change source identity, policy checks or target list. Use ffbuild validate for static checks; it is not a build and does not generate a pinned Master candidate on its own.
+Only change the authorized version YAML. Preserve inherited patches and
+their order, and preserve the dependency, feature and license contract.
+Use ffbuild validate for static checks; only native builds and independent
+SDK consumer tests demonstrate actual build success.

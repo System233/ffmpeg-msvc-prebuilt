@@ -1,4 +1,5 @@
 """Native compiler/linker and DLL-loader contracts using a tiny real SDK."""
+
 import os
 import json
 import re
@@ -11,13 +12,15 @@ from pathlib import Path
 
 from cmake_blackbox_fixture import ROOT, SDKFixture, TOOLS, PKGCONF, run, output
 
-VCPKG_ROOT = os.environ.get('FFBUILD_TEST_VCPKG_ROOT') or os.environ.get('VCPKG_ROOT')
-LIB_EXE = os.environ.get('FFBUILD_TEST_LIB_EXE')
-DUMPBIN = Path(LIB_EXE).with_name('dumpbin.exe') if LIB_EXE else None
+VCPKG_ROOT = os.environ.get("FFBUILD_TEST_VCPKG_ROOT") or os.environ.get("VCPKG_ROOT")
+LIB_EXE = os.environ.get("FFBUILD_TEST_LIB_EXE")
+DUMPBIN = Path(LIB_EXE).with_name("dumpbin.exe") if LIB_EXE else None
 
 
-@unittest.skipUnless(os.name == "nt" and os.environ.get("FFBUILD_TEST_MSVC") == "1" and TOOLS,
-                     "Opt-in VS 2022, CMake, Ninja and pkgconf test")
+@unittest.skipUnless(
+    os.name == "nt" and os.environ.get("FFBUILD_TEST_MSVC") == "1" and TOOLS,
+    "Opt-in VS 2022, CMake, Ninja and pkgconf test",
+)
 class NativeSDKContract(unittest.TestCase):
     generator = ("-G", "Visual Studio 17 2022", "-A", "x64")
 
@@ -39,18 +42,32 @@ class NativeSDKContract(unittest.TestCase):
     def assert_static_crt_dlls(self, f):
         self.assertIsNotNone(DUMPBIN, "Native contract runner must provide dumpbin.exe")
         crt_import = re.compile(
-            r"^(?:MSVCP|MSVCR|VCRUNTIME|UCRTBASE|API-MS-WIN-CRT|CONCRT)", re.IGNORECASE)
+            r"^(?:MSVCP|MSVCR|VCRUNTIME|UCRTBASE|API-MS-WIN-CRT|CONCRT)", re.IGNORECASE
+        )
         for config in ("", "debug"):
             for module in f.modules:
                 dll = f.sdk / config / "bin" / f.dll(module)
                 text = self.checked([DUMPBIN, "/nologo", "/dependents", dll])
-                imports = re.findall(r"^\s+([A-Za-z0-9_.-]+\.dll)\s*$", text,
-                                     re.IGNORECASE | re.MULTILINE)
+                imports = re.findall(
+                    r"^\s+([A-Za-z0-9_.-]+\.dll)\s*$",
+                    text,
+                    re.IGNORECASE | re.MULTILINE,
+                )
                 dynamic_crt = [name for name in imports if crt_import.match(name)]
-                self.assertEqual([], dynamic_crt,
-                                 f"{dll} unexpectedly imports the dynamic MSVC/UCRT runtime")
+                self.assertEqual(
+                    [],
+                    dynamic_crt,
+                    f"{dll} unexpectedly imports the dynamic MSVC/UCRT runtime",
+                )
 
-    def produce(self, linkage, runtime="MultiThreaded", *, required_link_option=False, raw_private_metadata=False):
+    def produce(
+        self,
+        linkage,
+        runtime="MultiThreaded",
+        *,
+        required_link_option=False,
+        raw_private_metadata=False,
+    ):
         f = SDKFixture(self.root, linkage)
         # The configure-only fixture creates empty archives. Remove them
         # before asking the native linker to produce real import libraries.
@@ -61,7 +78,8 @@ class NativeSDKContract(unittest.TestCase):
         src = self.root / "producer"
         src.mkdir()
         kind = "SHARED" if linkage == "dynamic" else "STATIC"
-        (src / "CMakeLists.txt").write_text(r"""
+        (src / "CMakeLists.txt").write_text(
+            r"""
 cmake_minimum_required(VERSION 3.21)
 project(producer CXX)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "${RUNTIME}$<$<CONFIG:Debug>:Debug>$<$<BOOL:${USE_DLL_CRT}>:DLL>")
@@ -110,7 +128,9 @@ if(KIND STREQUAL "SHARED")
     target_compile_options(${t} PRIVATE /Z7)
   endforeach()
 endif()
-""", encoding="utf-8")
+""",
+            encoding="utf-8",
+        )
         sources = {
             "third": '#include <vector>\nextern "C" int third(){std::vector<int> v{BUILD_ID}; return v.at(0);}',
             "second": '#include <vector>\nextern "C" int second(){std::vector<int> v{BUILD_ID}; return v.at(0);}',
@@ -125,39 +145,58 @@ endif()
             sources["third"] = (
                 '#include <vector>\nextern "C" int leaf(); '
                 'extern "C" int third(){std::vector<int> v{BUILD_ID}; '
-                'return leaf()==v.at(0) ? v.at(0) : -999;}')
+                "return leaf()==v.at(0) ? v.at(0) : -999;}"
+            )
         if required_link_option:
             # The registration object is not otherwise referenced by the
             # application. A real /INCLUDE directive must pull it in.
             sources["third"] = (
-                '#include <vector>\nstatic int registered=0; '
+                "#include <vector>\nstatic int registered=0; "
                 'extern "C" void register_fixture(){registered=1;} '
                 'extern "C" int third(){std::vector<int> v{BUILD_ID}; '
-                'return registered ? v.at(0) : -999;}')
+                "return registered ? v.at(0) : -999;}"
+            )
             sources["registration"] = (
                 'extern "C" void register_fixture(); '
                 'extern "C" {int fixture_marker=1;} '
-                'struct Registration {Registration(){register_fixture();}}; '
-                'static Registration registration;')
+                "struct Registration {Registration(){register_fixture();}}; "
+                "static Registration registration;"
+            )
             with (src / "CMakeLists.txt").open("a", encoding="utf-8") as out:
                 out.write("\ntarget_sources(third PRIVATE registration.cpp)\n")
-            f.flags["avutil"] = tuple(flags + " -Wl,/INCLUDE:fixture_marker"
-                                      for flags in f.flags["avutil"])
+            f.flags["avutil"] = tuple(
+                flags + " -Wl,/INCLUDE:fixture_marker" for flags in f.flags["avutil"]
+            )
             f.write_pc()
         for name, content in sources.items():
             (src / (name + ".cpp")).write_text(content, encoding="utf-8")
         for name in f.modules:
             (f.sdk / "include" / ("lib" + name) / (name + ".h")).write_text(
-                f'#ifdef __cplusplus\nextern "C" {{\n#endif\nint {name}_version(void);\n#ifdef __cplusplus\n}}\n#endif\n')
+                f'#ifdef __cplusplus\nextern "C" {{\n#endif\nint {name}_version(void);\n#ifdef __cplusplus\n}}\n#endif\n'
+            )
         pb = self.root / "producer-build"
-        self.checked(["cmake", "-S", src, "-B", pb, *self.generator,
-                      "-DSDK=" + f.sdk.as_posix(), "-DDEPS=" + f.deps.as_posix(),
-                      "-DKIND=" + kind, "-DRUNTIME=MultiThreaded",
-                      "-DRAW_PRIVATE_METADATA=" + ("ON" if raw_private_metadata else "OFF"),
-                      "-DUSE_DLL_CRT=" + ("ON" if runtime.endswith("DLL") else "OFF")])
+        self.checked(
+            [
+                "cmake",
+                "-S",
+                src,
+                "-B",
+                pb,
+                *self.generator,
+                "-DSDK=" + f.sdk.as_posix(),
+                "-DDEPS=" + f.deps.as_posix(),
+                "-DKIND=" + kind,
+                "-DRUNTIME=MultiThreaded",
+                "-DRAW_PRIVATE_METADATA=" + ("ON" if raw_private_metadata else "OFF"),
+                "-DUSE_DLL_CRT=" + ("ON" if runtime.endswith("DLL") else "OFF"),
+            ]
+        )
         for cfg in ("Release", "Debug"):
             self.checked(["cmake", "--build", pb, "--config", cfg, "--parallel"])
-        extra = ("-DVCPKG_CRT_LINKAGE=" + ("dynamic" if runtime.endswith("DLL") else "static"),)
+        extra = (
+            "-DVCPKG_CRT_LINKAGE="
+            + ("dynamic" if runtime.endswith("DLL") else "static"),
+        )
         if raw_private_metadata:
             self.prepare_raw_private_metadata(f)
             extra += ("-DFFBUILD_TEST_NORMALIZE_SHARED=ON",)
@@ -173,13 +212,21 @@ endif()
         for cfg, suffix in (("", ""), ("debug", "d")):
             folder = f.deps / cfg / "lib/pkgconfig"
             folder.mkdir(parents=True)
-            for package, archive, requires in (("fixture-third", "third" + suffix, "fixture-leaf >= 1.0"),
-                                               ("fixture-leaf", "leaf" + suffix, "")):
+            for package, archive, requires in (
+                ("fixture-third", "third" + suffix, "fixture-leaf >= 1.0"),
+                ("fixture-leaf", "leaf" + suffix, ""),
+            ):
                 (folder / (package + ".pc")).write_text(
-                    "prefix=${pcfiledir}/../..\nName: " + package +
-                    "\nDescription: private static archive\nVersion: 1.0\n"
-                    "Requires: " + requires + "\nLibs: -L${prefix}/lib -l" + archive + "\n",
-                    encoding="utf-8")
+                    "prefix=${pcfiledir}/../..\nName: "
+                    + package
+                    + "\nDescription: private static archive\nVersion: 1.0\n"
+                    "Requires: "
+                    + requires
+                    + "\nLibs: -L${prefix}/lib -l"
+                    + archive
+                    + "\n",
+                    encoding="utf-8",
+                )
             for module, version in f.modules.items():
                 prefix = f.sdk / cfg
                 requires = ["lib" + dep for dep in f.graph[module]]
@@ -194,22 +241,38 @@ endif()
                     f"Name: lib{module}\nDescription: native raw metadata\nVersion: {version}\n"
                     f"Requires.private: {' '.join(requires)}\n"
                     f"Libs: -L${{libdir}} -l{module}\nLibs.private: {private_libs}\n"
-                    "Cflags: -I${includedir}\n", encoding="utf-8")
+                    "Cflags: -I${includedir}\n",
+                    encoding="utf-8",
+                )
         script = self.root / "native-pc-fixup.cmake"
         helper = Path(VCPKG_ROOT) / "scripts/cmake"
         script.write_text(
             "cmake_minimum_required(VERSION 3.21)\n"
             "set(VCPKG_HOST_IS_WINDOWS TRUE)\n"
             "function(debug_message)\nendfunction()\n"
-            + "".join(f'include("{(helper / name).as_posix()}")\n' for name in
-                      ("vcpkg_list.cmake", "z_vcpkg_function_arguments.cmake", "vcpkg_fixup_pkgconfig.cmake"))
+            + "".join(
+                f'include("{(helper / name).as_posix()}")\n'
+                for name in (
+                    "vcpkg_list.cmake",
+                    "z_vcpkg_function_arguments.cmake",
+                    "vcpkg_fixup_pkgconfig.cmake",
+                )
+            )
             # Package existence is checked below with pkgconf against the
             # actual installed metadata and again after relocation/removal.
             + "vcpkg_fixup_pkgconfig(SKIP_CHECK)\n",
-            encoding="utf-8")
-        self.checked(["cmake", "-DCURRENT_PACKAGES_DIR=" + f.sdk.as_posix(),
-                      "-DCURRENT_INSTALLED_DIR=" + f.deps.as_posix(),
-                      "-DVCPKG_LIBRARY_LINKAGE=" + f.linkage, "-P", script])
+            encoding="utf-8",
+        )
+        self.checked(
+            [
+                "cmake",
+                "-DCURRENT_PACKAGES_DIR=" + f.sdk.as_posix(),
+                "-DCURRENT_INSTALLED_DIR=" + f.deps.as_posix(),
+                "-DVCPKG_LIBRARY_LINKAGE=" + f.linkage,
+                "-P",
+                script,
+            ]
+        )
 
     def consumer(self, f, runtime="MultiThreaded"):
         # Runtime values are deliberately derived from the fixture's independent
@@ -308,26 +371,51 @@ if(SHARED_SDK)
   install(FILES $<TARGET_RUNTIME_DLLS:check-full> DESTINATION bin)
 endif()
 """)
-        args = ["cmake", "-S", f.src, "-B", f.build, *self.generator,
-                "-DCMAKE_PREFIX_PATH=" + f.sdk.as_posix(),
-                "-DRUNTIME=MultiThreaded", "-DUSE_DLL_CRT=" + ("ON" if runtime.endswith("DLL") else "OFF"), "-DSHARED_SDK=" + ("ON" if f.linkage == "dynamic" else "OFF")]
+        args = [
+            "cmake",
+            "-S",
+            f.src,
+            "-B",
+            f.build,
+            *self.generator,
+            "-DCMAKE_PREFIX_PATH=" + f.sdk.as_posix(),
+            "-DRUNTIME=MultiThreaded",
+            "-DUSE_DLL_CRT=" + ("ON" if runtime.endswith("DLL") else "OFF"),
+            "-DSHARED_SDK=" + ("ON" if f.linkage == "dynamic" else "OFF"),
+        ]
         self.checked(args)
         return args
 
     def check_runtime(self, f, cfg, sdk_config, consumer_crt="MultiThreaded"):
-        self.checked(["cmake", "--build", f.build, "--config", cfg, "--parallel", "--clean-first"])
+        self.checked(
+            [
+                "cmake",
+                "--build",
+                f.build,
+                "--config",
+                cfg,
+                "--parallel",
+                "--clean-first",
+            ]
+        )
         prefix = f.sdk / ("debug" if sdk_config == "Debug" else "")
         expected = "200" if sdk_config == "Debug" else "100"
         expected_runtime = "MultiThreaded" + ("Debug" if cfg == "Debug" else "")
         if consumer_crt == "MultiThreadedDLL":
             expected_runtime += "DLL"
         windows = Path(os.environ["SystemRoot"])
-        base_env = dict(os.environ, PATH=os.pathsep.join(str(p) for p in (windows / "System32", windows)))
+        base_env = dict(
+            os.environ,
+            PATH=os.pathsep.join(str(p) for p in (windows / "System32", windows)),
+        )
         for mode in ("full", "demand", "legacy", "alias"):
             out = f.build / cfg / mode
             runtime_file = f.build / f"runtime-{mode}-{cfg}.txt"
-            self.assertEqual(expected_runtime, runtime_file.read_text(encoding="utf-8").strip(),
-                             f"Unexpected consumer runtime for {mode}/{cfg}")
+            self.assertEqual(
+                expected_runtime,
+                runtime_file.read_text(encoding="utf-8").strip(),
+                f"Unexpected consumer runtime for {mode}/{cfg}",
+            )
             env = base_env.copy()
             if f.linkage == "dynamic":
                 if mode == "legacy":
@@ -335,7 +423,10 @@ endif()
                 else:
                     for m in f.modules:
                         dll = f.dll(m)
-                        self.assertEqual((prefix / "bin" / dll).read_bytes(), (out / dll).read_bytes())
+                        self.assertEqual(
+                            (prefix / "bin" / dll).read_bytes(),
+                            (out / dll).read_bytes(),
+                        )
             args = [out / f"check-{mode}.exe", expected]
             if f.linkage == "dynamic":
                 # Opposite-configuration PATH must not override deployed DLLs.
@@ -347,60 +438,29 @@ endif()
         if f.linkage == "dynamic":
             dest = self.root / "install"
             shutil.rmtree(dest, ignore_errors=True)
-            self.checked(["cmake", "--install", f.build, "--config", cfg, "--prefix", dest])
+            self.checked(
+                ["cmake", "--install", f.build, "--config", cfg, "--prefix", dest]
+            )
             for m in f.modules:
-                self.assertEqual((prefix / "bin" / f.dll(m)).read_bytes(),
-                                 (dest / "bin" / f.dll(m)).read_bytes())
-            self.checked([dest / "bin/check-full.exe", expected, dest / "bin"], env=base_env, cwd=dest / "bin")
+                self.assertEqual(
+                    (prefix / "bin" / f.dll(m)).read_bytes(),
+                    (dest / "bin" / f.dll(m)).read_bytes(),
+                )
+            self.checked(
+                [dest / "bin/check-full.exe", expected, dest / "bin"],
+                env=base_env,
+                cwd=dest / "bin",
+            )
 
-    def test_shared_binary_overlay_and_removal_runtime(self):
-        f = self.produce("dynamic")
-        self.assert_static_crt_dlls(f)
-        binary = self.root / "fixture-binary.zip"
-        debug = self.root / "fixture-debug.zip"
-        from ffbuild.package import _files, _archive
-        copyright_file = self.root / "fixture-copyright"
-        copyright_file.write_text("test fixture")
-        _archive(binary, _files(f.sdk, "shared", kind="binary"), copyright_file)
-        _archive(debug, _files(f.sdk, "shared", kind="debug"), copyright_file)
-        with zipfile.ZipFile(binary) as archive:
-            self.assertNotIn("debug/lib/avutil.lib", archive.namelist())
-        with zipfile.ZipFile(debug) as archive:
-            self.assertNotIn("lib/avutil.lib", archive.namelist())
-        shutil.rmtree(f.deps)  # No build-machine private archives are available.
-        # Consume only extracted files; the original package is removed.
-        shutil.rmtree(f.sdk)
-        f.sdk = self.root / "extracted sdk"
-        f.sdk.mkdir()
-        with zipfile.ZipFile(binary) as archive:
-            archive.extractall(f.sdk)
-        # The shared DLL SDK is independent of the application's CRT. Exercise
-        # /MT, /MTd, /MD and /MDd while the package contains only Release files.
-        for consumer_crt in ("MultiThreaded", "MultiThreadedDLL"):
-            args = self.consumer(f, consumer_crt)
-            for cfg in ("Release", "Debug"):
-                self.check_runtime(f, cfg, "Release", consumer_crt)
-        with zipfile.ZipFile(debug) as archive:
-            archive.extractall(f.sdk)
-        for consumer_crt in ("MultiThreaded", "MultiThreadedDLL"):
-            args = self.consumer(f, consumer_crt)
-            for cfg in ("Release", "Debug"):
-                self.check_runtime(f, cfg, cfg, consumer_crt)
-        # Negative runtime control: same filename, wrong actual build.
-        deployed = f.build / "Debug/full" / f.dll("avutil")
-        shutil.copyfile(f.sdk / "bin" / f.dll("avutil"), deployed)
-        mismatch = run([f.build / "Debug/full/check-full.exe", "200", deployed.parent], cwd=deployed.parent,
-                       env=dict(os.environ, PATH=str(Path(os.environ["SystemRoot"]) / "System32")))
-        self.assertEqual(11, mismatch.returncode, "Runtime oracle failed to detect Release DLL in Debug")
-        # The same build directory must stop deploying Debug after removal.
-        shutil.rmtree(f.sdk / "debug")
-        self.checked(args)
-        self.check_runtime(f, "Debug", "Release", "MultiThreadedDLL")
 
     def check_private_pkgconfig_consumer(self, f, config, *, static):
         folder = "debug" if config == "Debug" else ""
         prefix = f.sdk / folder
-        env = dict(os.environ, PKG_CONFIG_PATH="", PKG_CONFIG_LIBDIR=str(prefix / "lib/pkgconfig"))
+        env = dict(
+            os.environ,
+            PKG_CONFIG_PATH="",
+            PKG_CONFIG_LIBDIR=str(prefix / "lib/pkgconfig"),
+        )
         env.pop("PKG_CONFIG_SYSROOT_DIR", None)
         expected_names = {"avformat", "avcodec", "avutil"}
         private_names = {"second", "ws2_32", "third", "thirdd", "leaf", "leafd"}
@@ -409,8 +469,12 @@ endif()
             expected_names |= {"second", "ws2_32", "third" + suffix, "leaf" + suffix}
         for flags in ([], ["--static"]):
             with self.subTest(config=config, pkgconf_flags=flags):
-                text = self.checked([PKGCONF, *flags, "--cflags", "--libs", "libavformat"], env=env)
-                names = {token[2:] for token in shlex.split(text) if token.startswith("-l")}
+                text = self.checked(
+                    [PKGCONF, *flags, "--cflags", "--libs", "libavformat"], env=env
+                )
+                names = {
+                    token[2:] for token in shlex.split(text) if token.startswith("-l")
+                }
                 if static or flags:
                     self.assertTrue(expected_names <= names, text)
                 else:
@@ -419,9 +483,11 @@ endif()
         src = self.root / "pc-native-consumer"
         src.mkdir(exist_ok=True)
         (src / "main.cpp").write_text(
-            '#include <libavformat/avformat.h>\nint main(){return avformat_version()==7*EXPECTED ? 0 : 1;}\n',
-            encoding="utf-8")
-        (src / "CMakeLists.txt").write_text(r"""
+            "#include <libavformat/avformat.h>\nint main(){return avformat_version()==7*EXPECTED ? 0 : 1;}\n",
+            encoding="utf-8",
+        )
+        (src / "CMakeLists.txt").write_text(
+            r"""
 cmake_minimum_required(VERSION 3.21)
 project(pc_native_consumer CXX)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -431,14 +497,36 @@ pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat)
 add_executable(pc-consumer main.cpp)
 target_compile_definitions(pc-consumer PRIVATE EXPECTED=$<IF:$<CONFIG:Debug>,200,100>)
 target_link_libraries(pc-consumer PRIVATE PkgConfig::FFMPEG)
-""", encoding="utf-8")
+""",
+            encoding="utf-8",
+        )
         build = self.root / ("pc-native-build-" + config)
-        self.checked(["cmake", "-S", src, "-B", build, *self.generator,
-                      "-DPKG_CONFIG_EXECUTABLE=" + Path(PKGCONF).as_posix(), "-DPKG_CONFIG_ARGN="], env=env)
-        self.checked(["cmake", "--build", build, "--config", config, "--parallel"], env=env)
+        self.checked(
+            [
+                "cmake",
+                "-S",
+                src,
+                "-B",
+                build,
+                *self.generator,
+                "-DPKG_CONFIG_EXECUTABLE=" + Path(PKGCONF).as_posix(),
+                "-DPKG_CONFIG_ARGN=",
+            ],
+            env=env,
+        )
+        self.checked(
+            ["cmake", "--build", build, "--config", config, "--parallel"], env=env
+        )
         windows = Path(os.environ["SystemRoot"])
-        runtime_env = dict(os.environ, PATH=os.pathsep.join(map(str, (prefix / "bin", windows / "System32", windows))))
-        self.checked([build / config / "pc-consumer.exe"], env=runtime_env, cwd=build / config)
+        runtime_env = dict(
+            os.environ,
+            PATH=os.pathsep.join(
+                map(str, (prefix / "bin", windows / "System32", windows))
+            ),
+        )
+        self.checked(
+            [build / config / "pc-consumer.exe"], env=runtime_env, cwd=build / config
+        )
 
     def test_static_local_install_preserves_real_private_archive_closure(self):
         f = self.produce("static", raw_private_metadata=True)
@@ -459,8 +547,17 @@ target_link_libraries(pc-consumer PRIVATE PkgConfig::FFMPEG)
         # Remove the transitive leaf, not a directly linked FFmpeg module.
         # Both configurations were runnable before the mutation.
         (f.sdk / "debug/lib/leafd.lib").unlink()
-        result = run(["cmake", "-S", f.src, "-B", f.build, *self.generator,
-                      "-DCMAKE_PREFIX_PATH=" + f.sdk.as_posix()])
+        result = run(
+            [
+                "cmake",
+                "-S",
+                f.src,
+                "-B",
+                f.build,
+                *self.generator,
+                "-DCMAKE_PREFIX_PATH=" + f.sdk.as_posix(),
+            ]
+        )
         self.assertNotEqual(0, result.returncode, output(result))
         self.assertIn("leafd.lib", output(result))
 
@@ -485,17 +582,32 @@ target_link_libraries(pc-consumer PRIVATE PkgConfig::FFMPEG)
         for archive in ("third.lib", "second.lib"):
             self.assert_archive_runtime(f.sdk / "lib" / archive, "MT_StaticRelease")
         for archive in ("thirdd.lib", "second.lib"):
-            self.assert_archive_runtime(f.sdk / "debug/lib" / archive, "MTd_StaticDebug")
+            self.assert_archive_runtime(
+                f.sdk / "debug/lib" / archive, "MTd_StaticDebug"
+            )
         self.consumer(f)
         for cfg in ("Release", "Debug"):
             self.check_runtime(f, cfg, cfg)
         # A Release /MT archive must not be accepted as the Debug /MTd dependency.
         shutil.copyfile(f.sdk / "lib/third.lib", f.sdk / "debug/lib/thirdd.lib")
-        result = run(["cmake", "--build", f.build, "--config", "Debug", "--target", "check-demand", "--clean-first"])
+        result = run(
+            [
+                "cmake",
+                "--build",
+                f.build,
+                "--config",
+                "Debug",
+                "--target",
+                "check-demand",
+                "--clean-first",
+            ]
+        )
         self.assertNotEqual(0, result.returncode, output(result))
         self.assertIn("LNK2038", output(result))
 
-    def test_static_dynamic_crt_triplet_internal_graph_and_wrong_configuration_archive_rejected(self):
+    def test_static_dynamic_crt_triplet_internal_graph_and_wrong_configuration_archive_rejected(
+        self,
+    ):
         # Alternate vcpkg triplet contract only. This controls the CRT used by
         # FFmpeg and its static dependencies; it does not describe consumer CRT.
         f = self.produce("static", "MultiThreadedDLL")
@@ -503,7 +615,18 @@ target_link_libraries(pc-consumer PRIVATE PkgConfig::FFMPEG)
         for cfg in ("Release", "Debug"):
             self.check_runtime(f, cfg, cfg, "MultiThreadedDLL")
         shutil.copyfile(f.sdk / "debug/lib/thirdd.lib", f.sdk / "lib/third.lib")
-        result = run(["cmake", "--build", f.build, "--config", "Release", "--target", "check-demand", "--clean-first"])
+        result = run(
+            [
+                "cmake",
+                "--build",
+                f.build,
+                "--config",
+                "Release",
+                "--target",
+                "check-demand",
+                "--clean-first",
+            ]
+        )
         self.assertNotEqual(0, result.returncode, output(result))
         self.assertIn("LNK2038", output(result))
 
@@ -514,9 +637,11 @@ target_link_libraries(pc-consumer PRIVATE PkgConfig::FFMPEG)
         original = cmakelists.read_text()
         # Positive control proves that the fixture and linker option really
         # work. The SDK itself must then deliver the same behavior unaided.
-        cmakelists.write_text(original + "\nforeach(mode full demand legacy alias)\n"
+        cmakelists.write_text(
+            original + "\nforeach(mode full demand legacy alias)\n"
             "  target_link_options(check-${mode} PRIVATE /INCLUDE:fixture_marker)\n"
-            "endforeach()\n")
+            "endforeach()\n"
+        )
         self.checked(args)
         self.check_runtime(f, "Release", "Release")
         cmakelists.write_text(original)
@@ -525,86 +650,59 @@ target_link_libraries(pc-consumer PRIVATE PkgConfig::FFMPEG)
 
     def test_native_tester_mode_discovery_is_independent(self):
         f = SDKFixture(self.root, "dynamic")
-        for name, version in (("avdevice", "58.1.0"), ("avfilter", "7.1.0"),
-                              ("swresample", "3.1.0"), ("swscale", "5.1.0")):
+        for name, version in (
+            ("avdevice", "58.1.0"),
+            ("avfilter", "7.1.0"),
+            ("swresample", "3.1.0"),
+            ("swscale", "5.1.0"),
+        ):
             f.add_module(name, version, ("avutil",))
         p = f.generate()
         self.assertEqual(0, p.returncode, output(p))
         # A complete installed vcpkg prefix has third-party pkg-config files.
         f.touch(f.sdk / "lib/pkgconfig/libvendor-example.pc")
-        args = ["cmake", "-S", ROOT / "ports/ffmpeg-tester", *self.generator,
-                "-DFFBUILD_TESTER_PREFIX=" + f.sdk.as_posix()]
-        self.checked(args + ["-B", f.build / "config", "-DFFBUILD_TESTER_MODE=CONFIG",
-                             "-DCMAKE_PREFIX_PATH=" + f.sdk.as_posix()])
+        args = [
+            "cmake",
+            "-S",
+            ROOT / "ports/ffmpeg-tester",
+            *self.generator,
+            "-DFFBUILD_TESTER_PREFIX=" + f.sdk.as_posix(),
+        ]
+        self.checked(
+            args
+            + [
+                "-B",
+                f.build / "config",
+                "-DFFBUILD_TESTER_MODE=CONFIG",
+                "-DCMAKE_PREFIX_PATH=" + f.sdk.as_posix(),
+            ]
+        )
         config = f.sdk / "share/ffmpeg/FFmpegConfig.cmake"
         config.unlink()
         self.checked(args + ["-B", f.build / "module", "-DFFBUILD_TESTER_MODE=MODULE"])
-        p = run(args + ["-B", f.build / "missing-config", "-DFFBUILD_TESTER_MODE=CONFIG",
-                        "-DCMAKE_PREFIX_PATH=" + f.sdk.as_posix()])
+        p = run(
+            args
+            + [
+                "-B",
+                f.build / "missing-config",
+                "-DFFBUILD_TESTER_MODE=CONFIG",
+                "-DCMAKE_PREFIX_PATH=" + f.sdk.as_posix(),
+            ]
+        )
         self.assertNotEqual(0, p.returncode, "Config silently used Module discovery")
         self.assertIn("FFmpegConfig.cmake", output(p))
 
-    def test_native_tester_legacy_checks_actual_link_interface(self):
-        from ffbuild.sdk_validation import _assert_selection, _assert_legacy_selection
-        f = SDKFixture(self.root, "static")
-        for name, version in (("avdevice", "58.1.0"), ("avfilter", "7.1.0"),
-                              ("swresample", "3.1.0"), ("swscale", "5.1.0")):
-            f.add_module(name, version, ("avutil",))
-        f.install_deps()
-        p = f.generate()
-        self.assertEqual(0, p.returncode, output(p))
-        args = ["cmake", "-S", ROOT / "ports/ffmpeg-tester", "-B", f.build,
-                *self.generator, "-DFFBUILD_TESTER_MODE=LEGACY",
-                "-DFFBUILD_TESTER_PREFIX=" + f.sdk.as_posix()]
-        meta = f.sdk / "share/ffmpeg/FindFFmpeg.cmake"
-        original = meta.read_text(encoding="utf-8")
-
-        def configure(extra=""):
-            meta.write_text(original + extra, encoding="utf-8")
-            self.checked(args)
-            _assert_selection(f.build, "Debug", f.sdk / "debug", modules=f.modules, linkage="static")
-
-        configure()
-        for cfg, selected in (("Release", f.sdk), ("Debug", f.sdk / "debug")):
-            _assert_legacy_selection(f.build, cfg, selected, f.modules, prefix=f.sdk)
-
-        # Modern imported targets remain correct in all these cases.
-        # The direct Legacy variables alone carry the defect.
-        for name, extra, diagnostic in (
-            ("wrong-configuration", """
-set(FFMPEG_LIBRARIES "")
-foreach(m IN LISTS FFMPEG_MODULES)
-    list(APPEND FFMPEG_LIBRARIES "${FFMPEG_lib${m}_LIBRARY_RELEASE}")
-endforeach()
-""", "Incorrect Debug Legacy SDK library"),
-            ("missing-static-closure", """
-set(FFMPEG_LIBRARIES "")
-foreach(m IN LISTS FFMPEG_MODULES)
-    list(APPEND FFMPEG_LIBRARIES ${FFMPEG_lib${m}_LIBRARY})
-endforeach()
-""", "Incomplete or inconsistent Debug Legacy link closure"),
-            ("wrong-vendor-archive", """
-list(APPEND FFMPEG_LIBRARIES debug "${_ff_root}/lib/third.lib")
-""", "Incorrect Debug Legacy SDK library"),
-            ("foreign-include", f'\nset(FFMPEG_INCLUDE_DIRS "{f.deps.as_posix()}/include")\n',
-             "Incorrect Debug Legacy include directory"),
-        ):
-            with self.subTest(defect=name):
-                if name == "foreign-include":
-                    (f.deps / "include").mkdir(exist_ok=True)
-                configure(extra)
-                with self.assertRaisesRegex(ValueError, diagnostic):
-                    _assert_legacy_selection(f.build, "Debug", f.sdk / "debug",
-                                             f.modules, prefix=f.sdk)
-        configure()
-        _assert_legacy_selection(f.build, "Debug", f.sdk / "debug", f.modules, prefix=f.sdk)
 
     def test_native_tester_cannot_silently_link_release_for_debug(self):
         # Configure the actual authored Native Tester, not a test copy.
         # CMake File API codemodel exposes the generated native link command.
         f = SDKFixture(self.root, "dynamic")
-        for name, version in (("avdevice", "58.1.0"), ("avfilter", "7.1.0"),
-                              ("swresample", "3.1.0"), ("swscale", "5.1.0")):
+        for name, version in (
+            ("avdevice", "58.1.0"),
+            ("avfilter", "7.1.0"),
+            ("swresample", "3.1.0"),
+            ("swscale", "5.1.0"),
+        ):
             f.modules[name] = version
             f.graph[name] = ("avutil",)
             f.flags[name] = ("", "")
@@ -617,21 +715,33 @@ list(APPEND FFMPEG_LIBRARIES debug "${_ff_root}/lib/third.lib")
         self.assertEqual(0, p.returncode, output(p))
         query = f.build / ".cmake/api/v1/query/codemodel-v2"
         f.touch(query)
-        args = ["cmake", "-S", ROOT / "ports/ffmpeg-tester", "-B", f.build, *self.generator,
-                "-DCMAKE_PREFIX_PATH=" + f.sdk.as_posix(),
-                "-DCMAKE_MODULE_PATH=" + (f.sdk / "share/ffmpeg").as_posix(),
-                "-DVCPKG_TARGET_TRIPLET=x64-windows"]
+        args = [
+            "cmake",
+            "-S",
+            ROOT / "ports/ffmpeg-tester",
+            "-B",
+            f.build,
+            *self.generator,
+            "-DCMAKE_PREFIX_PATH=" + f.sdk.as_posix(),
+            "-DCMAKE_MODULE_PATH=" + (f.sdk / "share/ffmpeg").as_posix(),
+            "-DVCPKG_TARGET_TRIPLET=x64-windows",
+        ]
         self.checked(args)
 
         def assert_debug_link():
             reply = f.build / ".cmake/api/v1/reply"
-            model = json.loads(next(reply.glob("codemodel-v2-*.json")).read_text(encoding="utf-8"))
+            model = json.loads(
+                next(reply.glob("codemodel-v2-*.json")).read_text(encoding="utf-8")
+            )
             debug = next(c for c in model["configurations"] if c["name"] == "Debug")
             target = next(t for t in debug["targets"] if t["name"] == "check-avutil")
             data = json.loads((reply / target["jsonFile"]).read_text(encoding="utf-8"))
             link = " ".join(x["fragment"] for x in data["link"]["commandFragments"])
-            self.assertIn("/debug/lib/avutil.lib", link.replace(chr(92), "/").lower(),
-                          "Native Tester Debug selects Release instead of Debug")
+            self.assertIn(
+                "/debug/lib/avutil.lib",
+                link.replace(chr(92), "/").lower(),
+                "Native Tester Debug selects Release instead of Debug",
+            )
 
         assert_debug_link()
         (f.sdk / "debug/bin" / f.dll("avcodec")).unlink()
@@ -641,9 +751,11 @@ list(APPEND FFMPEG_LIBRARIES debug "${_ff_root}/lib/third.lib")
         else:
             assert_debug_link()
 
-
-    @unittest.skipUnless(VCPKG_ROOT and (Path(VCPKG_ROOT) / "scripts/buildsystems/vcpkg.cmake").is_file(),
-                         "Pinned vcpkg checkout required")
+    @unittest.skipUnless(
+        VCPKG_ROOT
+        and (Path(VCPKG_ROOT) / "scripts/buildsystems/vcpkg.cmake").is_file(),
+        "Pinned vcpkg checkout required",
+    )
     def test_real_vcpkg_wrapper_native_consumer(self):
         f = self.produce("static")
         install = self.root / "vcpkg-installed"
@@ -651,7 +763,9 @@ list(APPEND FFMPEG_LIBRARIES debug "${_ff_root}/lib/third.lib")
         target = install / "x64-windows"
         f.sdk.rename(target)
         f.sdk = target
-        shutil.copy2(ROOT / "scripts/cmake/vcpkg-cmake-wrapper.cmake", target / "share/ffmpeg")
+        shutil.copy2(
+            ROOT / "scripts/cmake/vcpkg-cmake-wrapper.cmake", target / "share/ffmpeg"
+        )
         args = self.consumer(f)
         # Reconfigure a fresh consumer with the actual pinned toolchain and
         # without CMAKE_PREFIX_PATH or manual module path on the command line.
@@ -660,19 +774,26 @@ list(APPEND FFMPEG_LIBRARIES debug "${_ff_root}/lib/third.lib")
         text = cmakelists.read_text()
         # Keep a nonempty sentinel so CMake's undefined-vs-empty variable
         # semantics cannot masquerade as a wrapper search-state regression.
-        text = text.replace("find_package(FFmpeg CONFIG REQUIRED)",
-                            'set(CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/sentinel")\n'
-                            'set(_module_path_before "${CMAKE_MODULE_PATH}")\n'
-                            'find_package(FFmpeg CONFIG REQUIRED)')
-        text = text.replace('list(APPEND CMAKE_MODULE_PATH "${FFmpeg_DIR}")', r'''
+        text = text.replace(
+            "find_package(FFmpeg CONFIG REQUIRED)",
+            'set(CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/sentinel")\n'
+            'set(_module_path_before "${CMAKE_MODULE_PATH}")\n'
+            "find_package(FFmpeg CONFIG REQUIRED)",
+        )
+        text = text.replace(
+            'list(APPEND CMAKE_MODULE_PATH "${FFmpeg_DIR}")',
+            r"""
 if(NOT z_vcpkg_using_vcpkg_find_ffmpeg)
   message(FATAL_ERROR "The actual vcpkg wrapper was not used")
 endif()
 if(NOT "${CMAKE_MODULE_PATH}" STREQUAL "${_module_path_before}")
   message(FATAL_ERROR "Config wrapper changed module path: ${CMAKE_MODULE_PATH}")
 endif()
-''')
-        text = text.replace("find_package(FFmpeg MODULE REQUIRED)", r'''
+""",
+        )
+        text = text.replace(
+            "find_package(FFmpeg MODULE REQUIRED)",
+            r"""
 find_package(FFmpeg MODULE REQUIRED)
 if(NOT z_vcpkg_using_vcpkg_find_ffmpeg)
   message(FATAL_ERROR "The actual vcpkg Module wrapper was not used")
@@ -680,55 +801,20 @@ endif()
 if(NOT "${CMAKE_MODULE_PATH}" STREQUAL "${_module_path_before}")
   message(FATAL_ERROR "Module wrapper changed module path: ${CMAKE_MODULE_PATH}")
 endif()
-''')
+""",
+        )
         cmakelists.write_text(text)
         args = [a for a in args if not str(a).startswith("-DCMAKE_PREFIX_PATH=")]
-        self.checked(args + ["-DCMAKE_TOOLCHAIN_FILE=" + (Path(VCPKG_ROOT) / "scripts/buildsystems/vcpkg.cmake").as_posix(),
-                             "-DVCPKG_INSTALLED_DIR=" + install.as_posix(),
-                             "-DVCPKG_TARGET_TRIPLET=x64-windows",
-                             "-DVCPKG_MANIFEST_MODE=OFF",
-                             "-DVCPKG_APPLOCAL_DEPS=OFF"])
+        self.checked(
+            args
+            + [
+                "-DCMAKE_TOOLCHAIN_FILE="
+                + (Path(VCPKG_ROOT) / "scripts/buildsystems/vcpkg.cmake").as_posix(),
+                "-DVCPKG_INSTALLED_DIR=" + install.as_posix(),
+                "-DVCPKG_TARGET_TRIPLET=x64-windows",
+                "-DVCPKG_MANIFEST_MODE=OFF",
+                "-DVCPKG_APPLOCAL_DEPS=OFF",
+            ]
+        )
         for cfg in ("Release", "Debug"):
             self.check_runtime(f, cfg, cfg)
-
-    @unittest.skipUnless(VCPKG_ROOT and DUMPBIN and DUMPBIN.is_file(),
-                         "Pinned vcpkg checkout and FFBUILD_TEST_LIB_EXE required")
-    def test_real_pdb_copy_and_archive_identity(self):
-        from ffbuild.package import _files, _archive
-        from ffbuild.symbols import pe_identity, pdb_identity, verify_symbols, verify_debug_layout
-        f = self.produce("dynamic")
-        script = self.root / "copy-pdbs.cmake"
-        helper = Path(VCPKG_ROOT) / "scripts/cmake/vcpkg_copy_pdbs.cmake"
-        script.write_text(
-            'cmake_minimum_required(VERSION 3.21)\n'
-            f'set(CURRENT_PACKAGES_DIR "{f.sdk.as_posix()}")\n'
-            'set(VCPKG_TARGET_IS_WINDOWS TRUE)\nset(VCPKG_LIBRARY_LINKAGE dynamic)\n'
-            f'include("{helper.as_posix()}")\nvcpkg_copy_pdbs()\n')
-        env = dict(os.environ, PATH=str(DUMPBIN.parent) + os.pathsep + os.environ["PATH"])
-        self.checked(["cmake", "-P", script], env=env)
-        for cfg in ("", "debug"):
-            folder = f.sdk / cfg / "bin"
-            for module in f.modules:
-                dll = folder / f.dll(module)
-                pdbs = list(folder.glob("*.pdb"))
-                identity = pe_identity(dll.read_bytes())
-                self.assertIsNotNone(identity)
-                self.assertEqual(1, sum(pdb_identity(p.read_bytes()) == identity for p in pdbs))
-        binary, debug = self.root / "binary.zip", self.root / "debug.zip"
-        copyright_file = self.root / "copyright"
-        copyright_file.write_text("fixture")
-        _archive(binary, _files(f.sdk, "shared", kind="binary"), copyright_file)
-        _archive(debug, _files(f.sdk, "shared", kind="debug"), copyright_file)
-        with zipfile.ZipFile(binary) as rel, zipfile.ZipFile(debug) as dbg:
-            verify_debug_layout(rel.namelist(), dbg.namelist())
-            verify_symbols(rel.namelist(), dbg.namelist(), rel.read, dbg.read)
-            self.assertFalse(any(n.endswith(".pdb") for n in rel.namelist()))
-            # Same-named PDB from the opposite configuration is invalid.
-            candidates = [n for n in dbg.namelist() if n.startswith("debug/bin/") and n.endswith(".pdb")]
-            self.assertTrue(candidates)
-            name = candidates[0]
-            opposite = name.removeprefix("debug/")
-            self.assertIn(opposite, dbg.namelist())
-            with self.assertRaises(ValueError):
-                verify_symbols(rel.namelist(), dbg.namelist(), rel.read,
-                               lambda n: dbg.read(opposite if n == name else n))

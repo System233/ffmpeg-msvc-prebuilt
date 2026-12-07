@@ -467,7 +467,7 @@ Production packaging and SDK acceptance now use one command, after the
 native vcpkg build has completed and the worker environment is loaded:
 
 ```
-python -m ffbuild.ci worker-package
+python -m ffbuild package
 ```
 
 It validates the installed SDK for static builds, creates and checks the

@@ -169,6 +169,16 @@
           "type": "string",
           "pattern": "^[0-9a-f]{64}$",
           "description": "Project build recipe identity, independent of native vcpkg ABI."
+        },
+        "source_pin": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["repository", "ref", "sha512"],
+          "properties": {
+            "repository": {"const": "ffmpeg/ffmpeg"},
+            "ref": {"type": "string", "minLength": 1},
+            "sha512": {"type": "string", "pattern": "^[0-9a-f]{128}$"}
+          }
         }
       },
       "dependentRequired": {

@@ -11,7 +11,7 @@ The catalog schema changes only for incompatible storage changes. Compatible add
 
 ## Release catalog
 
-`index.schema.json` validates root `index.json`; `shard.schema.json` validates `releases/<version>.json` and `master/<year>.json`. Root contains only shard discovery keys. A release and its asset records exist in one shard only. Stable shards contain explicit boolean `lts` (project release-family classification, not a statement of official upstream support duration or current support); snapshot shards use false. The project classifies 4.4, 5.1, 7.1 and 9.1 as LTS families; 4.4 and 9.1 are catalog policy choices, not assertions of a formal upstream designation. Run `python -m ffbuild refresh-lts --data-dir data` to refresh classifications without changing ZIPs, digests, tags or ABIs.
+`index.schema.json` validates root `index.json`; `shard.schema.json` validates `releases/<version>.json` and `master/<year>.json`. Root contains only shard discovery keys. A release and its asset records exist in one shard only. Stable shards contain explicit boolean `lts` (project release-family classification, not a statement of official upstream support duration or current support); snapshot shards use false. The project classifies 4.4, 5.1, 7.1 and 9.1 as LTS families; 4.4 and 9.1 are catalog policy choices, not assertions of a formal upstream designation. The release script applies this classification when creating a new shard; changing the classification policy does not alter ZIPs, digests, tags or ABIs.
 
 New variants have a full SHA256 recipe_hash independent of the native vcpkg ABI.
 Reuse requires the matching recipe and exact source pin. CI, test code and

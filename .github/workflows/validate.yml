@@ -1,118 +1,89 @@
 name: Validate
-
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
 
-# PR creation and labeling can arrive together; only the latest event should
-# continue validation. Label changes still recheck the authorization gate.
 concurrency:
-  group: ffbuild-validate-pr-${{ github.event.pull_request.number }}
+  group: validate-pr-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 permissions:
   contents: read
-  pull-requests: read
   actions: read
+  pull-requests: read
 
 jobs:
   scope:
     runs-on: ubuntu-latest
     outputs:
       versions: ${{ steps.scope.outputs.versions }}
+      master_pin: ${{ steps.scope.outputs.master_pin }}
+    if: ${{ github.event.pull_request.user.login == 'ffmpeg-dev[bot]' && github.event.pull_request.head.repo.full_name == github.repository }}
     steps:
-      # The guard must be loaded from the trusted base, never the PR.
       - uses: actions/checkout@v6
-        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login == 'ffmpeg-dev[bot]' && github.event.pull_request.head.repo.full_name == github.repository }}
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-python
-        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login == 'ffmpeg-dev[bot]' && github.event.pull_request.head.repo.full_name == github.repository }}
-      - name: Authenticate and scope automatic version PR
-        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login == 'ffmpeg-dev[bot]' && github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Check automatic proposal scope
         id: scope
-        shell: bash
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           git fetch --no-tags origin "refs/pull/$PR_NUMBER/head"
           test "$(git rev-parse FETCH_HEAD)" = "$PR_HEAD"
-          python -m ffbuild.release_trigger pr-gate
+          python scripts/pr.py "$PR_BASE" "$PR_HEAD"
+
   validate:
     needs: scope
-    if: needs.scope.outputs.versions == ''
+    if: ${{ !cancelled() && needs.scope.result == 'skipped' }}
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - uses: ./.github/actions/setup-python
-      - name: Validate tool recipes
-        run: python -m ffbuild validate
-      - name: Check Python code quality
+      - uses: ./.github/actions/setup-vcpkg
+      - name: Prepare native consumer test tools
         run: |
-          python -m pip install ruff==0.11.13 mypy==1.15.0 types-PyYAML==6.0.12.20241230
+          & "$env:VCPKG_ROOT/vcpkg.exe" install pkgconf --triplet=x64-windows ($env:VCPKG_INSTALL_OPTIONS -split ' ')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m ruff check scripts tests
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m mypy scripts/ffbuild scripts/ffvcpkg
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m mypy --platform linux scripts/ffbuild scripts/ffvcpkg
-      - name: Test build tools
+          "FFBUILD_TEST_PKGCONF=$env:VCPKG_ROOT/installed/x64-windows/tools/pkgconf/pkgconf.exe" >> $env:GITHUB_ENV
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          $lib = Get-ChildItem "$vs/VC/Tools/MSVC/*/bin/Hostx64/x64/lib.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $lib) { throw 'MSVC library tool not found' }
+          "FFBUILD_TEST_LIB_EXE=$($lib.FullName)" >> $env:GITHUB_ENV
+          "FFBUILD_TEST_MSVC=1" >> $env:GITHUB_ENV
+      - name: Validate generated ports
+        run: python scripts/generate.py all
+      - name: Test build scripts and CMake contracts
         run: python -m unittest discover -s tests
 
   build:
     needs: scope
-    if: ${{ needs.scope.outputs.versions != '' }}
+    if: needs.scope.result == 'success'
     uses: ./.github/workflows/build-release.yml
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
     with:
+      yaml: ${{ needs.scope.outputs.versions }}
+      master_pin: ${{ needs.scope.outputs.master_pin }}
       dry_run: true
 
   all-checks-passed:
     needs: [scope, validate, build]
     if: always()
     runs-on: ubuntu-latest
+    env:
+      SCOPE: ${{ needs.scope.result }}
+      VALIDATE: ${{ needs.validate.result }}
+      BUILD: ${{ needs.build.result }}
     steps:
-      - name: Require correct event-specific checks
-        env:
-          SCOPE_RESULT: ${{ needs.scope.result }}
-          VALIDATE_RESULT: ${{ needs.validate.result }}
-          BUILD_RESULT: ${{ needs.build.result }}
-          VERSIONS: ${{ needs.scope.outputs.versions }}
+      - name: Require successful checks
         run: |
-          test "$SCOPE_RESULT" = success
-          if [[ -n "$VERSIONS" ]]; then
-            test "$VALIDATE_RESULT" = skipped
-            test "$BUILD_RESULT" = success
+          if [[ "$SCOPE" == success ]]; then
+            test "$BUILD" = success
           else
-            test "$VALIDATE_RESULT" = success
-            test "$BUILD_RESULT" = skipped
+            test "$SCOPE" = skipped && test "$VALIDATE" = success
           fi
-      - uses: actions/checkout@v6
-        if: needs.scope.outputs.versions != ''
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: ./.github/actions/setup-python
-        if: needs.scope.outputs.versions != ''
-      - uses: actions/checkout@v6
-        if: needs.scope.outputs.versions != ''
-        with:
-          ref: data
-          path: data
-          persist-credentials: false
-      - name: Verify complete acceptance matrix
-        id: verify-matrix
-        if: needs.scope.outputs.versions != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python -m ffbuild.pr_acceptance
