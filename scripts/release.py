@@ -1,0 +1,289 @@
+"""Publish a complete version matrix and update the public Data index."""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+from package import asset_names, file_hash
+from plan import LTS, digest, number, settings
+
+
+def run(*args, cwd=None):
+    subprocess.run(args, cwd=cwd, check=True)
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True).strip()
+
+
+def collect(plan, artifacts, day, output, repository):
+    expected = {f"{triplet}-{linkage}-{mode}"
+                for triplet in settings()["TRIPLETS"].split()
+                for linkage in settings()["LINKAGES"].split()
+                for mode in settings()["LICENSES"].split()}
+    if len(plan["targets"]) != len(expected) or {r["slot"] for r in plan["targets"]} != expected:
+        raise ValueError("Release requires the complete public target matrix")
+    output.mkdir(parents=True, exist_ok=True)
+    variants = {}
+    for row in plan["targets"]:
+        slot = row["slot"]
+        folder = artifacts / f"{plan['version']}-{slot}"
+        reuse = row.get("reuse")
+        variant = dict(reuse) if reuse else json.loads((folder / "variant.json").read_text(encoding="utf-8"))
+        if (variant["format"] != 1 or variant["recipe_hash"] != row["recipe_hash"]
+                or variant["source_pin"] != plan["source"] or variant.get("note")):
+            raise ValueError(f"Wrong artifact identity: {slot}")
+        if not reuse and variant["date"] != day:
+            raise ValueError(f"Wrong build date: {slot}")
+        kinds = asset_names(plan["version"], slot, variant["date"])
+        if set(variant) & {"binary", "debug", "develop"} != set(kinds):
+            raise ValueError(f"Wrong distribution asset set: {slot}")
+        for kind, name in kinds.items():
+            asset = variant[kind]
+            if asset["file"] != name:
+                raise ValueError(f"Wrong asset filename: {slot}")
+            if reuse:
+                prefix = f"https://github.com/{repository}/releases/download/"
+                url = asset["url"]
+                if not url.startswith(prefix) or not url.endswith("/" + name):
+                    raise ValueError("Published asset belongs to a different repository")
+                tag = url[len(prefix):].split("/")[0]
+                run("gh", "release", "download", tag, "--repo", repository,
+                    "--pattern", name, "--dir", str(output))
+                path = output / name
+            else:
+                path = folder / name
+            if path.stat().st_size != asset["size"] or file_hash(path) != asset["sha256"]:
+                raise ValueError(f"Corrupt asset: {name}")
+            if not reuse:
+                shutil.copyfile(path, output / name)
+        variants[slot] = variant
+    return variants
+
+
+def register(data, version, release):
+    snapshot = version == "master"
+    kind, key = ("master", int(release["date"][:4])) if snapshot else ("releases", version)
+    path = data / kind / f"{key}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shard = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {
+        "year" if snapshot else "version": key,
+        "lts": not snapshot and ".".join(version.split(".")[:2]) in LTS, "releases": []}
+    shard["releases"] = [release, *(r for r in shard["releases"] if r["tag"] != release["tag"])]
+    header = [f"  {json.dumps(k)}: {json.dumps(v, ensure_ascii=False)},"
+              for k, v in shard.items() if k != "releases"]
+    rows = ["    " + json.dumps(r, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            for r in shard["releases"]]
+    path.write_text("{\n" + "\n".join(header) + '\n  "releases": [\n' + ",\n".join(rows) + "\n  ]\n}\n", encoding="utf-8")
+    index_path = data / "index.json"
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    index[kind] = sorted(set(index[kind]) | {key}, key=(None if snapshot else number), reverse=True)
+    index_path.write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
+
+
+def push_data(data, tag):
+    run("git", "add", "-A", cwd=data)
+    if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=data).returncode:
+        run("git", "commit", "-m", f"Release {tag}", cwd=data)
+        run("git", "push", "origin", "HEAD:data", cwd=data)
+
+
+def release_by_tag(repository, tag):
+    response = subprocess.run(["gh", "api", f"repos/{repository}/releases/tags/{tag}"],
+                              capture_output=True, text=True)
+    if not response.returncode:
+        return json.loads(response.stdout)
+    if "HTTP 404" not in response.stderr:
+        raise RuntimeError(response.stderr)
+    pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp",
+        f"repos/{repository}/releases?per_page=100"], text=True))
+    matches = [item for page in pages for item in page if item["tag_name"] == tag]
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous Release: {tag}")
+    return matches[0] if matches else None
+
+
+def verify_assets(response, release, draft=False, partial=False):
+    expected = {asset["file"]: asset for variant in release["variants"].values()
+                for kind, asset in variant.items() if kind in ("binary", "debug")}
+    if (response["draft"] != draft or response["tag_name"] != release["tag"]
+            or response["prerelease"] != ("version" in release)):
+        raise ValueError("Release state or identity differs")
+    actual = {asset["name"]: asset for asset in response["assets"]}
+    if not actual.keys() <= expected.keys() or (not partial and set(expected) != set(actual)):
+        raise ValueError("Release assets differ")
+    for name, remote in actual.items():
+        asset = expected[name]
+        if remote["size"] != asset["size"] or remote.get("digest") != "sha256:" + asset["sha256"]:
+            raise ValueError(f"Published asset digest mismatch: {name}")
+        if remote["browser_download_url"] != asset["url"]:
+            raise ValueError(f"Published asset URL mismatch: {name}")
+    return sorted(expected.keys() - actual.keys())
+
+
+def verify_remote(repository, release):
+    response = release_by_tag(repository, release["tag"])
+    if response is None:
+        raise ValueError("Release not found")
+    verify_assets(response, release)
+
+
+def release_title(release):
+    name = "FFmpeg Master" if "version" in release else f"FFmpeg {release['tag'].split('-')[1]}"
+    revision = re.search(r"R\d+$", release["tag"])
+    return f"{name} (MSVC Prebuilt) — {release['date']}" + (f" {revision[0]}" if revision else "")
+
+
+def release_notes(release, source, repository):
+    variants = release["variants"]
+    lines = ["Prebuilt FFmpeg binaries for Windows, built with MSVC and vcpkg.",
+             "", "## Downloads", "",
+             "| Architecture | Shared LGPL | Shared GPL | Static LGPL | Static GPL |",
+             "| --- | --- | --- | --- | --- |"]
+    for arch in ("x64", "arm64", "x86", "arm"):
+        cells = []
+        for linkage in ("shared", "static"):
+            for mode in ("lgpl", "gpl"):
+                variant = variants[f"{arch}-windows-{linkage}-{mode}"]
+                cells.append(" · ".join(f"[{kind.title()}]({variant[kind]['url']})"
+                                        for kind in ("binary", "debug") if kind in variant))
+        lines.append("| " + " | ".join([arch.upper(), *cells]) + " |")
+    upstream = "https://github.com/" + source["repository"]
+    ref = source["ref"]
+    source_link = (f"[FFmpeg {release['version']}]({upstream}/commit/{ref}) ({ref[:12]})"
+                   if "version" in release else f"[FFmpeg {ref}]({upstream}/tree/{ref})")
+    lines.extend(["", "**Binary:** Includes executables (Shared also includes DLLs, headers and import libraries).",
+                  "**Debug:** Adds debug libraries and PDBs to the matching Binary. Extract both archives into the same directory.",
+                  "", "License notices and an SPDX SBOM are included in each archive.",
+                  "", "## Source and build", "", "**Source:** " + source_link])
+    if os.environ.get("GITHUB_RUN_ID"):
+        url = f"https://github.com/{repository}/actions/runs/{os.environ['GITHUB_RUN_ID']}/attempts/{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}"
+        lines.append(f"**Build:** [GitHub Actions]({url})")
+    return "\n".join(lines)
+
+
+def upload_release(repository, release, output, notes, latest):
+    tag = release["tag"]
+    response = release_by_tag(repository, tag)
+    if response is not None and not response["draft"]:
+        verify_assets(response, release)
+        return
+    marker = "\n\n<!-- ffbuild-batch: " + digest(release) + " -->"
+    if response is not None and not (response.get("body") or "").endswith(marker):
+        raise ValueError("Existing draft does not belong to the verified batch")
+    owned = None
+    try:
+        if response is None:
+            # No staging until every local matrix artifact has been verified.
+            fields = {"tag_name": tag, "name": release_title(release), "body": notes + marker,
+                      "target_commitish": os.environ["GITHUB_SHA"], "draft": True,
+                      "prerelease": "version" in release}
+            response = json.loads(subprocess.check_output(
+                ["gh", "api", "--method", "POST", f"repos/{repository}/releases", "--input", "-"],
+                input=json.dumps(fields), text=True))
+        owned = response["id"]
+        missing = verify_assets(response, release, draft=True, partial=True)
+        if missing:
+            run("gh", "release", "upload", tag, "--repo", repository,
+                *map(str, (output / name for name in missing)))
+        verify_assets(release_by_tag(repository, tag), release, draft=True)
+        run("gh", "release", "edit", tag, "--repo", repository, "--draft=false",
+            "--title", release_title(release), "--notes", notes, f"--latest={'true' if latest else 'false'}")
+        verify_remote(repository, release)
+    except Exception:
+        if owned is not None:
+            current = release_by_tag(repository, tag)
+            if current and current["id"] == owned and current["draft"] and (current.get("body") or "").endswith(marker):
+                run("gh", "api", "--method", "DELETE", f"repos/{repository}/releases/{owned}")
+        raise
+
+
+def release_record(plan, variants, day, tag, repository):
+    release = {"tag": tag, "date": day, "variants": {}}
+    if plan["version"] == "master":
+        release.update(version=plan["pin"]["version"], commit=plan["pin"]["ref"])
+    for slot, variant in variants.items():
+        assets = {kind: {**variant[kind], "url":
+                  f"https://github.com/{repository}/releases/download/{tag}/{variant[kind]['file']}"}
+                  for kind in ("binary", "debug") if kind in variant}
+        release["variants"][slot] = {**variant, **assets}
+    return release
+
+
+def publication_tag(plan, variants, day, repository, commit):
+    base = f"ffmpeg-{plan['version']}-{day[2:].replace('-', '')}"
+    refs = {ref: sha for sha, ref in (line.split() for line in
+            git("ls-remote", "--tags", "origin", f"refs/tags/{base}*").splitlines())}
+    revision = 1
+    while True:
+        tag = base if revision == 1 else base + "R" + str(revision)
+        ref = "refs/tags/" + tag
+        release = release_record(plan, variants, day, tag, repository)
+        if ref not in refs:
+            return release, False
+        if refs.get(ref + "^{}") == commit:
+            run("git", "fetch", "--no-tags", "origin", f"{ref}:{ref}")
+            try:
+                annotation = json.loads(git("for-each-ref", "--format=%(contents)", ref))
+            except json.JSONDecodeError:
+                annotation = None
+            if annotation == {"repository_commit": commit, "release": release, "batch": digest(release)}:
+                return release, True
+        revision += 1
+
+
+def publish(plan, artifacts, day, data, output):
+    repository = os.environ["GITHUB_REPOSITORY"]
+    version = plan["version"]
+    variants = collect(plan, artifacts, day, output, repository)
+    commit = os.environ["GITHUB_SHA"]
+    if git("rev-parse", "HEAD") != commit:
+        raise ValueError("Publication checkout differs from build checkout")
+    release, existing = publication_tag(plan, variants, day, repository, commit)
+    tag = release["tag"]
+    notes = release_notes(release, plan["source"], repository)
+    index = json.loads((data / "index.json").read_text(encoding="utf-8"))
+    latest = version != "master" and number(version) >= max(map(number, index["releases"]), default=(0, 0, 0))
+    # All matrix archives were checked before creating any tag or release.
+    if not existing:
+        annotation = {"repository_commit": commit, "release": release, "batch": digest(release)}
+        run("gh", "auth", "setup-git")
+        run("git", "tag", "-a", tag, commit, "-m", json.dumps(annotation, separators=(",", ":")))
+        run("git", "push", "origin", "refs/tags/" + tag)
+    upload_release(repository, release, output, notes, latest)
+    register(data, version, release)
+    push_data(data, tag)
+
+
+def recover(tag, data):
+    run("git", "fetch", "origin", f"refs/tags/{tag}:refs/tags/{tag}")
+    annotation = json.loads(git("for-each-ref", "--format=%(contents)", f"refs/tags/{tag}"))
+    release = annotation["release"]
+    if annotation["batch"] != digest(release) or git("rev-parse", tag + "^{commit}") != annotation["repository_commit"]:
+        raise ValueError("Invalid release annotation")
+    if release["tag"] != tag:
+        raise ValueError("Tag and release annotation differ")
+    verify_remote(os.environ["GITHUB_REPOSITORY"], release)
+    version = re.fullmatch(r"ffmpeg-(master|\d+\.\d+(?:\.\d+)?)-\d{6}(?:R\d+)?", tag)[1]
+    register(data, version, release)
+    push_data(data, tag)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plan", type=Path)
+    parser.add_argument("--artifacts", type=Path, default=Path("artifacts"))
+    parser.add_argument("--date")
+    parser.add_argument("--data", type=Path, default=Path("data"))
+    parser.add_argument("--output", type=Path, default=Path("publication"))
+    parser.add_argument("--recover")
+    args = parser.parse_args()
+    if os.environ.get("GITHUB_REF") != "refs/heads/main":
+        parser.error("Publication and recovery are only permitted on main")
+    if args.recover:
+        recover(args.recover, args.data)
+    else:
+        publish(json.loads(args.plan.read_text(encoding="utf-8")), args.artifacts, args.date, args.data, args.output)

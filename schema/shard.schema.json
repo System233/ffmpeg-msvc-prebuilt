@@ -164,20 +164,35 @@
         "note": {
           "const": "legacy-lgpl-licensing",
           "description": "Historical LGPL licensing notice; localized explanation and update-history link."
+        },
+        "recipe_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Project build recipe identity, independent of native vcpkg ABI."
+        },
+        "source_pin": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["repository", "ref", "sha512"],
+          "properties": {
+            "repository": {"const": "ffmpeg/ffmpeg"},
+            "ref": {"type": "string", "minLength": 1},
+            "sha512": {"type": "string", "pattern": "^[0-9a-f]{128}$"}
+          }
         }
       },
       "dependentRequired": {
         "abi": [
           "format"
         ],
-        "format": [
-          "abi"
-        ],
         "date": [
-          "abi"
+          "format"
         ],
         "recipe_abi": [
           "abi",
+          "format"
+        ],
+        "recipe_hash": [
           "format"
         ]
       },
@@ -198,7 +213,6 @@
           },
           "then": {
             "required": [
-              "abi",
               "format"
             ]
           }
@@ -206,7 +220,7 @@
         {
           "if": {
             "required": [
-              "abi"
+              "format"
             ]
           },
           "then": {
@@ -226,9 +240,30 @@
           "then": {
             "not": {
               "required": [
-                "abi"
+                "format"
               ]
             }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "anyOf": [
+              {
+                "required": [
+                  "abi"
+                ]
+              },
+              {
+                "required": [
+                  "recipe_hash"
+                ]
+              }
+            ]
           }
         }
       ]

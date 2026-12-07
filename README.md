@@ -62,7 +62,7 @@ ffmpeg-9.1_arm64-windows-shared-gpl-debug-261125.zip
 ffmpeg-master_x64-windows-static-gpl-261125.zip
 ```
 
-Dates use UTC YYMMDD, fixed once by the plan. No ABI, Revision, or packaging format suffix appears in public filenames. Release tags use version and date, e.g. `ffmpeg-9.1-261125` (same-day batches use R2, R3, etc.). Tags are created after verification, not as build triggers. Full native ABI and archive SHA-256 remain in the data branch. Incremental publication reuses unchanged ZIPs with their original filename/date and digest; history is immutable.
+Dates use UTC YYMMDD, fixed once by the plan. No ABI, Revision, or packaging format suffix appears in public filenames. Release tags use version and date, e.g. `ffmpeg-9.1-261125` (same-day batches use R2, R3, etc.). Tags are created after verification, not as build triggers. Full project recipe identity and archive SHA-256 remain in the data branch. Historical native ABI metadata remains readable. Incremental publication reuses unchanged ZIPs with their original filename/date and digest; history is immutable.
 
 A complete standard matrix publishes only 24 ZIPs (8 Static, 8 Shared, 8 Debug). All license evidence for redistribution is collected in `share/ffmpeg/copyright` and `share/ffmpeg/sbom.spdx.json`, with the primary license in `LICENSE.txt`. Build provenance and original dependency evidence remain outside the public ZIP. Corresponding source obligations remain separate.
 
