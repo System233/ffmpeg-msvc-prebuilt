@@ -119,7 +119,7 @@ def verify_assets(response, release, draft=False, partial=False):
         asset = expected[name]
         if remote["size"] != asset["size"] or remote.get("digest") != "sha256:" + asset["sha256"]:
             raise ValueError(f"Published asset digest mismatch: {name}")
-        if remote["browser_download_url"] != asset["url"]:
+        if not draft and remote["browser_download_url"] != asset["url"]:
             raise ValueError(f"Published asset URL mismatch: {name}")
     return sorted(expected.keys() - actual.keys())
 

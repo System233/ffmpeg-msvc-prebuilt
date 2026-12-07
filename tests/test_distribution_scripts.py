@@ -96,7 +96,7 @@ class DistributionScripts(unittest.TestCase):
 
     def test_upload_session_is_rolled_back_on_failure(self):
         from unittest.mock import patch
-        from release import release_record, upload_release
+        from release import release_record, upload_release, verify_assets
         from plan import digest
         release = release_record({"version": "9.1"}, {
             "x64-windows-static-lgpl": {"binary": {
@@ -107,8 +107,10 @@ class DistributionScripts(unittest.TestCase):
                  "tag_name": release["tag"], "body": "notes" + marker, "assets": []}
         remote = {"name": "asset.zip", "size": 5, "digest": "sha256:" + "a" * 64,
                   "browser_download_url": release["variants"]["x64-windows-static-lgpl"]["binary"]["url"]}
-        full = {**draft, "assets": [remote]}
-        public = {**full, "draft": False}
+        full = {**draft, "assets": [{**remote, "browser_download_url": "https://github.com/example/ffmpeg/releases/download/untagged-draft/asset.zip"}]}
+        public = {**full, "draft": False, "assets": [remote]}
+        with self.assertRaisesRegex(ValueError, "Published asset URL mismatch"):
+            verify_assets({**full, "draft": False}, release)
         with patch("release.release_by_tag", side_effect=[None, full, public]), \
                 patch("release.subprocess.check_output", return_value=json.dumps(draft)), \
                 patch("release.run") as run, patch.dict("os.environ", {"GITHUB_SHA": "b" * 40}):
