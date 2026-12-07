@@ -16,3 +16,7 @@ ports/ffmpeg-deps
 /.opencode
 /.omo
 *.egg-info/
+
+/build-plan/
+
+/ffbuild-recipes.json
