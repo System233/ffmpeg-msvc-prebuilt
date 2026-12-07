@@ -8,8 +8,8 @@ from pathlib import Path
 from generate import ROOT
 from package import file_hash
 from plan import digest
-from repair import check_candidate, git
-from pr import audit_reference, branch_pulls, diff_hash, existing_master_proposal, proposal_version, recipe_identity
+from repair import api, check_candidate, git
+from pr import audit_reference, bot_proposal, branch_pulls, diff_hash, existing_master_proposal, master_pin, proposal_target, proposal_version, recipe_identity
 
 
 def read_context(folder):
@@ -80,9 +80,12 @@ def deliver(context, candidate, audit):
     if proposal:
         if not remote or remote.split()[0] != base:
             raise ValueError("Proposal head changed; candidate requires new review")
-        pr = json.loads(subprocess.check_output(["gh", "pr", "view", str(proposal["number"]),
-                        "--json", "state,headRefOid,author,baseRefName"], text=True))
-        if pr["state"] != "OPEN" or pr["headRefOid"] != base or pr["author"]["login"] != "ffmpeg-dev[bot]" or pr["baseRefName"] != "main":
+        repo = os.environ["GITHUB_REPOSITORY"]
+        pr = api(f"repos/{repo}/pulls/{proposal['number']}")
+        if (not bot_proposal(pr, repo) or pr["head"]["sha"] != base
+                or pr["head"]["ref"] != branch or pr["base"]["sha"] != info["main"]
+                or proposal_target(pr) != version
+                or (version == "master" and master_pin(pr) != info["pin"])):
             raise ValueError("Proposal is no longer the approved open PR")
     else:
         if branch_pulls(branch) or existing_master_proposal(os.environ["GITHUB_REPOSITORY"], info["pin"]):

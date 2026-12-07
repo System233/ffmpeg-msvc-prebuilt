@@ -83,8 +83,8 @@ def collect(output, run_id):
         for job, name, slot in failed_jobs(j for page in pages for j in page["jobs"]):
             if name != version:
                 continue
-            log = subprocess.check_output(["gh", "run", "view", str(ident), "--repo", repo,
-                                           "--job", str(job["id"]), "--log"], text=True, errors="replace")
+            log = subprocess.check_output(["gh", "api", f"{prefix}/jobs/{job['id']}/logs"],
+                                          encoding="utf-8-sig", errors="replace")
             if not log.strip():
                 raise ValueError("Failed build has no readable log")
             failures = re.findall(r"(?im)building\s+([a-z0-9-]+)(?:\[[^\]]+\])?(?::[\w-]+)?\s+failed\b", log)

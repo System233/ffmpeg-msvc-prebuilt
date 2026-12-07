@@ -77,6 +77,33 @@ def export_patch(repo, git, candidate, base):
 
 
 class RepairTests(unittest.TestCase):
+    def test_repair_workflow_checkouts_include_main_ancestry(self):
+        import yaml
+        workflow = yaml.safe_load((Path(__file__).resolve().parents[1] /
+                                   ".github/workflows/auto-heal.yml").read_text(encoding="utf-8"))
+        for stage in ("repair", "audit", "deliver"):
+            checkout = next(step["with"] for step in workflow["jobs"][stage]["steps"]
+                            if step.get("uses", "").startswith("actions/checkout@"))
+            self.assertEqual(checkout["fetch-depth"], 0, stage)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            git = init_repo(repo)
+            main = recipes(repo, git)
+            stable_recipe(repo)
+            git("add", ".")
+            git("commit", "-qm", "feat(ffmpeg): add 9.1.1 build spec")
+            head = git("rev-parse", "HEAD")
+            runner = root / "runner"
+            runner_git = init_repo(runner)
+            runner_git("remote", "add", "origin", repo.as_uri())
+            runner_git("fetch", "--depth", "1", "origin", head)
+            runner_git("checkout", "--detach", "FETCH_HEAD")
+            self.assertNotEqual(subprocess.run(["git", "diff", main, head], cwd=runner,
+                                               capture_output=True).returncode, 0)
+            runner_git("fetch", "--unshallow", "origin")
+            self.assertEqual(runner_git("diff", "--name-status", main, head), "A\tffmpeg/9.1.1.yaml")
+
     def test_main_collection_only_repairs_master_and_collects_all_eligible_targets(self):
         main = "d" * 40
         run = {"id": 100, "run_attempt": 2, "name": "Build All", "conclusion": "failure",
@@ -92,8 +119,10 @@ class RepairTests(unittest.TestCase):
         def response(args, **kwargs):
             if "--paginate" in args:
                 return json.dumps([{"jobs": jobs}])
-            if "--job" in args:
-                job = int(args[args.index("--job") + 1])
+            if args[:2] == ["gh", "api"] and args[2].endswith("/logs"):
+                job = int(args[2].split("/")[-2])
+                self.assertEqual(args, ["gh", "api", f"repos/{REPOSITORY}/actions/jobs/{job}/logs"])
+                self.assertEqual(kwargs["encoding"], "utf-8-sig")
                 logs.append(job)
                 return "error: building " + ("zlib" if job == 3 else "ffmpeg") + ":x64-windows failed with: BUILD_FAILED\n"
             raise AssertionError(args)
@@ -170,6 +199,7 @@ class RepairTests(unittest.TestCase):
                             return real_output(args, **kwargs)
                         if "--paginate" in args:
                             return json.dumps([{"jobs": jobs}])
+                        self.assertEqual(args, ["gh", "api", f"repos/{REPOSITORY}/actions/jobs/1/logs"])
                         return "error: building ffmpeg:x64-windows failed with: BUILD_FAILED\n"
 
                     def download(args, **kwargs):
@@ -440,12 +470,14 @@ class RepairTests(unittest.TestCase):
                     {"decision": "approve", "summary": "Checked source correction", "findings": [], "limitations": []}))
                 commands = []
                 real_run = subprocess.run
+                current_pr = proposal(base, main, version)
 
                 def invoke(args, **kwargs):
                     commands.append(tuple(args))
+                    if args == ["gh", "api", f"repos/{REPOSITORY}/pulls/7"]:
+                        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(current_pr))
                     if args[:3] == ["gh", "pr", "view"]:
-                        return subprocess.CompletedProcess(args, 0, stdout=json.dumps({
-                            "state": "OPEN", "headRefOid": base, "author": {"login": "ffmpeg-dev[bot]"}, "baseRefName": "main"}))
+                        raise AssertionError("GraphQL author.login uses app/ffmpeg-dev, not ffmpeg-dev[bot]")
                     if args[:3] == ["gh", "pr", "create"]:
                         return subprocess.CompletedProcess(args, 0, stdout="https://github.com/example/ffmpeg/pull/7\n")
                     if args[:3] == ["gh", "pr", "list"]:
@@ -465,6 +497,25 @@ class RepairTests(unittest.TestCase):
                                                  "GITHUB_RUN_ATTEMPT": "2", "INPUT_ARTIFACT": "repair-input-1",
                                                  "CANDIDATE_ARTIFACT": "repair-candidate-1"}):
                         (review / "approval.json").write_text(json.dumps(audit.approval(context, candidate, review)))
+                        if existing:
+                            # A real REST response has user.login and nested base/head.
+                            # Verify changed authorization is rejected before editing or pushing.
+                            for key, wrong in (
+                                ("draft", True),
+                                ("user", {"login": "ordinary-user"}),
+                                ("base", {"ref": "main", "sha": "e" * 40}),
+                                ("head", {**current_pr["head"], "ref": "auto/other"}),
+                                ("labels", [{"name": "version:8.1.3"}]),
+                            ):
+                                with self.subTest(changed=key), patch.dict(current_pr, {key: wrong}):
+                                    with self.assertRaises(ValueError):
+                                        audit.deliver(context, candidate, review)
+                            if version == "master":
+                                with patch.dict(current_pr, {"body": current_pr["body"].replace(PIN["ref"], "e" * 40)}):
+                                    with self.assertRaises(ValueError):
+                                        audit.deliver(context, candidate, review)
+                            self.assertFalse(any(c[:3] == ("gh", "pr", "edit") or c[:2] == ("git", "push")
+                                                 for c in commands))
                         audit.deliver(context, candidate, review)
                 finally:
                     os.chdir(previous)

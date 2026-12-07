@@ -463,16 +463,18 @@ are checked even for cross-compiled artifacts. Test-only source changes are
 excluded from dependency Seed cache keys; real native ABI coverage is
 still mandatory.
 
-Production packaging and SDK acceptance now use one command, after the
-native vcpkg build has completed and the worker environment is loaded:
+Production packaging and SDK acceptance use the same direct script as the
+Build Version workflow, after the native vcpkg build has completed:
 
-```
-python -m ffbuild package
+```powershell
+python scripts/package.py 8.1.3 --target target.json --source source.json --port _work/generated-ports/ffmpeg-8-1-3 --date 2026-12-07
 ```
 
-It validates the installed SDK for static builds, creates and checks the
-distribution archives, then runs the public SDK and CLI acceptance suite.
-The separate installed and public report files remain the evidence contract.
+Use the target, source and date from the actual build plan. For Master,
+also pass `--pin pin.json` from that plan. The script validates the installed
+static SDK, checks the distribution archives, runs the public SDK and CLI
+acceptance suite, and writes `Release/variant.json` and native license evidence
+under `audit/`. Build and consumer test output is retained by CI.
 
 Local implementation validation: real Windows x64 shared SDK archives for 4.4.8 LGPL and 8.1.3 GPL each passed 99 distinct CLI/consumer cases (24 Binary-only, 66 overlay, 6 overlay-removed, 3 CLI). Quick contracts passed 117/117 with no skips; the two targeted native Tester contracts passed. Full source-built static SDK validation and historical optional-module coverage remain CI acceptance requirements.
 
