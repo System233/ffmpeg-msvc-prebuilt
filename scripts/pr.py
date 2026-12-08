@@ -129,11 +129,15 @@ def diff_hash(main, head):
     return hashlib.sha256(proposal_diff(main, head)).hexdigest()
 
 
+def single_commit(main, head):
+    return git("rev-list", "--parents", "-n", "1", head) == f"{head} {main}"
+
+
 def audit_reference(main, head, version):
-    message = git("log", "--reverse", "--format=%B", f"{main}..{head}")
+    message = git("show", "-s", "--format=%B", head)
     refs = re.findall(r"(?m)^Repair-Audit: (\d+)/(\d+)$", message)
-    if refs:
-        return refs[-1]
+    if len(refs) == 1:
+        return refs[0]
     if version != "master" and message.strip() == f"feat(ffmpeg): add {version} build spec" and all(
             path.startswith("ffmpeg/") for _, path, _ in changes(main, head)):
         return None
@@ -158,7 +162,7 @@ def existing_master_proposal(repository, pin):
 def refresh_head(main, head, version):
     """Refresh an unchanged, previously reviewed patch without checking out candidate code."""
     base = git("merge-base", main, head)
-    if base == main:
+    if single_commit(main, head):
         return None
     proposal_version(base, head, version)
     before = proposal_diff(base, head)
@@ -174,7 +178,7 @@ def refresh_head(main, head, version):
     proposal_version(main, tree, version)
     if audit_reference(base, head, version) and recipe_identity(head, version) != recipe_identity(tree, version):
         print("Effective recipe changed; independent audit must be renewed after full PR CI")
-    message = git("log", "--reverse", "--format=%B", f"{base}..{head}")
+    message = git("show", "-s", "--format=%B", head)
     return git("commit-tree", tree, "-p", main, "-m", message)
 
 
@@ -284,7 +288,8 @@ def accepted_run(run_id, review_dir):
         if accepted(run, pr, jobs, repo, main):
             git("fetch", "--no-tags", "origin", f"refs/pull/{pr['number']}/head")
             head = git("rev-parse", "FETCH_HEAD")
-            if head != pr["head"]["sha"] or git("rev-parse", "HEAD") != main:
+            if (head != pr["head"]["sha"] or git("rev-parse", "HEAD") != main
+                    or not single_commit(main, head)):
                 continue
             version = proposal_version(main, head, proposal_target(pr))
             reference = audit_reference(main, head, version)

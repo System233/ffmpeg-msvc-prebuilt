@@ -34,6 +34,7 @@ jobs:
     outputs:
       count: ${{ steps.collect.outputs.count }}
       base: ${{ steps.collect.outputs.base }}
+      main: ${{ steps.collect.outputs.main }}
       download_key: ${{ steps.collect.outputs.download_key }}
       download_prefix: ${{ steps.collect.outputs.download_prefix }}
       seeds: ${{ steps.collect.outputs.seeds }}
@@ -133,6 +134,7 @@ jobs:
         id: candidate
         env:
           BASE: ${{ needs.collect.outputs.base }}
+          MAIN: ${{ needs.collect.outputs.main }}
         run: |
           if ((git rev-parse HEAD) -ne $env:BASE) { throw 'Repair must not commit changes' }
           $out = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/candidate"
@@ -140,10 +142,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git diff --quiet
           if ($LASTEXITCODE -ne 0) { throw 'Unexpected tracked changes outside the candidate' }
-          git diff --cached --binary --output="$($out.FullName)/repair.patch"
+          git diff --cached --quiet
+          $changed = $LASTEXITCODE -eq 1
+          if ($LASTEXITCODE -gt 1) { exit $LASTEXITCODE }
+          git diff --cached --binary --full-index --no-color --no-renames --output="$($out.FullName)/repair.patch" $env:MAIN
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item fix_report.md "$out/report.md"
-          "present=$((Get-Item "$($out.FullName)/repair.patch").Length -gt 0)".ToLowerInvariant() >> $env:GITHUB_OUTPUT
+          "present=$changed".ToLowerInvariant() >> $env:GITHUB_OUTPUT
           if (Test-Path "$env:RUNNER_TEMP/repair-feedback") {
             Copy-Item "$env:RUNNER_TEMP/repair-feedback" "$out/logs" -Recurse
           }
@@ -197,7 +202,7 @@ jobs:
             --extension scripts/pi-provider.ts --no-approve --offline --no-context-files \
             --no-skills --no-prompt-templates --tools read \
             --append-system-prompt "$(cat .agents/skills/ffmpeg-autoheal-audit/SKILL.md)" \
-            "Read the acceptance checklist in .agents/skills/ffmpeg-autoheal/SKILL.md as review criteria only. Read $RUNNER_TEMP/incidents/context.json, original logs, original-pr.patch when present, $RUNNER_TEMP/candidate/repair.patch, report.md and native feedback. Review the complete cumulative change against the trusted checkout. Return only JSON: decision (approve, reject, inconclusive), summary, findings, limitations." \
+            "Read the acceptance checklist in .agents/skills/ffmpeg-autoheal/SKILL.md as review criteria only. Read $RUNNER_TEMP/incidents/context.json, original logs, original-pr.patch when present, $RUNNER_TEMP/candidate/repair.patch, report.md and native feedback. The checkout is the failed revision. repair.patch is the complete replacement diff from context.main; original-pr.patch is prior evidence, not a patch to apply before it. Review the final candidate against main. Return only JSON: decision (approve, reject, inconclusive), summary, findings, limitations." \
             > "$RUNNER_TEMP/audit/verdict.json"
           python scripts/audit.py "$RUNNER_TEMP/incidents" "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/audit"
       - uses: actions/upload-artifact@v6

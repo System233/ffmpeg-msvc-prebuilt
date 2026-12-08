@@ -12,7 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import repair
 import audit
-from pr import accepted, audit_reference, diff_hash, merged_master_pin, proposal_version, recipe_identity, refresh_head, reviewed_delivery
+from pr import accepted, accepted_run, audit_reference, diff_hash, merged_master_pin, proposal_version, recipe_identity, refresh_head, reviewed_delivery, single_commit
 
 REPOSITORY = "example/ffmpeg"
 PIN = {"version": "9.2-dev-1", "ref": "a" * 40, "sha512": "b" * 128}
@@ -69,10 +69,10 @@ def proposal(pr_head, main, version="9.1.1"):
             "body": "Original report" + ("\n\nMaster-Pin: " + json.dumps(PIN) if version == "master" else "")}
 
 
-def export_patch(repo, git, candidate, base):
+def export_patch(repo, git, candidate, base, main):
     git("add", ".")
     (candidate / "repair.patch").write_bytes(subprocess.check_output(
-        ["git", "diff", "--cached", "--binary"], cwd=repo))
+        ["git", "diff", "--cached", "--binary", "--full-index", "--no-color", "--no-renames", main], cwd=repo))
     git("reset", "--hard", base)
 
 
@@ -85,6 +85,9 @@ class RepairTests(unittest.TestCase):
             checkout = next(step["with"] for step in workflow["jobs"][stage]["steps"]
                             if step.get("uses", "").startswith("actions/checkout@"))
             self.assertEqual(checkout["fetch-depth"], 0, stage)
+        export = next(step for step in workflow["jobs"]["repair"]["steps"] if step.get("id") == "candidate")
+        self.assertEqual(export["env"]["MAIN"], "${{ needs.collect.outputs.main }}")
+        self.assertIn('--output="$($out.FullName)/repair.patch" $env:MAIN', export["run"])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = root / "repo"
@@ -422,7 +425,7 @@ class RepairTests(unittest.TestCase):
                                     "\nbuild:\n  cmake_defines:\n    COMPATIBILITY_FIX: ON\n"
                                     "features:\n  codec:\n    flag: --enable-codec-new\n")
                     (repo / "patches/9.x/fix.patch").write_text("new patch fixture")
-                    export_patch(repo, git, candidate, base)
+                    export_patch(repo, git, candidate, base, main)
                     record = audit.approval(context, candidate, review)
                     (review / "approval.json").write_text(json.dumps(record))
                     self.assertEqual(audit.verify(context, candidate, review)["version"], "9.1.1")
@@ -440,18 +443,155 @@ class RepairTests(unittest.TestCase):
                         (original + "\nfeatures:\n  codec:\n    depends: []\n", "dependency contract"),
                     ]:
                         spec.write_text(content)
-                        export_patch(repo, git, candidate, base)
+                        export_patch(repo, git, candidate, base, main)
                         with self.assertRaisesRegex(ValueError, message):
                             repair.check_candidate(info, candidate)
                     for file in (repo / "ffmpeg/9.1.yaml", repo / "patches/9.x/existing.patch", repo / "README.md"):
                         spec.write_text(original.replace("patches: []", "patches: [9.x/existing.patch]"))
                         file.write_text("unauthorized edit")
-                        export_patch(repo, git, candidate, base)
+                        export_patch(repo, git, candidate, base, main)
                         with self.assertRaisesRegex(ValueError, "Unauthorized"):
                             repair.check_candidate(info, candidate)
+                    (repo / "patches/9.x/unused.patch").write_text("unused experiment")
+                    spec.write_text(original + "\n# candidate change\n")
+                    export_patch(repo, git, candidate, base, main)
+                    with self.assertRaisesRegex(ValueError, "unused new source patches"):
+                        repair.check_candidate(info, candidate)
+                    export_patch(repo, git, candidate, base, main)
+                    with self.assertRaisesRegex(ValueError, "unchanged from the failed checkout"):
+                        repair.check_candidate(info, candidate)
                     self.assertEqual(git("status", "--porcelain"), "")
                     with self.assertRaisesRegex(ValueError, "Only Master"):
                         repair.check_candidate({**info, "main": base, "proposal": None}, candidate)
+            finally:
+                os.chdir(previous)
+
+    def test_repeated_delivery_replaces_the_same_pr_with_one_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            git = init_repo(repo)
+            main = recipes(repo, git)
+            remote = root / "remote.git"
+            git("init", "--bare", str(remote))
+            git("remote", "add", "origin", str(remote))
+            git("push", "origin", "main")
+            branch = "auto/ffmpeg-9.1.1"
+            git("switch", "-c", branch)
+            spec = stable_recipe(repo)
+            git("add", ".")
+            git("commit", "-qm", "feat(ffmpeg): add 9.1.1 build spec")
+            git("push", "origin", branch)
+            pr = proposal(git("rev-parse", "HEAD"), main)
+            previous = Path.cwd()
+            os.chdir(repo)
+            try:
+                with patch.object(audit, "ROOT", repo), patch.object(repair, "ROOT", repo), \
+                     patch.object(audit, "api", side_effect=lambda _: pr), \
+                     patch.dict(os.environ, {"GITHUB_REPOSITORY": REPOSITORY, "GITHUB_RUN_ATTEMPT": "1",
+                                             "INPUT_ARTIFACT": "repair-input-1",
+                                             "CANDIDATE_ARTIFACT": "repair-candidate-1"}):
+                    real_run = subprocess.run
+                    def invoke(args, **kwargs):
+                        if args[:3] == ["gh", "pr", "edit"]:
+                            pr["body"] = Path(args[args.index("--body-file") + 1]).read_text()
+                        if args[0] == "gh":
+                            return subprocess.CompletedProcess(args, 0)
+                        return real_run(args, **kwargs)
+
+                    for round in (1, 2, 3):
+                        base = git("rev-parse", "HEAD")
+                        git("switch", "--detach", base)
+                        git("branch", "-D", branch)
+                        folders = [root / f"{name}-{round}" for name in ("context", "candidate", "audit")]
+                        context, candidate, review = folders
+                        for folder in folders:
+                            folder.mkdir()
+                        # Round 2 changes the existing unmerged patch, adds a second.
+                        # Round 3 drops the obsolete first patch and corrects the second.
+                        first = repo / "patches/9.x/first.patch"
+                        second = repo / "patches/9.x/second.patch"
+                        original = spec.read_text()
+                        if round == 1:
+                            first.write_text("first version")
+                            spec.write_text(original.replace("patches: []", "patches: [9.x/first.patch]"))
+                        elif round == 2:
+                            first.write_text("corrected first version")
+                            second.write_text("second version")
+                            spec.write_text(original.replace("patches: [9.x/first.patch]",
+                                                             "patches: [9.x/first.patch, 9.x/second.patch]"))
+                        else:
+                            first.unlink()
+                            second.write_text("final second version")
+                            spec.write_text(original.replace("patches: [9.x/first.patch, 9.x/second.patch]",
+                                                             "patches: [9.x/second.patch]"))
+                        export_patch(repo, git, candidate, base, main)
+                        info = {"base": base, "main": main, "version": "9.1.1", "run": 100 + round,
+                                "attempt": 1, "source": STABLE_SOURCE, "pin": None,
+                                "incidents": [{"slot": "x64-windows-shared-lgpl"}],
+                                "proposal": {"branch": branch, "number": 7, "head": base, "body": pr["body"]}}
+                        (context / "context.json").write_text(json.dumps(info))
+                        (candidate / "report.md").write_text(f"# fix(9.1.1): candidate {round}\n\n" + REPORT)
+                        (review / "verdict.json").write_text(json.dumps(
+                            {"decision": "approve", "summary": f"Final candidate {round}",
+                             "findings": [], "limitations": []}))
+                        (review / "approval.json").write_text(json.dumps(audit.approval(context, candidate, review)))
+                        with patch.object(subprocess, "run", side_effect=invoke), \
+                             patch.dict(os.environ, {"GITHUB_RUN_ID": str(200 + round)}):
+                            audit.deliver(context, candidate, review)
+                        head = git("rev-parse", "HEAD")
+                        self.assertTrue(single_commit(main, head))
+                        self.assertEqual(git("rev-list", "--count", f"{main}..{head}"), "1")
+                        self.assertEqual(git("ls-remote", "origin", branch).split()[0], head)
+                        self.assertEqual(audit_reference(main, head, "9.1.1"), (str(200 + round), "1"))
+                        self.assertEqual(git("show", "-s", "--format=%s", head), f"fix(9.1.1): candidate {round}")
+                        self.assertEqual((candidate / "repair.patch").read_bytes(),
+                                         subprocess.check_output(["git", "diff", "--binary", "--full-index",
+                                                                  "--no-color", "--no-renames", main, head]))
+                        self.assertNotIn("Subsequent repair", pr["body"])
+                        self.assertEqual(pr["body"].count("## Root cause"), 1)
+                        self.assertEqual((repo / "patches/9.x/existing.patch").read_text(), "existing patch fixture")
+                        if round == 2:
+                            self.assertEqual(first.read_text(), "corrected first version")
+                        if round == 3:
+                            self.assertFalse(first.exists())
+                            self.assertEqual(second.read_text(), "final second version")
+                        pr["head"]["sha"] = head
+                    # A stacked candidate must not pass the actual automatic merge gate.
+                    clean = git("rev-parse", "HEAD")
+                    git("commit", "--allow-empty", "-qm", "obsolete intermediate commit",
+                        "-m", "Repair-Audit: 203/1")
+                    stacked = git("rev-parse", "HEAD")
+                    self.assertFalse(single_commit(main, stacked))
+                    refreshed = refresh_head(main, stacked, "9.1.1")
+                    self.assertTrue(single_commit(main, refreshed))
+                    self.assertEqual(diff_hash(main, refreshed), diff_hash(main, clean))
+                    self.assertEqual(audit_reference(main, refreshed, "9.1.1"), ("203", "1"))
+                    self.assertEqual(git("show", "-s", "--format=%B", refreshed).count("Repair-Audit:"), 1)
+                    git("push", "origin", f"{stacked}:refs/pull/7/head")
+                    git("switch", "--detach", main)
+                    pr["head"]["sha"] = stacked
+                    run = {"id": 999, "run_attempt": 1, "name": "Validate", "event": "pull_request",
+                           "conclusion": "success", "pull_requests": [
+                               {"number": 7, "head": {"sha": stacked}, "base": {"sha": main}}]}
+                    real_output = subprocess.check_output
+                    def api(args, **kwargs):
+                        if args[0] != "gh":
+                            return real_output(args, **kwargs)
+                        if "--paginate" in args:
+                            return json.dumps([{"jobs": [{"name": "all-checks-passed", "conclusion": "success"}]}])
+                        if args[-1].endswith("/pulls/7"):
+                            return json.dumps(pr)
+                        if args[-1].endswith("/git/ref/heads/main"):
+                            return json.dumps({"object": {"sha": main}})
+                        return json.dumps(run)
+                    outputs = root / "merge-output"
+                    with patch.object(subprocess, "check_output", side_effect=api), \
+                         patch.dict(os.environ, {"GITHUB_OUTPUT": str(outputs)}), \
+                         patch("pr.reviewed_delivery") as review_gate:
+                        accepted_run(999, root / "merge-review")
+                        review_gate.assert_not_called()
+                        self.assertFalse(outputs.exists())
             finally:
                 os.chdir(previous)
 
@@ -479,6 +619,11 @@ class RepairTests(unittest.TestCase):
                         stable_recipe(repo)
                     git("add", ".")
                     git("commit", "-qm", "original proposal")
+                    spec.write_text(spec.read_text().replace("patches: []", "patches: [9.x/fix.patch, 9.x/obsolete.patch]"))
+                    (repo / "patches/9.x/fix.patch").write_text("previous incorrect patch")
+                    (repo / "patches/9.x/obsolete.patch").write_text("obsolete experiment")
+                    git("add", ".")
+                    git("commit", "-qm", "fix: intermediate iteration", "-m", "Repair-Audit: 100/1")
                     git("push", "origin", branch)
                 base = git("rev-parse", "HEAD")
                 git("switch", "--detach", base)
@@ -491,9 +636,13 @@ class RepairTests(unittest.TestCase):
                     git("switch", "--detach", base)
                 if existing:
                     git("branch", "-D", branch)
-                spec.write_text(spec.read_text().replace("patches: []", "patches: [9.x/fix.patch]"))
+                if existing:
+                    spec.write_text(spec.read_text().replace("patches: [9.x/fix.patch, 9.x/obsolete.patch]", "patches: [9.x/fix.patch]"))
+                    (repo / "patches/9.x/obsolete.patch").unlink()
+                else:
+                    spec.write_text(spec.read_text().replace("patches: []", "patches: [9.x/fix.patch]"))
                 (repo / "patches/9.x/fix.patch").write_text("patch fixture")
-                export_patch(repo, git, candidate, base)
+                export_patch(repo, git, candidate, base, main)
                 title = f"fix({version}): correct alignment declaration"
                 (candidate / "report.md").write_text("# " + title + "\n\n" + REPORT)
                 info = {"base": base, "main": main, "version": version, "run": 101, "attempt": 2,
@@ -558,8 +707,13 @@ class RepairTests(unittest.TestCase):
                 self.assertEqual(git("show", "-s", "--format=%s"), title)
                 self.assertEqual(git("show", "-s", "--format=%b"),
                                  REPORT.split("\n## Validation")[0].strip() + "\n\nRepair-Audit: 102/2")
-                self.assertEqual(git("rev-parse", "HEAD^"), base)
+                self.assertEqual(git("rev-parse", "HEAD^"), main)
+                self.assertEqual(git("rev-list", "--count", f"{main}..HEAD"), "1")
                 self.assertEqual(git("rev-parse", "main"), main)
+                self.assertEqual((repo / "patches/9.x/fix.patch").read_text(), "patch fixture")
+                self.assertFalse((repo / "patches/9.x/obsolete.patch").exists())
+                self.assertEqual((repo / "patches/9.x/existing.patch").read_text(), "existing patch fixture")
+                self.assertEqual(git("ls-remote", "origin", branch).split()[0], git("rev-parse", "HEAD"))
                 body = (review / "pr.md").read_text()
                 self.assertIn(REPORT, body)
                 self.assertIn("## Independent security audit\nChecked source correction", body)
@@ -581,7 +735,10 @@ class RepairTests(unittest.TestCase):
                 pr_call = next(c for c in commands if c[:3] == ("gh", "pr", pr_action))
                 self.assertEqual(pr_call[pr_call.index("--title") + 1], title)
                 if existing:
-                    self.assertIn("Original report", body)
+                    self.assertNotIn("Original report", body)
+                    self.assertNotIn("Subsequent repair", body)
+                    self.assertIn(f"--force-with-lease=refs/heads/{branch}:{base}",
+                                  next(c for c in commands if c[:2] == ("git", "push")))
                     push = next(c for c in commands if c[:2] == ("git", "push"))
                     self.assertLess(commands.index(pr_call), commands.index(push))
 

@@ -160,13 +160,15 @@ def dependency_contract(config, version):
 
 
 def check_candidate(context, candidate):
-    """Check one repair and the complete PR diff without executing candidate code."""
+    """Check the final main-relative candidate without executing candidate code."""
     base, main, version = context["base"], context["main"], context["version"]
     if git("rev-parse", "HEAD") != base or git("status", "--porcelain", "--untracked-files=no"):
-        raise ValueError("Candidate check requires a clean trusted base")
+        raise ValueError("Candidate check requires the clean failed checkout")
     if not context["incidents"]:
         raise ValueError("No authorized build failure")
     if context.get("proposal"):
+        if git("merge-base", main, base) != main:
+            raise ValueError("Failed proposal is not based on the recorded main")
         proposal_version(main, base, version)
     elif version != "master" or base != main:
         raise ValueError("Only Master may be repaired directly from main")
@@ -175,11 +177,16 @@ def check_candidate(context, candidate):
         raise ValueError("Empty repair candidate or report")
     with tempfile.TemporaryDirectory() as temp:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(temp) / "index")}
-        subprocess.run(["git", "read-tree", base], cwd=ROOT, env=env, check=True)
+        subprocess.run(["git", "read-tree", main], cwd=ROOT, env=env, check=True)
         subprocess.run(["git", "apply", "--cached", str(patch)], cwd=ROOT, env=env, check=True)
         tree = subprocess.check_output(["git", "write-tree"], cwd=ROOT, env=env, text=True).strip()
-        scope(changes(base, tree), version)
-        scope(changes(main, tree), version, proposal=True)
+        final_changes = changes(main, tree)
+        scope(final_changes, version, proposal=True)
+        if tree == git("rev-parse", base + "^{tree}"):
+            raise ValueError("Candidate is unchanged from the failed checkout")
+        if version.count(".") == 2 and git("diff", "--name-only", base, tree, "--",
+                                          f"ffmpeg/{version.rsplit('.', 1)[0]}.yaml"):
+            raise ValueError("Unauthorized change to the inherited family recipe")
         old = yaml.safe_load(git("show", f"{base}:ffmpeg/{version}.yaml"))
         new = yaml.safe_load(git("show", f"{tree}:ffmpeg/{version}.yaml"))
         if old.get("source") != new.get("source") or old.get("extends") != new.get("extends"):
@@ -199,6 +206,10 @@ def check_candidate(context, candidate):
         label = pin["version"].split("-", 1)[0] if pin else version
         if dependency_contract(before, label) != dependency_contract(after, label):
             raise ValueError("Generated feature or dependency contract changed")
+        added_patches = {path.removeprefix("patches/") for status, path, _ in final_changes
+                         if status == "A" and path.startswith("patches/")}
+        if not added_patches <= set(after.get("patches", [])):
+            raise ValueError("Candidate contains unused new source patches")
         return version
 
 
@@ -216,7 +227,7 @@ if __name__ == "__main__":
         context = collect(args.output, args.run)
         if os.environ.get("GITHUB_OUTPUT"):
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
-                stream.write(f"count={len(context['incidents'])}\nbase={context['base']}\n")
+                stream.write(f"count={len(context['incidents'])}\nbase={context['base']}\nmain={context['main']}\n")
                 if context["incidents"]:
                     with tempfile.TemporaryDirectory() as temp:
                         manifest = generate_dependencies(Path(temp))

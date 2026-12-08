@@ -100,7 +100,7 @@ def deliver(context, candidate, audit):
             proposal_version(parent, orphan, version)
             audit_reference(parent, orphan, version)
     subprocess.run(["gh", "auth", "setup-git"], check=True)
-    git("switch", "-c", branch)
+    git("switch", "-c", branch, info["main"])
     subprocess.run(["git", "apply", "--index", str(candidate / "repair.patch")], cwd=ROOT, check=True)
     title, report = repair_report(candidate, version)
     if any(line.startswith("Repair-Audit:") for line in report.splitlines()):
@@ -123,9 +123,6 @@ def deliver(context, candidate, audit):
     body += f"\n\n## References\n- [Failed build {run}, attempt {attempt}](https://github.com/{repo}/actions/runs/{run}/attempts/{attempt})"
     body += f"\n- [Repair and independent audit](https://github.com/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}/attempts/{os.environ['GITHUB_RUN_ATTEMPT']})"
     body += "\n\nFull PR CI is required before merge."
-    if proposal:
-        original = "\n".join(line for line in proposal["body"].splitlines() if not line.startswith("Master-Pin:"))
-        body = original + "\n\n## Subsequent repair\n" + body
     body_file = audit / "pr.md"
     body_file.write_text(body, encoding="utf-8")
     if proposal:
