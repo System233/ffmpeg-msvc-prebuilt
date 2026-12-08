@@ -147,11 +147,27 @@ jobs:
           if ($LASTEXITCODE -gt 1) { exit $LASTEXITCODE }
           git diff --cached --binary --full-index --no-color --no-renames --output="$($out.FullName)/repair.patch" $env:MAIN
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path fix_report.md -PathType Leaf)) { throw 'Repair Agent did not produce fix_report.md; inspect Agent event logs' }
+          $report = Get-Content fix_report.md -Raw
+          if ([string]::IsNullOrWhiteSpace($report)) { throw 'Repair Agent produced an empty report' }
+          if (-not $changed -and $report -notmatch '(?m)^Decision: no_safe_fix\s*$') {
+            throw 'Repair Agent produced no repair and did not report an explicit blocker'
+          }
+          if ($changed -and $report -match '(?m)^Decision: no_safe_fix\s*$') {
+            throw 'Repair Agent reported no safe fix but left changes'
+          }
           Copy-Item fix_report.md "$out/report.md"
           "present=$changed".ToLowerInvariant() >> $env:GITHUB_OUTPUT
           if (Test-Path "$env:RUNNER_TEMP/repair-feedback") {
             Copy-Item "$env:RUNNER_TEMP/repair-feedback" "$out/logs" -Recurse
           }
+      - uses: actions/upload-artifact@v6
+        if: failure()
+        with:
+          name: repair-feedback-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/repair-feedback
+          retention-days: 30
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v6
         id: upload
         with:
