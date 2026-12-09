@@ -254,9 +254,7 @@ if __name__ == "__main__":
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
                 stream.write(f"count={len(context['incidents'])}\nbase={context['base']}\nmain={context['main']}\n")
                 stream.write(f"dry_run={str(bool(context.get('dry_run'))).lower()}\n")
-                if context.get("dry_run"):
-                    stream.write("seeds=[]\n")
-                elif context["incidents"]:
+                if context["incidents"]:
                     with tempfile.TemporaryDirectory() as temp:
                         manifest = generate_dependencies(Path(temp))
                         triplets = (settings()["TRIPLETS"].split() if any(

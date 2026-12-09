@@ -9,7 +9,7 @@ on:
         description: Failed CI run to retry (leave empty to refresh open proposals)
         type: string
       dry_run:
-        description: Validate a repair's patches without delivering a PR
+        description: Check repair patches and vcpkg plans without delivering a PR
         type: boolean
         default: false
   schedule:
@@ -87,10 +87,7 @@ jobs:
           ref: ${{ needs.collect.outputs.base }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: ./.github/actions/setup-python
-        if: needs.collect.outputs.dry_run == 'true'
       - uses: ./.github/actions/setup-vcpkg
-        if: needs.collect.outputs.dry_run == 'false'
         with:
           arm: 'true'
       - uses: actions/download-artifact@v8
@@ -98,7 +95,6 @@ jobs:
           artifact-ids: ${{ needs.collect.outputs.artifact }}
           path: ${{ runner.temp }}/incidents
       - uses: actions/cache/restore@v5
-        if: needs.collect.outputs.dry_run == 'false'
         with:
           path: ${{ env.VCPKG_DOWNLOADS }}
           key: ${{ needs.collect.outputs.download_key }}
@@ -138,16 +134,19 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
           OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+          DRY_RUN: ${{ needs.collect.outputs.dry_run }}
         run: |
+          if ($env:DRY_RUN -eq 'true') {
+            $env:VCPKG_INSTALL_OPTIONS += ' --dry-run'
+          }
           $env:PI_CODING_AGENT_DIR = "$env:RUNNER_TEMP/pi"
           $env:PI_CODING_AGENT_SESSION_DIR = "$env:RUNNER_TEMP/pi/sessions"
           $context = "$env:RUNNER_TEMP/incidents/context.json"
           $skill = Get-Content .agents/skills/ffmpeg-autoheal/SKILL.md -Raw
           $prompt = "Read $context and all relevant failed logs. Repair the authorized recipe and validate according to context.dry_run and the skill. Keep actual validation logs under $env:RUNNER_TEMP/repair-feedback. Write fix_report.md at repository root. Do not commit or push. Leave the final changes in the working tree."
-          pi --print --provider ffmpeg --model "$env:OPENAI_MODEL" --no-extensions --extension scripts/pi-provider.ts --no-approve --offline --no-context-files --no-skills --no-prompt-templates --tools read,write,edit,powershell --append-system-prompt "$skill" "$prompt"
+          pi --mode json --provider ffmpeg --model "$env:OPENAI_MODEL" --thinking high --no-extensions --extension scripts/pi-provider.ts --no-approve --offline --no-context-files --no-skills --no-prompt-templates --append-system-prompt "$skill" "$prompt"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Check repaired patches
-        if: needs.collect.outputs.dry_run == 'true'
         run: |
           if ((git status --porcelain -- ffmpeg patches)) {
             $env:PYTHONPATH = "scripts"
@@ -240,7 +239,7 @@ jobs:
           export PI_CODING_AGENT_DIR="$RUNNER_TEMP/pi"
           export PI_CODING_AGENT_SESSION_DIR="$RUNNER_TEMP/pi/sessions"
           mkdir -p "$RUNNER_TEMP/audit"
-          pi --print --provider ffmpeg --model "$OPENAI_MODEL" --no-extensions \
+          pi --print --provider ffmpeg --model "$OPENAI_MODEL" --thinking high --no-extensions \
             --extension scripts/pi-provider.ts --no-approve --offline --no-context-files \
             --no-skills --no-prompt-templates --tools read \
             --append-system-prompt "$(cat .agents/skills/ffmpeg-autoheal-audit/SKILL.md)" \
@@ -360,7 +359,7 @@ jobs:
         run: |
           export PI_CODING_AGENT_DIR="$RUNNER_TEMP/pi"
           export PI_CODING_AGENT_SESSION_DIR="$RUNNER_TEMP/pi/sessions"
-          pi --print --provider ffmpeg --model "$OPENAI_MODEL" --no-extensions \
+          pi --print --provider ffmpeg --model "$OPENAI_MODEL" --thinking high --no-extensions \
             --extension scripts/pi-provider.ts --no-approve --offline --no-context-files \
             --no-skills --no-prompt-templates --tools read \
             --append-system-prompt "$(cat .agents/skills/ffmpeg-autoheal-audit/SKILL.md)" \

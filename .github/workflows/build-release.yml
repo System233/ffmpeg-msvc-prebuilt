@@ -9,7 +9,7 @@ on:
         type: string
         required: true
       dry_run:
-        description: Check patches without building or publishing
+        description: Check patches and vcpkg installation plans without building or publishing
         type: boolean
         default: false
       force:
@@ -145,7 +145,7 @@ jobs:
   build:
     name: build-${{ matrix.version }}
     needs: [plan, seed]
-    if: ${{ !inputs.dry_run && !cancelled() && needs.plan.outputs.matrix != '' && needs.plan.outputs.matrix != '[]' }}
+    if: ${{ !cancelled() && needs.plan.outputs.matrix != '' && needs.plan.outputs.matrix != '[]' }}
     strategy:
       fail-fast: false
       max-parallel: ${{ inputs.parallel > 0 && inputs.parallel || 256 }}
@@ -156,4 +156,5 @@ jobs:
       version: ${{ toJSON(matrix) }}
       seeds: ${{ needs.plan.outputs.seeds }}
       date: ${{ needs.plan.outputs.date }}
+      dry_run: ${{ inputs.dry_run }}
     secrets: inherit

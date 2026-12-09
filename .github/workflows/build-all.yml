@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Check patches without building or publishing
+        description: Check patches and vcpkg installation plans without building or publishing
         type: boolean
         default: false
       parallel:
