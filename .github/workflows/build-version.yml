@@ -11,12 +11,9 @@ on:
       date:
         type: string
         required: true
-      dry_run:
-        type: boolean
-        default: false
 
 concurrency:
-  group: ffbuild-${{ inputs.dry_run && format('validation-{0}-{1}', github.run_id, fromJSON(inputs.version).version) || fromJSON(inputs.version).version }}
+  group: ffbuild-${{ fromJSON(inputs.version).version }}
   cancel-in-progress: false
   queue: max
 
@@ -117,7 +114,7 @@ jobs:
 
   publish:
     needs: build
-    if: ${{ !cancelled() && !inputs.dry_run && github.ref == 'refs/heads/main' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
     concurrency:
       group: data-branch

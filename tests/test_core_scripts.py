@@ -83,6 +83,24 @@ class CoreScripts(unittest.TestCase):
         self.assertEqual(build["plan"]["outputs"]["matrix"], "${{ steps.patches.outputs.matrix }}")
         self.assertIn("needs.plan.outputs.matrix != '[]'", build["seed"]["if"])
         self.assertIn("needs.plan.outputs.matrix != '[]'", build["build"]["if"])
+        self.assertIn("!inputs.dry_run", build["seed"]["if"])
+        self.assertIn("!inputs.dry_run", build["build"]["if"])
+        self.assertNotIn("dry_run", build["build"]["with"])
+        self.assertNotIn("dry_run", yaml.safe_load((workflows / "validate.yml").read_text())["jobs"]["build"]["with"])
+        version = yaml.safe_load((workflows / "build-version.yml").read_text())
+        self.assertIn("github.ref == 'refs/heads/main'", version["jobs"]["publish"]["if"])
+        self.assertIn("github.event_name != 'pull_request'", version["jobs"]["publish"]["if"])
+        heal = yaml.safe_load((workflows / "auto-heal.yml").read_text())
+        self.assertIn("startsWith(github.event.workflow_run.display_title, 'Dry Run: ')", heal["jobs"]["collect"]["if"])
+        self.assertIn("needs.collect.outputs.dry_run == 'false'", heal["jobs"]["deliver"]["if"])
+        self.assertIn("!inputs.dry_run", heal["jobs"]["refresh"]["if"])
+        self.assertEqual(set(heal[True]["workflow_dispatch"]["inputs"]), {"run", "dry_run"})
+        repair_steps = heal["jobs"]["repair"]["steps"]
+        check = next(s for s in repair_steps if s.get("name") == "Check repaired patches")
+        self.assertIn("needs.collect.outputs.dry_run == 'true'", check["if"])
+        self.assertIn("from check_patches import check", check["run"])
+        self.assertEqual(next(s["if"] for s in repair_steps if s.get("uses") == "./.github/actions/setup-vcpkg"),
+                         "needs.collect.outputs.dry_run == 'false'")
 
     def test_every_port_contains_original_builder_and_patches(self):
         with tempfile.TemporaryDirectory() as folder:

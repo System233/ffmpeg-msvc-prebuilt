@@ -14,6 +14,12 @@ The repair agent has no GitHub write credentials. The native Pi extension writes
 
 Automatic repair processes one failed CI run and one target version at a time. Only Master build failures on main, or failed authenticated PRs adding a new stable version (or adapting Master), are eligible. A stable YAML already in main is never repaired automatically. Every eligible failed native target from the run is collected together. A failed patch check provides one version-level incident with the verified source identity, optional Master pin and ordered patch diagnostics; it does not invent failed native targets. Download and checksum errors are not source repairs. A manual dispatch with a run ID can retry the same collection; scheduled dispatch only refreshes stale proposals. Refresh uses Git's three-way merge without executing the candidate, preserving the final patch and one commit message, and requires full PR CI again. The merge gate requires exactly one commit directly on the current main; rebase merge preserves this clean history. If the inherited effective recipe changes, the successful PR CI triggers a renewed read-only audit of the actual new configuration; missing or rejected review evidence blocks automatic merge. Conflicting or changed patches require renewed repair/review. Open Master proposals are deduplicated by source pin. A branch left behind before PR creation can be recovered with a lease after checking its scope and provenance.
 
+## Dry run
+
+Run `gh workflow run build-release.yml --ref ci -f yaml=master -f dry_run=true` to plan and check patches without compiling. A failed dry-run build triggers Auto-Heal in dry-run mode. To retry a recorded failure, use `gh workflow run auto-heal.yml --ref ci -f run=RUN_ID -f dry_run=true`; the target is taken from the failure evidence. Repair validates the ordered patches against the original source and Audit reviews the candidate. Delivery, merge and publication do not run. Existing candidate and audit artifacts retain the results. Setup and cache actions have no special dry-run configuration. Without dry_run, a non-main build still compiles but does not publish. Normal bot PR validation always compiles the full matrix.
+
+GitHub workflow_run uses the default branch's workflow definition; automatic tests use the failed dry-run checkout, while manual retries use the selected ref. For runs with multiple failed versions, dry-run collection selects one target, as in production.
+
 Local investigation uses the same independent scripts as normal builds:
 
 ```powershell

@@ -191,6 +191,25 @@ class RepairTests(unittest.TestCase):
             job["steps"][1]["conclusion"] = "skipped"
             self.assertEqual(repair.collect(root / "infrastructure", 100)["incidents"], [])
             self.assertEqual(fetch.call_count, 2)
+            job["steps"][1]["conclusion"] = "success"
+            run.update(name="Build Release", event="workflow_dispatch", display_title="Dry Run: Build Release",
+                       head_branch="ci", head_sha="e" * 40)
+            with patch.object(repair, "existing_master_proposal") as pending:
+                dry = repair.collect(root / "automatic-test", 100)
+                self.assertTrue(dry["dry_run"])
+                self.assertEqual(dry["version"], "9.1")
+                self.assertEqual(dry["base"], main)
+                self.assertIsNone(dry["proposal"])
+                self.assertEqual(len(dry["incidents"]), 1)
+                pending.assert_not_called()
+            run["display_title"] = "Build Release"
+            self.assertEqual(repair.collect(root / "non-main", 100)["incidents"], [])
+            manual = repair.collect(root / "manual-test", 100, dry_run=True)
+            self.assertTrue(manual["dry_run"])
+            self.assertEqual(manual["version"], "9.1")
+            run["head_repository"] = {"full_name": "other/repo"}
+            with self.assertRaisesRegex(ValueError, "failed build in this repository"):
+                repair.collect(root / "foreign", 100, dry_run=True)
 
     def test_only_native_build_failure_is_eligible(self):
         job = {"name": "build / build-9.1 / build-x64-windows-shared-lgpl",

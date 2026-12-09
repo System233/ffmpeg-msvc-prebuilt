@@ -1,7 +1,13 @@
 name: Build All
+run-name: >-
+  ${{ inputs.dry_run && 'Dry Run: Build All' || 'Build All' }}
 on:
   workflow_dispatch:
     inputs:
+      dry_run:
+        description: Check patches without building or publishing
+        type: boolean
+        default: false
       parallel:
         description: 'Concurrent version pipelines (0 = unlimited)'
         type: number
@@ -15,7 +21,7 @@ jobs:
     if: github.ref_type == 'branch'
     uses: ./.github/workflows/build-release.yml
     with:
-      dry_run: ${{ github.ref != 'refs/heads/main' }}
+      dry_run: ${{ inputs.dry_run }}
       parallel: ${{ inputs.parallel || 0 }}
       force: ${{ github.ref != 'refs/heads/main' }}
     secrets: inherit

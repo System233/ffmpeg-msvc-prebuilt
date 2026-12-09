@@ -1,4 +1,6 @@
 name: Build Release
+run-name: >-
+  ${{ inputs.dry_run && 'Dry Run: Build Release' || 'Build Release' }}
 on:
   workflow_dispatch:
     inputs:
@@ -7,7 +9,7 @@ on:
         type: string
         required: true
       dry_run:
-        description: Validate without publishing
+        description: Check patches without building or publishing
         type: boolean
         default: false
       force:
@@ -70,17 +72,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.yaml }}
-          DRY_RUN: ${{ inputs.dry_run || github.ref != 'refs/heads/main' }}
+          VALIDATION: ${{ inputs.dry_run || github.ref != 'refs/heads/main' || github.event_name == 'pull_request' }}
           FORCE: ${{ inputs.force }}
           ARCH: ${{ inputs.target_arch }}
           LICENSE: ${{ inputs.target_license }}
           MASTER_PIN: ${{ inputs.master_pin }}
         run: |
           args=()
-          if [[ "$DRY_RUN" == true ]]; then args+=(--validation); fi
+          if [[ "$VALIDATION" == true ]]; then args+=(--validation); fi
           if [[ "$FORCE" == true ]]; then args+=(--force); fi
-          if [[ -n "$ARCH$LICENSE" && "$DRY_RUN" != true ]]; then
-            echo "Target filters require dry run" >&2; exit 1
+          if [[ -n "$ARCH$LICENSE" && "$VALIDATION" != true ]]; then
+            echo "Target filters cannot be used for a public release" >&2; exit 1
           fi
           if [[ -n "$ARCH" ]]; then args+=(--arch "$ARCH"); fi
           if [[ -n "$LICENSE" ]]; then args+=(--license "$LICENSE"); fi
@@ -113,7 +115,7 @@ jobs:
 
   seed:
     needs: plan
-    if: ${{ !cancelled() && needs.plan.outputs.matrix != '' && needs.plan.outputs.matrix != '[]' && needs.plan.outputs.seeds != '[]' }}
+    if: ${{ !inputs.dry_run && !cancelled() && needs.plan.outputs.matrix != '' && needs.plan.outputs.matrix != '[]' && needs.plan.outputs.seeds != '[]' }}
     uses: ./.github/workflows/seed-setup.yml
     with:
       seeds: ${{ needs.plan.outputs.seeds }}
@@ -121,7 +123,7 @@ jobs:
   build:
     name: build-${{ matrix.version }}
     needs: [plan, seed]
-    if: ${{ !cancelled() && needs.plan.outputs.matrix != '' && needs.plan.outputs.matrix != '[]' }}
+    if: ${{ !inputs.dry_run && !cancelled() && needs.plan.outputs.matrix != '' && needs.plan.outputs.matrix != '[]' }}
     strategy:
       fail-fast: false
       max-parallel: ${{ inputs.parallel > 0 && inputs.parallel || 256 }}
@@ -132,5 +134,4 @@ jobs:
       version: ${{ toJSON(matrix) }}
       seeds: ${{ needs.plan.outputs.seeds }}
       date: ${{ needs.plan.outputs.date }}
-      dry_run: ${{ inputs.dry_run || github.ref != 'refs/heads/main' }}
     secrets: inherit

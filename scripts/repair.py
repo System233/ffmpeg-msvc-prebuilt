@@ -13,7 +13,7 @@ import yaml
 from generate import ROOT, feature_manifest, merge, recipe
 from dependencies import generate_dependencies, cache_keys
 from plan import settings
-from pr import bot_proposal, changes, existing_master_proposal, master_pin, proposal_target, proposal_version, scope
+from pr import VERSION, bot_proposal, changes, existing_master_proposal, master_pin, proposal_target, proposal_version, scope
 
 WORKFLOWS = {"Check Patches", "Build All", "Build Release", "Build Master"}
 JOB = re.compile(r"(?:^| / )build-(master|\d+\.\d+(?:\.\d+)?) / build-((?:arm64|arm|x86|x64)-windows-(?:shared|static)-(?:lgpl|gpl))$")
@@ -53,6 +53,15 @@ def collect_patch_failure(output, context, jobs, repository):
     with tempfile.TemporaryDirectory() as temp:
         subprocess.run(["gh", "run", "download", str(context["run"]), "--repo", repository,
                         "--name", f"patch-failures-{context['attempt']}", "--dir", temp], check=True)
+        if version is None and context.get("dry_run"):
+            names = sorted(p.name for p in Path(temp).iterdir()
+                           if re.fullmatch(VERSION, p.name) and (ROOT / "ffmpeg" / f"{p.name}.yaml").is_file()
+                           and (p / "failure.json").is_file())
+            if not names:
+                return
+            version = context["version"] = names[0]
+            if len(names) > 1:
+                print(f"Testing first failed version: {version}; remaining: {', '.join(names[1:])}")
         source_folder = Path(temp) / version
         if not source_folder.is_dir():
             return
@@ -93,28 +102,39 @@ def proposal_context(run, repository, main):
             "version": version, "body": pr.get("body") or ""}
 
 
-def collect(output, run_id):
+def collect(output, run_id, *, dry_run=False):
     repo, main = os.environ["GITHUB_REPOSITORY"], git("rev-parse", "HEAD")
     prefix = f"repos/{repo}/actions"
     run = api(f"{prefix}/runs/{run_id}")
-    main_failure = eligible(run, repo, main)
-    proposal = None if main_failure else proposal_context(run, repo, main)
-    version = proposal["version"] if proposal else "master" if main_failure else None
+    dry_run = dry_run or (run.get("event") == "workflow_dispatch"
+                          and run.get("display_title", "").startswith("Dry Run: "))
+    if dry_run:
+        if (run["name"] not in WORKFLOWS | {"Validate"} or run["conclusion"] != "failure"
+                or run["head_repository"]["full_name"] != repo):
+            raise ValueError("Dry run requires a failed build in this repository")
+        proposal = version = None
+    else:
+        main_failure = eligible(run, repo, main)
+        proposal = None if main_failure else proposal_context(run, repo, main)
+        version = proposal["version"] if proposal else "master" if main_failure else None
     ident, attempt = run["id"], run["run_attempt"]
     context = {"main": main, "base": proposal["head"] if proposal else main,
                "version": version, "proposal": proposal, "run": ident, "attempt": attempt,
                "source": None, "pin": None, "incidents": []}
+    if dry_run:
+        context["dry_run"] = True
     output.mkdir(parents=True, exist_ok=True)
     if proposal:
         (output / "original-pr.patch").write_bytes(subprocess.check_output(
             ["git", "diff", "--binary", main, proposal["head"]], cwd=ROOT))
-    if version:
+    if version or dry_run:
         pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp",
             f"{prefix}/runs/{ident}/attempts/{attempt}/jobs?per_page=100"], text=True))
         jobs = [job for page in pages for job in page["jobs"]]
         collect_patch_failure(output, context, jobs, repo)
+        version = context["version"]
         for job, name, slot in failed_jobs(jobs):
-            if name != version:
+            if version and name != version:
                 continue
             log = subprocess.check_output(["gh", "api", "--allow-escape-sequences", f"{prefix}/jobs/{job['id']}/logs"],
                                           encoding="utf-8-sig", errors="replace")
@@ -124,6 +144,8 @@ def collect(output, run_id):
             failures = re.findall(r"(?im)building\s+([a-z0-9-]+)(?:\[[^\]]+\])?(?::[\w-]+)?\s+failed\b", log)
             if not failures or any(name.lower() != "ffmpeg" for name in failures):
                 continue
+            if version is None:
+                version = context["version"] = name
             folder = output / slot
             folder.mkdir()
             subprocess.run(["gh", "run", "download", str(ident), "--repo", repo,
@@ -141,7 +163,9 @@ def collect(output, run_id):
                 raise ValueError("Failed targets do not share the same source identity")
             context.update(source=source, pin=pin)
             context["incidents"].append({"slot": slot, "target": target, "job": job["id"], "folder": folder.name})
-    if version == "master" and not proposal and context["incidents"]:
+    if dry_run and not context["incidents"]:
+        raise ValueError("No eligible FFmpeg failure to test")
+    if not dry_run and version == "master" and not proposal and context["incidents"]:
         pending = existing_master_proposal(repo, context["pin"])
         if pending:
             print(f"Master snapshot already has open repair PR #{pending['number']}")
@@ -170,7 +194,7 @@ def check_candidate(context, candidate):
         if git("merge-base", main, base) != main:
             raise ValueError("Failed proposal is not based on the recorded main")
         proposal_version(main, base, version)
-    elif version != "master" or base != main:
+    elif base != main or (version != "master" and not context.get("dry_run")):
         raise ValueError("Only Master may be repaired directly from main")
     patch = candidate / "repair.patch"
     if not patch.stat().st_size or not (candidate / "report.md").read_text(encoding="utf-8").strip():
@@ -181,7 +205,7 @@ def check_candidate(context, candidate):
         subprocess.run(["git", "apply", "--cached", str(patch)], cwd=ROOT, env=env, check=True)
         tree = subprocess.check_output(["git", "write-tree"], cwd=ROOT, env=env, text=True).strip()
         final_changes = changes(main, tree)
-        scope(final_changes, version, proposal=True)
+        scope(final_changes, version, proposal=not context.get("dry_run"))
         if tree == git("rev-parse", base + "^{tree}"):
             raise ValueError("Candidate is unchanged from the failed checkout")
         if version.count(".") == 2 and git("diff", "--name-only", base, tree, "--",
@@ -219,16 +243,20 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--run", type=int)
     mode.add_argument("--candidate", type=Path)
+    parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if args.candidate:
         context = json.loads((args.output / "context.json").read_text(encoding="utf-8"))
         print("Authorized candidate:", check_candidate(context, args.candidate.resolve()))
     else:
-        context = collect(args.output, args.run)
+        context = collect(args.output, args.run, dry_run=args.dry_run)
         if os.environ.get("GITHUB_OUTPUT"):
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
                 stream.write(f"count={len(context['incidents'])}\nbase={context['base']}\nmain={context['main']}\n")
-                if context["incidents"]:
+                stream.write(f"dry_run={str(bool(context.get('dry_run'))).lower()}\n")
+                if context.get("dry_run"):
+                    stream.write("seeds=[]\n")
+                elif context["incidents"]:
                     with tempfile.TemporaryDirectory() as temp:
                         manifest = generate_dependencies(Path(temp))
                         triplets = (settings()["TRIPLETS"].split() if any(

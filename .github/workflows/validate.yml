@@ -71,7 +71,6 @@ jobs:
     with:
       yaml: ${{ needs.scope.outputs.version }}
       master_pin: ${{ needs.scope.outputs.master_pin }}
-      dry_run: true
 
   all-checks-passed:
     needs: [scope, validate, build]
