@@ -323,6 +323,12 @@ jobs:
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
+    outputs:
+      number: ${{ steps.gate.outputs.number }}
+      head: ${{ steps.gate.outputs.head }}
+      plan_id: ${{ steps.gate.outputs.plan_id }}
+      artifact_ids: ${{ steps.gate.outputs.artifact_ids }}
+      plan_hash: ${{ steps.gate.outputs.plan_hash }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -335,7 +341,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN: ${{ github.event.workflow_run.id }}
-        run: python scripts/pr.py --accepted-run "$RUN" --review-dir "$RUNNER_TEMP/review"
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: python scripts/pr.py --accepted-run "$RUN" --attempt "$ATTEMPT" --review-dir "$RUNNER_TEMP/review"
       - uses: actions/setup-node@v6
         if: steps.gate.outputs.renew == 'true'
         with:
@@ -394,6 +401,70 @@ jobs:
           fi
           gh pr merge "$PR" --rebase --match-head-commit "$HEAD"
 
+  publish:
+    needs: merge
+    if: needs.merge.result == 'success' && needs.merge.outputs.number != '' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: data-branch
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - name: Resolve exact merged revision
+        id: merged
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.merge.outputs.number }}
+          HEAD: ${{ needs.merge.outputs.head }}
+        run: |
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+          commit=$(jq -er --arg head "$HEAD" '
+            select(.merged and .head.sha == $head and .base.ref == "main")
+            | .merge_commit_sha | select(test("^[0-9a-f]{40}$"))' <<< "$pr")
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ steps.merged.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+          artifact-ids: ${{ needs.merge.outputs.plan_id }}
+          path: validated-plan
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+          artifact-ids: ${{ needs.merge.outputs.artifact_ids }}
+          path: artifacts
+      - name: Verify accepted build receipt
+        env:
+          PLAN_HASH: ${{ needs.merge.outputs.plan_hash }}
+        run: |
+          printf '%s  validated-plan/publication.json\n' "$PLAN_HASH" | sha256sum -c -
+          git fetch --no-tags origin main:refs/remotes/origin/main
+      - uses: actions/create-github-app-token@v3
+        id: bot
+        with:
+          client-id: ${{ secrets.CI_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.CI_BOT_PRIVATE_KEY }}
+          permission-contents: write
+      - uses: actions/checkout@v6
+        with:
+          ref: data
+          path: data
+          token: ${{ steps.bot.outputs.token }}
+      - name: Publish validated version
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          GIT_AUTHOR_NAME: ffmpeg-dev
+          GIT_AUTHOR_EMAIL: ffmpeg-dev@users.noreply.github.com
+          GIT_COMMITTER_NAME: ffmpeg-dev
+          GIT_COMMITTER_EMAIL: ffmpeg-dev@users.noreply.github.com
+        run: python scripts/release.py --validated-plan validated-plan/publication.json
 
   refresh:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && inputs.run == ''))

@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+from datetime import date
 from pathlib import Path
 
 from package import asset_names, file_hash
@@ -19,7 +20,27 @@ def git(*args):
     return subprocess.check_output(["git", *args], text=True).strip()
 
 
-def collect(plan, artifacts, day, output, repository):
+def validate_pr_plan(receipt, run_id, pr, base, head, version, pin):
+    """Require the complete original PR plan and the tree approved for merge."""
+    from pr import recipe_identity
+    plan = receipt["plan"]
+    if (receipt["run"] != str(run_id) or receipt["pr"] != pr or receipt["base"] != base
+            or receipt["head"] != head or receipt["tree"] != git("rev-parse", head + "^{tree}")
+            or not re.fullmatch(r"[0-9a-f]{40}", receipt["commit"])
+            or plan["version"] != version or plan["pin"] != pin
+            or date.fromisoformat(receipt["date"]).isoformat() != receipt["date"]):
+        raise ValueError("Validated build plan does not match the accepted PR")
+    identity = recipe_identity(head, version)
+    rows = plan["targets"]
+    if (plan["jobs"] != rows or any(row.get("reuse") is not None for row in rows)
+            or len(rows) != len(identity)
+            or {row["slot"]: row["recipe_hash"] for row in rows} != identity):
+        raise ValueError("PR publication requires every freshly built target")
+    if pin and (plan["source"]["ref"] != pin["ref"] or plan["source"]["sha512"] != pin["sha512"]):
+        raise ValueError("Validated Master source pin differs")
+
+
+def collect(plan, artifacts, day, output, repository, *, build=None):
     expected = {f"{triplet}-{linkage}-{mode}"
                 for triplet in settings()["TRIPLETS"].split()
                 for linkage in settings()["LINKAGES"].split()
@@ -32,6 +53,9 @@ def collect(plan, artifacts, day, output, repository):
         slot = row["slot"]
         folder = artifacts / f"{plan['version']}-{slot}"
         reuse = row.get("reuse")
+        if build is not None:
+            if reuse is not None or json.loads((folder / "build.json").read_text(encoding="utf-8")) != build:
+                raise ValueError(f"Artifact was not built from the validated PR checkout: {slot}")
         variant = dict(reuse) if reuse else json.loads((folder / "variant.json").read_text(encoding="utf-8"))
         if (variant["format"] != 1 or variant["recipe_hash"] != row["recipe_hash"]
                 or variant["source_pin"] != plan["source"] or variant.get("note")):
@@ -137,7 +161,7 @@ def release_title(release):
     return f"{name} (MSVC Prebuilt) — {release['date']}" + (f" {revision[0]}" if revision else "")
 
 
-def release_notes(release, source, repository):
+def release_notes(release, source, repository, *, build_run=None):
     variants = release["variants"]
     lines = ["Prebuilt FFmpeg binaries for Windows, built with MSVC and vcpkg.",
              "", "## Downloads", "",
@@ -159,13 +183,14 @@ def release_notes(release, source, repository):
                   "**Debug:** Adds debug libraries and PDBs to the matching Binary. Extract both archives into the same directory.",
                   "", "License notices and an SPDX SBOM are included in each archive.",
                   "", "## Source and build", "", "**Source:** " + source_link])
-    if os.environ.get("GITHUB_RUN_ID"):
-        url = f"https://github.com/{repository}/actions/runs/{os.environ['GITHUB_RUN_ID']}/attempts/{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}"
+    if build_run or os.environ.get("GITHUB_RUN_ID"):
+        run_id, attempt = build_run or (os.environ["GITHUB_RUN_ID"], os.environ.get("GITHUB_RUN_ATTEMPT", "1"))
+        url = f"https://github.com/{repository}/actions/runs/{run_id}/attempts/{attempt}"
         lines.append(f"**Build:** [GitHub Actions]({url})")
     return "\n".join(lines)
 
 
-def upload_release(repository, release, output, notes, latest):
+def upload_release(repository, release, output, notes, latest, *, commit=None):
     tag = release["tag"]
     response = release_by_tag(repository, tag)
     if response is not None and not response["draft"]:
@@ -179,7 +204,7 @@ def upload_release(repository, release, output, notes, latest):
         if response is None:
             # No staging until every local matrix artifact has been verified.
             fields = {"tag_name": tag, "name": release_title(release), "body": notes + marker,
-                      "target_commitish": os.environ["GITHUB_SHA"], "draft": True,
+                      "target_commitish": commit or os.environ["GITHUB_SHA"], "draft": True,
                       "prerelease": "version" in release}
             response = json.loads(subprocess.check_output(
                 ["gh", "api", "--method", "POST", f"repos/{repository}/releases", "--input", "-"],
@@ -235,16 +260,16 @@ def publication_tag(plan, variants, day, repository, commit):
         revision += 1
 
 
-def publish(plan, artifacts, day, data, output):
+def publish(plan, artifacts, day, data, output, *, commit=None, build=None, build_run=None):
     repository = os.environ["GITHUB_REPOSITORY"]
     version = plan["version"]
-    variants = collect(plan, artifacts, day, output, repository)
-    commit = os.environ["GITHUB_SHA"]
+    variants = collect(plan, artifacts, day, output, repository, build=build)
+    commit = commit or os.environ["GITHUB_SHA"]
     if git("rev-parse", "HEAD") != commit:
         raise ValueError("Publication checkout differs from build checkout")
     release, existing = publication_tag(plan, variants, day, repository, commit)
     tag = release["tag"]
-    notes = release_notes(release, plan["source"], repository)
+    notes = release_notes(release, plan["source"], repository, build_run=build_run)
     index = json.loads((data / "index.json").read_text(encoding="utf-8"))
     latest = version != "master" and number(version) >= max(map(number, index["releases"]), default=(0, 0, 0))
     # All matrix archives were checked before creating any tag or release.
@@ -253,9 +278,36 @@ def publish(plan, artifacts, day, data, output):
         run("gh", "auth", "setup-git")
         run("git", "tag", "-a", tag, commit, "-m", json.dumps(annotation, separators=(",", ":")))
         run("git", "push", "origin", "refs/tags/" + tag)
-    upload_release(repository, release, output, notes, latest)
+    upload_release(repository, release, output, notes, latest, commit=commit)
     register(data, version, release)
     push_data(data, tag)
+
+
+def publish_validated(receipt, artifacts, data, output, event):
+    """Publish the accepted PR artifacts at the exact merged commit, without rebuilding."""
+    from generate import recipe
+    source_run = event["workflow_run"]
+    repository = os.environ["GITHUB_REPOSITORY"]
+    commit = git("rev-parse", "HEAD")
+    if (source_run["name"] != "Validate" or source_run["event"] != "pull_request"
+            or source_run["conclusion"] != "success" or source_run["head_repository"]["full_name"] != repository
+            or receipt["run"] != str(source_run["id"])
+            or not any(item["number"] == receipt["pr"] and item["head"]["sha"] == receipt["head"]
+                       and item["base"]["sha"] == receipt["base"] for item in source_run["pull_requests"])
+            or git("rev-list", "--parents", "-n", "1", commit) != f"{commit} {receipt['base']}"
+            or git("rev-parse", "HEAD^{tree}") != receipt["tree"]):
+        raise ValueError("Merged checkout differs from the validated PR build")
+    run("git", "merge-base", "--is-ancestor", commit, "origin/main")
+    plan, day = receipt["plan"], receipt["date"]
+    config, pin = recipe(plan["version"])["source"], plan["pin"]
+    expected = {"repository": config["repo"],
+                "ref": pin["ref"] if pin else config["ref"].replace("${VERSION}", plan["version"]),
+                "sha512": pin["sha512"] if pin else config["sha512"]}
+    if plan["source"] != expected:
+        raise ValueError("Publication source differs from the merged recipe")
+    build = {key: receipt[key] for key in ("run", "commit", "tree")}
+    publish(plan, artifacts, day, data, output, commit=commit, build=build,
+            build_run=(source_run["id"], source_run["run_attempt"]))
 
 
 def recover(tag, data):
@@ -280,10 +332,17 @@ if __name__ == "__main__":
     parser.add_argument("--data", type=Path, default=Path("data"))
     parser.add_argument("--output", type=Path, default=Path("publication"))
     parser.add_argument("--recover")
+    parser.add_argument("--validated-plan", type=Path, help="Publish a merged PR's original build receipt")
     args = parser.parse_args()
     if os.environ.get("GITHUB_REF") != "refs/heads/main":
         parser.error("Publication and recovery are only permitted on main")
     if args.recover:
         recover(args.recover, args.data)
+    elif args.validated_plan:
+        if os.environ.get("GITHUB_EVENT_NAME") != "workflow_run":
+            parser.error("PR publication requires the Validate workflow event")
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+        publish_validated(json.loads(args.validated_plan.read_text(encoding="utf-8")),
+                          args.artifacts, args.data, args.output, event)
     else:
         publish(json.loads(args.plan.read_text(encoding="utf-8")), args.artifacts, args.date, args.data, args.output)

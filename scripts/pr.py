@@ -274,11 +274,13 @@ def reviewed_delivery(repository, reference, pr, main, head, version, review_dir
     return True
 
 
-def accepted_run(run_id, review_dir):
+def accepted_run(run_id, review_dir, attempt=None):
     repo = os.environ["GITHUB_REPOSITORY"]
     def api(path):
         return json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/{path}"], text=True))
     run = api(f"actions/runs/{run_id}")
+    if attempt is not None and run["run_attempt"] != attempt:
+        raise ValueError("Validate run attempt changed")
     main = api("git/ref/heads/main")["object"]["sha"]
     pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp",
         f"repos/{repo}/actions/runs/{run_id}/attempts/{run['run_attempt']}/jobs?per_page=100"], text=True))
@@ -294,8 +296,30 @@ def accepted_run(run_id, review_dir):
             version = proposal_version(main, head, proposal_target(pr))
             reference = audit_reference(main, head, version)
             renew = reference and reviewed_delivery(repo, reference, pr, main, head, version, review_dir, run, jobs)
+            from release import validate_pr_plan
+            folder = review_dir / "publication"
+            subprocess.run(["gh", "run", "download", str(run_id), "--repo", repo,
+                            "--name", "publication-plan", "--dir", str(folder)], check=True)
+            receipt = json.loads((folder / "publication.json").read_text(encoding="utf-8"))
+            validate_pr_plan(receipt, run_id, pr["number"], main, head, version,
+                             master_pin(pr) if version == "master" else None)
+            pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp",
+                f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100"], text=True))
+            artifacts = [item for page in pages for item in page["artifacts"] if not item["expired"]]
+            names = ["publication-plan", *(f"{version}-{row['slot']}" for row in receipt["plan"]["targets"])]
+            ids = []
+            for name in names:
+                matches = [item["id"] for item in artifacts if item["name"] == name]
+                if len(matches) != 1:
+                    raise ValueError(f"Missing or ambiguous validated artifact: {name}")
+                ids.append(str(matches[0]))
+            latest = api(f"actions/runs/{run_id}")
+            if latest["run_attempt"] != run["run_attempt"] or latest["conclusion"] != "success":
+                raise ValueError("Validate run changed while selecting artifacts")
+            receipt_hash = hashlib.sha256((folder / "publication.json").read_bytes()).hexdigest()
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
                 out.write(f"number={pr['number']}\nhead={head}\nbase={main}\nrenew={'true' if renew else 'false'}\n")
+                out.write(f"plan_id={ids[0]}\nartifact_ids={','.join(ids[1:])}\nplan_hash={receipt_hash}\n")
             return
 
 
@@ -304,6 +328,7 @@ if __name__ == "__main__":
     parser.add_argument("base", nargs="?")
     parser.add_argument("head", nargs="?")
     parser.add_argument("--accepted-run", type=int)
+    parser.add_argument("--attempt", type=int)
     parser.add_argument("--review-dir", type=Path)
     parser.add_argument("--refresh", action="store_true")
     args = parser.parse_args()
@@ -311,7 +336,7 @@ if __name__ == "__main__":
         refresh()
         raise SystemExit(0)
     if args.accepted_run:
-        accepted_run(args.accepted_run, args.review_dir)
+        accepted_run(args.accepted_run, args.review_dir, args.attempt)
         raise SystemExit(0)
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
     pr = event["pull_request"]

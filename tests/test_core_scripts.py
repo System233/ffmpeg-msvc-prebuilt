@@ -102,6 +102,20 @@ class CoreScripts(unittest.TestCase):
         self.assertEqual(next(s["if"] for s in repair_steps if s.get("uses") == "./.github/actions/setup-vcpkg"),
                          "needs.collect.outputs.dry_run == 'false'")
 
+    def test_publish_only_after_validated_merge(self):
+        import yaml
+        heal = yaml.safe_load((ROOT / ".github/workflows/auto-heal.yml").read_text())["jobs"]
+        self.assertIn("github.event_name == 'workflow_run'", heal["merge"]["if"])
+        self.assertEqual(heal["publish"]["needs"], "merge")
+        self.assertIn("needs.merge.result == 'success'", heal["publish"]["if"])
+        self.assertIn("needs.merge.outputs.number != ''", heal["publish"]["if"])
+        self.assertIn("github.ref == 'refs/heads/main'", heal["publish"]["if"])
+        self.assertEqual(heal["publish"]["concurrency"]["group"], "data-branch")
+        downloads = [s["with"] for s in heal["publish"]["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
+        self.assertEqual([d["artifact-ids"] for d in downloads],
+                         ["${{ needs.merge.outputs.plan_id }}", "${{ needs.merge.outputs.artifact_ids }}"])
+        self.assertTrue(all(d["run-id"] == "${{ github.event.workflow_run.id }}" for d in downloads))
+
     def test_every_port_contains_original_builder_and_patches(self):
         with tempfile.TemporaryDirectory() as folder:
             for version in [*versions(), "master"]:

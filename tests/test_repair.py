@@ -371,6 +371,171 @@ class RepairTests(unittest.TestCase):
         pr["head"]["sha"] = "d" * 40
         self.assertFalse(accepted(run, pr, jobs, REPOSITORY, main))
 
+    def test_validated_artifacts_gate_and_publish_rebased_commit(self):
+        import generate
+        import release
+        from package import asset_names, file_hash
+        from plan import targets
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            git = init_repo(repo)
+            main = recipes(repo, git)
+            git("switch", "-c", "auto/ffmpeg-9.1.1")
+            stable_recipe(repo)
+            git("add", ".")
+            git("commit", "-qm", "feat(ffmpeg): add 9.1.1 build spec")
+            head = git("rev-parse", "HEAD")
+            tree = git("rev-parse", "HEAD^{tree}")
+            build_commit = git("commit-tree", tree, "-p", main, "-p", head, "-m", "PR validation merge")
+            version, day = "9.1.1", "2026-12-07"
+            rows = targets(version, generate.generate(version, root / "port", root=repo), root=repo)
+            for row in rows:
+                row["reuse"] = None
+            entry = {"version": version, "pin": None, "source": STABLE_SOURCE,
+                     "targets": rows, "jobs": rows}
+            receipt = {"run": "101", "commit": build_commit, "tree": tree, "date": day,
+                       "pr": 7, "head": head, "base": main, "plan": entry}
+            artifact_rows = [{"id": 1000, "name": "publication-plan", "expired": False}]
+            artifacts = root / "artifacts"
+            for i, row in enumerate(rows, 1001):
+                name = f"{version}-{row['slot']}"
+                artifact_rows.append({"id": i, "name": name, "expired": False})
+                folder = artifacts / name
+                folder.mkdir(parents=True)
+                (folder / "build.json").write_text(json.dumps({key: receipt[key] for key in ("run", "commit", "tree")}))
+                variant = {"format": 1, "date": day, "recipe_hash": row["recipe_hash"], "source_pin": STABLE_SOURCE}
+                for kind, filename in asset_names(version, row["slot"], day).items():
+                    path = folder / filename
+                    path.write_bytes(name.encode() + kind.encode())
+                    variant[kind] = {"file": filename, "size": path.stat().st_size, "sha256": file_hash(path)}
+                (folder / "variant.json").write_text(json.dumps(variant))
+            remote = root / "remote.git"
+            git("init", "--bare", str(remote))
+            git("remote", "add", "origin", str(remote))
+            git("push", "origin", "main", f"{head}:refs/pull/7/head")
+            git("switch", "--detach", main)
+            pr = proposal(head, main, version)
+            run = {"id": 101, "run_attempt": 2, "name": "Validate", "event": "pull_request",
+                   "conclusion": "success", "head_repository": {"full_name": REPOSITORY},
+                   "pull_requests": [{"number": 7, "head": {"sha": head}, "base": {"sha": main}}]}
+            jobs = [{"name": "all-checks-passed", "conclusion": "success"}]
+            previous = Path.cwd()
+            os.chdir(repo)
+            try:
+                real_output, real_run = subprocess.check_output, subprocess.run
+
+                def api(args, **kwargs):
+                    if args[0] != "gh":
+                        return real_output(args, **kwargs)
+                    path = args[-1]
+                    if "/jobs?" in path:
+                        return json.dumps([{"jobs": jobs}])
+                    if "/artifacts?" in path:
+                        return json.dumps([{"artifacts": artifact_rows}])
+                    if path.endswith("/pulls/7"):
+                        return json.dumps(pr)
+                    if path.endswith("/git/ref/heads/main"):
+                        return json.dumps({"object": {"sha": main}})
+                    if path.endswith("/actions/runs/101"):
+                        return json.dumps(run)
+                    raise AssertionError(args)
+
+                def command(args, **kwargs):
+                    if args[0] != "gh":
+                        return real_run(args, **kwargs)
+                    self.assertEqual(args[:3], ["gh", "run", "download"])
+                    self.assertIn("publication-plan", args)
+                    folder = Path(args[args.index("--dir") + 1])
+                    folder.mkdir(parents=True, exist_ok=True)
+                    (folder / "publication.json").write_text(json.dumps(receipt))
+                    return subprocess.CompletedProcess(args, 0)
+
+                env = {"GITHUB_REPOSITORY": REPOSITORY, "GITHUB_OUTPUT": str(root / "outputs"),
+                       "GITHUB_SHA": main, "GITHUB_RUN_ID": "999", "GITHUB_RUN_ATTEMPT": "1"}
+                with patch.dict(os.environ, env), patch.object(subprocess, "check_output", side_effect=api), \
+                     patch.object(subprocess, "run", side_effect=command):
+                    with self.assertRaisesRegex(ValueError, "attempt changed"):
+                        accepted_run(101, root / "review", 1)
+                    with patch.dict(artifact_rows[-1], {"expired": True}):
+                        with self.assertRaisesRegex(ValueError, "Missing or ambiguous"):
+                            accepted_run(101, root / "review", 2)
+                    with patch.dict(receipt, {"tree": "0" * 40}):
+                        with self.assertRaisesRegex(ValueError, "does not match"):
+                            accepted_run(101, root / "review", 2)
+                    with patch.dict(entry, {"jobs": rows[:-1]}):
+                        with self.assertRaisesRegex(ValueError, "every freshly built"):
+                            accepted_run(101, root / "review", 2)
+                    # A newer attempt must not replace the artifacts being accepted.
+                    reads = 0
+                    def rerun(args, **kwargs):
+                        nonlocal reads
+                        if args[0] == "gh" and args[-1].endswith("/actions/runs/101"):
+                            reads += 1
+                            if reads == 2:
+                                return json.dumps({**run, "run_attempt": 3, "conclusion": None})
+                        return api(args, **kwargs)
+                    with patch.object(subprocess, "check_output", side_effect=rerun):
+                        with self.assertRaisesRegex(ValueError, "changed while selecting artifacts"):
+                            accepted_run(101, root / "review", 2)
+                    self.assertFalse((root / "outputs").exists())
+                    accepted_run(101, root / "review", 2)
+                outputs = dict(line.split("=", 1) for line in (root / "outputs").read_text().splitlines())
+                self.assertEqual(outputs["plan_id"], "1000")
+                self.assertEqual(outputs["artifact_ids"], ",".join(str(i) for i in range(1001, 1017)))
+                self.assertEqual(outputs["plan_hash"], file_hash(root / "review/publication/publication.json"))
+                # A real cherry-pick reproduces GitHub's one-commit rebase with a different SHA.
+                with patch.dict(os.environ, {"GIT_COMMITTER_DATE": "2020-01-01T00:00:00Z"}):
+                    git("cherry-pick", head)
+                merged = git("rev-parse", "HEAD")
+                self.assertNotEqual(merged, head)
+                self.assertNotEqual(merged, build_commit)
+                self.assertEqual(git("rev-parse", "HEAD^{tree}"), tree)
+                git("push", "origin", "HEAD:main")
+                git("fetch", "origin", "main:refs/remotes/origin/main")
+                data = root / "data"
+                data.mkdir()
+                (data / "index.json").write_text('{"schema":1,"releases":[],"master":[]}')
+                real_recipe = generate.recipe
+                def local_command(*args, **kwargs):
+                    if args[:3] == ("gh", "auth", "setup-git"):
+                        return
+                    self.assertEqual(args[0], "git")
+                    real_run(args, check=True, **kwargs)
+                with patch.dict(os.environ, env), \
+                     patch.object(generate, "recipe", side_effect=lambda v, directory=repo / "ffmpeg": real_recipe(v, directory)), \
+                     patch.object(release, "run", side_effect=local_command), \
+                     patch.object(release, "upload_release") as upload, patch.object(release, "push_data") as push:
+                    bad = next(artifacts.rglob("build.json"))
+                    original = bad.read_text()
+                    bad.write_text(json.dumps({"run": "999"}))
+                    with self.assertRaisesRegex(ValueError, "validated PR checkout"):
+                        release.publish_validated(receipt, artifacts, data, root / "out", {"workflow_run": run})
+                    bad.write_text(original)
+                    with patch.dict(receipt, {"tree": "0" * 40}):
+                        with self.assertRaisesRegex(ValueError, "Merged checkout differs"):
+                            release.publish_validated(receipt, artifacts, data, root / "out", {"workflow_run": run})
+                    upload.assert_not_called()
+                    push.assert_not_called()
+                    self.assertFalse(git("ls-remote", "--tags", "origin"))
+                    release.publish_validated(receipt, artifacts, data, root / "out", {"workflow_run": run})
+                    tag = f"ffmpeg-{version}-261207"
+                    self.assertEqual(git("rev-parse", tag + "^{commit}"), merged)
+                    self.assertEqual(git("ls-remote", "origin", f"refs/tags/{tag}^{{}}").split()[0], merged)
+                    annotation = json.loads(git("for-each-ref", "--format=%(contents)", "refs/tags/" + tag))
+                    self.assertEqual(annotation["repository_commit"], merged)
+                    self.assertEqual(len(annotation["release"]["variants"]), 16)
+                    self.assertEqual(len(list((root / "out").glob("*.zip"))), 24)
+                    self.assertEqual(upload.call_args.kwargs["commit"], merged)
+                    self.assertIn("/actions/runs/101/attempts/2", upload.call_args.args[3])
+                    push.assert_called_once_with(data, tag)
+                    # Publish retry uses the identical tag rather than creating a revision.
+                    release.publish_validated(receipt, artifacts, data, root / "out", {"workflow_run": run})
+                    self.assertEqual(git("tag", "--list"), tag)
+                    self.assertEqual(len(json.loads((data / "releases" / f"{version}.json").read_text())["releases"]), 1)
+            finally:
+                os.chdir(previous)
+
     def test_merged_master_repair_reuses_original_source(self):
         commit = "c" * 40
         pr = {**proposal("d" * 40, "e" * 40, "master"),

@@ -83,6 +83,14 @@ jobs:
           $args = @($env:VERSION,'--target','target.json','--source','source.json','--port',$env:FFMPEG_PORT,'--date',$env:BUILD_DATE)
           if (Test-Path pin.json) { $args += @('--pin','pin.json') }
           python scripts/package.py @args
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            $commit = git rev-parse HEAD
+            if ($commit -ne $env:GITHUB_SHA) { throw 'Build checkout differs from the PR revision' }
+            $tree = git rev-parse 'HEAD^{tree}'
+            @{run=$env:GITHUB_RUN_ID; commit=$commit; tree=$tree} |
+              ConvertTo-Json | Set-Content Release/build.json -Encoding utf8NoBOM
+          }
       - uses: actions/upload-artifact@v6
         with:
           name: ${{ env.VERSION }}-${{ matrix.slot }}

@@ -112,6 +112,28 @@ jobs:
           path: ${{ runner.temp }}/patch-failures
           retention-days: 7
           if-no-files-found: error
+      - name: Record validated build plan
+        if: github.event_name == 'pull_request'
+        env:
+          DATE: ${{ steps.plan.outputs.date }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          jq -e 'length == 1' "$RUNNER_TEMP/plan.json"
+          jq --arg run "$GITHUB_RUN_ID" --arg commit "$(git rev-parse HEAD)" \
+            --arg tree "$(git rev-parse HEAD^{tree})" --arg date "$DATE" \
+            --slurpfile event "$GITHUB_EVENT_PATH" \
+            '{run: $run, commit: $commit, tree: $tree, date: $date,
+              pr: $event[0].pull_request.number, head: $event[0].pull_request.head.sha,
+              base: $event[0].pull_request.base.sha, plan: .[0]}' \
+            "$RUNNER_TEMP/plan.json" > "$RUNNER_TEMP/publication.json"
+      - uses: actions/upload-artifact@v6
+        if: github.event_name == 'pull_request'
+        with:
+          name: publication-plan
+          path: ${{ runner.temp }}/publication.json
+          overwrite: true
+          retention-days: 5
+          if-no-files-found: error
 
   seed:
     needs: plan

@@ -246,6 +246,47 @@ class DistributionScripts(unittest.TestCase):
                 self.assertEqual(len(json.loads((data / "releases/9.1.json").read_text())["releases"]), 1)
                 self.assertEqual(plan(["9.1"], data), [])
 
+    def test_pr_publication_preserves_master_pin_and_build_date(self):
+        from unittest.mock import patch
+        import release
+        pin = {"version": "9.2-dev-100", "ref": "a" * 40, "sha512": "b" * 128}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entry = plan(["master"], root, validation=True, pin_master=lambda: pin)[0]
+            base, head, built, merged, tree = ("1" * 40, "2" * 40, "3" * 40, "4" * 40, "5" * 40)
+            receipt = {"run": "123", "pr": 7, "commit": built, "tree": tree, "date": "2026-12-07",
+                       "base": base, "head": head, "plan": entry}
+            repo = "example/ffmpeg"
+            event = {"workflow_run": {"id": 123, "run_attempt": 2, "name": "Validate", "event": "pull_request",
+                                      "conclusion": "success", "head_repository": {"full_name": repo},
+                                      "pull_requests": [{"number": 7, "head": {"sha": head}, "base": {"sha": base}}]}}
+            identity = {row["slot"]: row["recipe_hash"] for row in entry["targets"]}
+            with patch("release.git", return_value=tree), patch("pr.recipe_identity", return_value=identity):
+                release.validate_pr_plan(receipt, 123, 7, base, head, "master", pin)
+                with self.assertRaisesRegex(ValueError, "does not match"):
+                    release.validate_pr_plan(receipt, 123, 7, base, head, "master", {**pin, "ref": "c" * 40})
+                with patch.dict(entry["source"], {"ref": "c" * 40}):
+                    with self.assertRaisesRegex(ValueError, "Master source pin differs"):
+                        release.validate_pr_plan(receipt, 123, 7, base, head, "master", pin)
+            def revision(*args):
+                return {("rev-parse", "HEAD"): merged,
+                        ("rev-list", "--parents", "-n", "1", merged): f"{merged} {base}",
+                        ("rev-parse", "HEAD^{tree}"): tree}[args]
+            with patch.dict("os.environ", {"GITHUB_REPOSITORY": repo}), \
+                 patch("release.git", side_effect=revision), patch("release.run") as git_run, \
+                 patch("release.publish") as publish:
+                with patch.dict(entry["source"], {"sha512": "c" * 128}):
+                    with self.assertRaisesRegex(ValueError, "source differs"):
+                        release.publish_validated(receipt, root, root, root, event)
+                publish.assert_not_called()
+                release.publish_validated(receipt, root, root, root, event)
+                git_run.assert_called_with("git", "merge-base", "--is-ancestor", merged, "origin/main")
+                publish.assert_called_once_with(entry, root, "2026-12-07", root, root, commit=merged,
+                                                build={"run": "123", "commit": built, "tree": tree}, build_run=(123, 2))
+                release_record = release.release_record(entry, {}, "2026-12-07", "ffmpeg-master-261207", repo)
+                self.assertEqual(release_record["version"], pin["version"])
+                self.assertEqual(release_record["commit"], pin["ref"])
+
     def test_master_release_notes_use_pinned_source_and_reused_urls(self):
         from unittest.mock import patch
         from release import release_notes, release_title
