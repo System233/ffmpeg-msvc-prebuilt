@@ -32,9 +32,8 @@ GitHub workflow_run uses the default branch's workflow definition; automatic tes
 Local investigation uses the same independent scripts as normal builds:
 
 ```powershell
-python scripts/generate.py 8.1.3
-python scripts/generate.py master --pin pin.json
-& "$env:VCPKG_ROOT/vcpkg.exe" install "ffmpeg[all-gpl]" --triplet=x64-windows --overlay-ports=_work/generated-ports/ffmpeg-8-1-3 --overlay-ports=ports --overlay-triplets=triplets --x-abi-tools-use-exact-versions
+python scripts/vcpkg.py 8.1.3 install "ffmpeg[all-gpl]"
+python scripts/vcpkg.py master install "ffmpeg[all-gpl]"
 ```
 
 Use separate native install, package and buildtree directories for each representative variant. The repair report explains actual results and unresolved failures. The independent full PR CI, not the agent's report, is the build acceptance gate.

@@ -6,19 +6,21 @@ The scripts implement project-specific logic. GitHub Actions controls job schedu
 
 ```powershell
 python -m pip install -r requirements.txt
-python scripts/generate.py 8.1.3
-python scripts/plan.py 8.1.3
-$env:VCPKG_FORCE_DOWNLOADED_BINARIES = "1"
-& "$env:VCPKG_ROOT/vcpkg.exe" install "ffmpeg[all-lgpl]" `
-  --triplet=x64-windows --overlay-ports=_work/generated-ports/ffmpeg-8-1-3 `
-  --overlay-ports=ports --overlay-triplets=triplets --x-abi-tools-use-exact-versions
+python scripts/vcpkg.py 8.1.3 install "ffmpeg[all-gpl]"
+python scripts/vcpkg.py 8.1.3 install "ffmpeg[all-lgpl,static]"
+python scripts/vcpkg.py 8.1.3 install "ffmpeg[all-gpl]:arm64-windows"
+python scripts/vcpkg.py master install "ffmpeg[all-gpl]"
 ```
 
-The generated Port directory identifies the version; its package name is always `ffmpeg`. Use one version directory at a time. The Master recipe is symbolic unless a concrete snapshot is supplied using `--pin` with version, ref and sha512.
+The local wrapper consumes only the FFmpeg version and forwards all remaining arguments to native vcpkg. It generates the selected Port, sets the overlay environment and supplies the global options `--x-abi-tools-use-exact-versions` and `--x-install-root` (under `_work/installed/<version>`). CI's `VCPKG_INSTALL_OPTIONS` is not applied to the wrapper; pass command-specific options directly. It uses `VCPKG_ROOT` or vcpkg on PATH when provided; otherwise it bootstraps the version pinned in CI. Master resolves the current upstream snapshot. Run from the repository root for the project registry configuration. Features, triplets, manifest mode and rebuild behavior follow native vcpkg semantics. Do not supply another `--x-install-root`.
 
-`plan.py --history` includes all source-backed stable versions. `--force` rebuilds published targets. `--arch` and `--license` select a validation subset. Recipe hashes combine generated Port contents, vcpkg resolver configuration, Feature roots and Triplet contents, not CI or dependency ABIs.
+`python scripts/vcpkg.py --help` displays wrapper usage. `python scripts/vcpkg.py 8.1.3 help` displays native vcpkg help. With a version, `help`, `--help` and `version` are forwarded to native vcpkg without generating a Port or resolving Master.
+
+`generate.py` remains available for generating Ports without building. Its Master recipe is symbolic unless supplied with a concrete source pin.
 
 ## CI
+
+`plan.py --history` includes all source-backed stable versions. `--force` rebuilds published targets. `--arch` and `--license` select a validation subset. Recipe hashes combine generated Port contents, vcpkg resolver configuration, Feature roots and Triplet contents, not CI or dependency ABIs.
 
 Pushes to main only run Check Patches against all source-backed recipes. Build All is manual; Build Master retains its scheduled and manual triggers. Build Release computes the pending version matrix, then an independent Check Patches step validates each source to be built before shared dependency cache preparation. A failed patch excludes that version while allowing the remaining versions to build; the workflow reports failure and retains the original patch diagnostic. No Plan or recipe hash changes are needed. Build Release calls Build Version for each passing version. Build Version invokes native vcpkg, tests the installed SDK, packages and tests the distribution, and uploads the result. Release publication checks the entire matrix and asset digests before creating a Tag. Only main publishes. Master snapshots are prereleases; Latest follows stable version order.
 
