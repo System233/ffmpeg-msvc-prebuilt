@@ -273,7 +273,7 @@ class DistributionScripts(unittest.TestCase):
                         ("rev-list", "--parents", "-n", "1", merged): f"{merged} {base}",
                         ("rev-parse", "HEAD^{tree}"): tree}[args]
             with patch.dict("os.environ", {"GITHUB_REPOSITORY": repo}), \
-                 patch("release.git", side_effect=revision), patch("release.run") as git_run, \
+                 patch("release.git", side_effect=revision), patch("pr.series_hash", return_value="series"), patch("release.run") as git_run, \
                  patch("release.publish") as publish:
                 with patch.dict(entry["source"], {"sha512": "c" * 128}):
                     with self.assertRaisesRegex(ValueError, "source differs"):

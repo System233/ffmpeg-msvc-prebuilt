@@ -12,7 +12,7 @@ from pathlib import Path
 VERSION = r"(?:master|\d+\.\d+(?:\.\d+)?)"
 
 
-def scope(changes, version, *, proposal=False):
+def scope(changes, version, *, proposal=False, require_target=True):
     """A stable PR adds a recipe; a repair only edits its one target recipe."""
     if not re.fullmatch(VERSION, version):
         raise ValueError("Invalid automatic proposal version")
@@ -32,7 +32,7 @@ def scope(changes, version, *, proposal=False):
         if status == "A" and patch and (version == "master" or patch[1] == version.split(".")[0]):
             continue
         raise ValueError(f"Unauthorized automatic PR change: {status} {path}")
-    if not seen:
+    if require_target and not seen:
         raise ValueError("Automatic proposals may only add a new version or modify Master; repair must edit its target")
 
 
@@ -129,16 +129,48 @@ def diff_hash(main, head):
     return hashlib.sha256(proposal_diff(main, head)).hexdigest()
 
 
-def single_commit(main, head):
-    return git("rev-list", "--parents", "-n", "1", head) == f"{head} {main}"
+def linear_commits(main, head):
+    commits = git("rev-list", "--reverse", f"{main}..{head}").splitlines()
+    parent = main
+    for commit in commits:
+        if git("rev-list", "--parents", "-n", "1", commit) != f"{commit} {parent}":
+            raise ValueError("Proposal requires a linear commit series based on main")
+        if git("rev-parse", commit + "^{tree}") == git("rev-parse", parent + "^{tree}"):
+            raise ValueError("Proposal contains an empty commit")
+        parent = commit
+    if not commits or parent != head:
+        raise ValueError("Proposal requires a nonempty commit series")
+    return commits
+
+
+def commit_message(commit):
+    return subprocess.check_output(["git", "cat-file", "commit", commit]).split(b"\n\n", 1)[1]
+
+
+def rewrite_commit(commit, tree, parent, message=None):
+    env = {**os.environ, "GIT_AUTHOR_NAME": git("show", "-s", "--format=%an", commit),
+           "GIT_AUTHOR_EMAIL": git("show", "-s", "--format=%ae", commit),
+           "GIT_AUTHOR_DATE": git("show", "-s", "--format=%aI", commit)}
+    return subprocess.check_output(["git", "commit-tree", tree, "-p", parent, "-F", "-"],
+                                   input=commit_message(commit) if message is None else message,
+                                   env=env).decode().strip()
+
+
+def series_hash(main, head):
+    h = hashlib.sha256()
+    for commit in linear_commits(main, head):
+        h.update(hashlib.sha256(commit_message(commit)).digest())
+        h.update(hashlib.sha256(proposal_diff(commit + "^", commit)).digest())
+    return h.hexdigest()
 
 
 def audit_reference(main, head, version):
-    message = git("show", "-s", "--format=%B", head)
-    refs = re.findall(r"(?m)^Repair-Audit: (\d+)/(\d+)$", message)
-    if len(refs) == 1:
-        return refs[0]
-    if version != "master" and message.strip() == f"feat(ffmpeg): add {version} build spec" and all(
+    commits = linear_commits(main, head)
+    messages = [commit_message(commit).decode("utf-8") for commit in commits]
+    refs = [re.findall(r"(?m)^Repair-Audit: (\d+)/(\d+)$", message) for message in messages]
+    if len(refs[-1]) == 1 and not any(refs[:-1]):
+        return refs[-1][0]
+    if len(commits) == 1 and version != "master" and messages[0].strip() == f"feat(ffmpeg): add {version} build spec" and all(
             path.startswith("ffmpeg/") for _, path, _ in changes(main, head)):
         return None
     raise ValueError("Repaired proposal requires its independent audit reference")
@@ -160,26 +192,33 @@ def existing_master_proposal(repository, pin):
 
 
 def refresh_head(main, head, version):
-    """Refresh an unchanged, previously reviewed patch without checking out candidate code."""
+    """Refresh a reviewed linear series without checking out candidate code."""
     base = git("merge-base", main, head)
-    if single_commit(main, head):
+    if base == head:
+        return None
+    commits = linear_commits(base, head)
+    if base == main:
         return None
     proposal_version(base, head, version)
-    before = proposal_diff(base, head)
-    merged = subprocess.run(["git", "merge-tree", "--write-tree", main, head],
-                            capture_output=True, text=True)
-    if merged.returncode != 0:
-        print("Proposal conflicts with main; renewed review required")
-        return None
-    tree = merged.stdout.splitlines()[0]
-    if proposal_diff(main, tree) != before:
-        print("Proposal patch changed; renewed review required")
-        return None
-    proposal_version(main, tree, version)
-    if audit_reference(base, head, version) and recipe_identity(head, version) != recipe_identity(tree, version):
+    reference = audit_reference(base, head, version)
+    parent = main
+    for commit in commits:
+        merged = subprocess.run(["git", "merge-tree", "--write-tree", "--merge-base=" + commit + "^",
+                                 parent, commit], capture_output=True, text=True)
+        if merged.returncode != 0:
+            print("Proposal conflicts with main; renewed review required")
+            return None
+        tree = merged.stdout.splitlines()[0]
+        if proposal_diff(parent, tree) != proposal_diff(commit + "^", commit):
+            print("Proposal patch changed; renewed review required")
+            return None
+        parent = rewrite_commit(commit, tree, parent)
+    proposal_version(main, parent, version)
+    if series_hash(base, head) != series_hash(main, parent):
+        raise ValueError("Proposal commit series changed during refresh")
+    if reference and recipe_identity(head, version) != recipe_identity(parent, version):
         print("Effective recipe changed; independent audit must be renewed after full PR CI")
-    message = git("show", "-s", "--format=%B", head)
-    return git("commit-tree", tree, "-p", main, "-m", message)
+    return parent
 
 
 def refresh():
@@ -246,18 +285,19 @@ def reviewed_delivery(repository, reference, pr, main, head, version, review_dir
     folder = review_dir / "delivery"
     record = json.loads((folder / "delivery.json").read_text(encoding="utf-8"))
     approval = (folder / "approval.json").read_bytes()
-    verdict = (folder / "verdict.json").read_bytes()
+    audit_text = (folder / "audit.md").read_bytes()
     approved = json.loads(approval)
     if (record["approval"] != hashlib.sha256(approval).hexdigest()
-            or approved["verdict"] != hashlib.sha256(verdict).hexdigest()
+            or approved["audit"] != hashlib.sha256(audit_text).hexdigest()
             or approved["version"] != version or approved["base"] != record["base"]
             or record["version"] != version
             or record["pr"] != f"https://github.com/{repository}/pull/{pr['number']}"
             or record["diff"] != diff_hash(main, head)
+            or record["series"] != series_hash(main, head)
             or record["pin"] != (master_pin(pr) if version == "master" else None)):
         raise ValueError("PR no longer matches its independently reviewed delivery")
-    from audit import approved_verdict, evidence_hash
-    approved_verdict(folder / "verdict.json")
+    # The trusted delivery already validated its own checklist. Its hash above binds that result.
+    from audit import evidence_hash
     current = recipe_identity(head, version, review_dir / "generated", record["pin"])
     if record["recipe"] == current:
         return False
@@ -267,6 +307,8 @@ def reviewed_delivery(repository, reference, pr, main, head, version, review_dir
             or evidence_hash(review_dir / "candidate") != approved["candidate"]):
         raise ValueError("Original audit evidence no longer matches its approval")
     (review_dir / "current.patch").write_bytes(proposal_diff(main, head))
+    (review_dir / "commits.txt").write_bytes(subprocess.check_output(
+        ["git", "log", "--reverse", "--format=fuller", "--binary", "-p", f"{main}..{head}"]))
     (review_dir / "current.json").write_text(json.dumps({
         "version": version, "base": main, "head": head, "recipe": current,
         "pin": record["pin"], "run": ci_run["id"], "attempt": ci_run["run_attempt"],
@@ -290,8 +332,11 @@ def accepted_run(run_id, review_dir, attempt=None):
         if accepted(run, pr, jobs, repo, main):
             git("fetch", "--no-tags", "origin", f"refs/pull/{pr['number']}/head")
             head = git("rev-parse", "FETCH_HEAD")
-            if (head != pr["head"]["sha"] or git("rev-parse", "HEAD") != main
-                    or not single_commit(main, head)):
+            if head != pr["head"]["sha"] or git("rev-parse", "HEAD") != main:
+                continue
+            try:
+                linear_commits(main, head)
+            except ValueError:
                 continue
             version = proposal_version(main, head, proposal_target(pr))
             reference = audit_reference(main, head, version)

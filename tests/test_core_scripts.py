@@ -131,9 +131,14 @@ class CoreScripts(unittest.TestCase):
             review = next(s for s in heal["jobs"][job]["steps"] if "pi --print" in s.get("run", ""))
             self.assertIn("--provider ffmpeg", review["run"])
             self.assertIn("--thinking high", review["run"])
-            self.assertIn("--tools read", review["run"])
+            self.assertNotIn("--tools", review["run"])
+            self.assertIn('cat "$RUNNER_TEMP/', review["run"])
             self.assertEqual(review["env"]["OPENAI_API_KEY"], "${{ secrets.OPENAI_API_KEY }}")
             self.assertEqual(review["env"]["OPENAI_BASE_URL"], "${{ vars.OPENAI_BASE_URL }}")
+        evidence = next(s for s in heal["jobs"]["merge"]["steps"] if s.get("name") == "Download current build evidence")
+        self.assertEqual(evidence["if"], "steps.gate.outputs.renew == 'true'")
+        self.assertIn('gh run view "$RUN" --attempt "$ATTEMPT" --log', evidence["run"])
+        self.assertIn('--pattern "license-audit-$VERSION-*-$ATTEMPT"', evidence["run"])
 
     def test_publish_only_after_validated_merge(self):
         import yaml

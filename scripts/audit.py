@@ -5,11 +5,10 @@ import os
 import subprocess
 from pathlib import Path
 
-from generate import ROOT
 from package import file_hash
 from plan import digest
 from repair import api, check_candidate, git
-from pr import audit_reference, bot_proposal, branch_pulls, diff_hash, existing_master_proposal, master_pin, proposal_target, proposal_version, recipe_identity
+from pr import audit_reference, bot_proposal, branch_pulls, diff_hash, existing_master_proposal, master_pin, proposal_target, proposal_version, recipe_identity, commit_message, rewrite_commit, series_hash
 
 
 def read_context(folder):
@@ -20,9 +19,11 @@ def repair_report(candidate, version):
     title, _, body = (candidate / "report.md").read_text(encoding="utf-8").strip().partition("\n")
     prefix = f"# fix({version}): "
     if not title.startswith(prefix) or not title[len(prefix):].strip() or len(title) > 122:
-        raise ValueError("Repair report requires a specific conventional commit title")
+        raise ValueError("Repair report requires a specific PR title")
     if not all(section in body.splitlines() for section in ("## Root cause", "## Changes", "## Validation")):
         raise ValueError("Repair report requires root cause, changes and validation")
+    if any(line.startswith("Repair-Audit:") for line in body.splitlines()):
+        raise ValueError("Candidate report cannot declare its own audit reference")
     return title[2:], body.strip()
 
 
@@ -31,34 +32,33 @@ def evidence_hash(folder):
                    for path in sorted(folder.rglob("*")) if path.is_file()])
 
 
-def approved_verdict(path):
+def required_checks():
+    skills = Path(__file__).resolve().parents[1] / ".agents/skills"
+    return [line[6:] for name in ("ffmpeg-autoheal", "ffmpeg-autoheal-audit")
+            for line in (skills / name / "SKILL.md").read_text(encoding="utf-8").splitlines()
+            if line.startswith("- [ ] ")]
+
+
+def approved_audit(path):
     text = path.read_text(encoding="utf-8").strip()
-    if text.startswith("\x60\x60\x60json\n") and text.endswith("\x60\x60\x60"):
-        text = text[8:-3].strip()
-    verdict = json.loads(text)
-    if verdict.get("decision") != "approve" or not isinstance(verdict.get("summary"), str) or not verdict["summary"].strip():
+    lines = text.splitlines()
+    if lines[-1:] != ["Decision: PASS"] or sum(line.startswith("Decision:") for line in lines) != 1:
         raise ValueError("Independent audit did not approve the candidate")
-    if not all(isinstance(verdict.get(key), list) for key in ("findings", "limitations")):
-        raise ValueError("Incomplete audit verdict")
-    return verdict
-
-
-def audit_markdown(verdict):
-    body = "## Independent security audit\n" + verdict["summary"]
-    for key in ("findings", "limitations"):
-        if verdict[key]:
-            body += "\n\n### " + key.title() + "\n" + "\n".join("- " + str(item) for item in verdict[key])
-    return body
+    if any(line.lstrip().startswith("- [ ]") for line in lines):
+        raise ValueError("Incomplete audit checklist")
+    if any(lines.count("- [x] " + check) != 1 for check in required_checks()):
+        raise ValueError("Incomplete audit checklist")
+    return text
 
 
 def approval(context, candidate, audit):
-    approved_verdict(audit / "verdict.json")
+    approved_audit(audit / "audit.md")
     info = read_context(context)
-    version = check_candidate(info, candidate)
-    repair_report(candidate, version)
-    return {"base": info["base"], "version": version,
+    head = check_candidate(info, candidate)
+    repair_report(candidate, info["version"])
+    return {"base": info["base"], "version": info["version"], "head": head,
             "context": evidence_hash(context), "candidate": evidence_hash(candidate),
-            "patch": file_hash(candidate / "repair.patch"), "verdict": file_hash(audit / "verdict.json")}
+            "audit": file_hash(audit / "audit.md")}
 
 
 def verify(context, candidate, audit):
@@ -100,20 +100,20 @@ def deliver(context, candidate, audit):
             proposal_version(parent, orphan, version)
             audit_reference(parent, orphan, version)
     subprocess.run(["gh", "auth", "setup-git"], check=True)
-    git("switch", "-c", branch, info["main"])
-    subprocess.run(["git", "apply", "--index", str(candidate / "repair.patch")], cwd=ROOT, check=True)
     title, report = repair_report(candidate, version)
-    if any(line.startswith("Repair-Audit:") for line in report.splitlines()):
-        raise ValueError("Candidate report cannot declare its own audit reference")
     reference = f"{os.environ['GITHUB_RUN_ID']}/{os.environ['GITHUB_RUN_ATTEMPT']}"
-    git("commit", "-m", title, "-m", report.split("\n## Validation", 1)[0].strip(),
-        "-m", f"Repair-Audit: {reference}")
-    head = git("rev-parse", "HEAD")
+    original = approved["head"]
+    message = commit_message(original)
+    separator = b"\n" if message.endswith(b"\n") else b"\n\n"
+    head = rewrite_commit(original, git("rev-parse", original + "^{tree}"),
+                          git("rev-parse", original + "^"),
+                          message + separator + f"Repair-Audit: {reference}\n".encode())
+    git("switch", "-c", branch, head)
     record = {"version": version, "base": base, "main": info["main"], "head": head,
               "pin": info["pin"], "recipe": recipe_identity(head, version),
-              "diff": diff_hash(info["main"], head), "approval": file_hash(audit / "approval.json"),
+              "diff": diff_hash(info["main"], head), "series": series_hash(info["main"], head), "approval": file_hash(audit / "approval.json"),
               "input_artifact": os.environ["INPUT_ARTIFACT"], "candidate_artifact": os.environ["CANDIDATE_ARTIFACT"]}
-    body = report + "\n\n" + audit_markdown(approved_verdict(audit / "verdict.json"))
+    body = report + "\n\n" + approved_audit(audit / "audit.md")
     if any(line.startswith("Master-Pin:") for line in body.splitlines()):
         raise ValueError("Candidate report cannot declare trusted source pins")
     if version == "master":
@@ -147,12 +147,12 @@ if __name__ == "__main__":
     parser.add_argument("context", type=Path, nargs="?")
     parser.add_argument("candidate", type=Path, nargs="?")
     parser.add_argument("audit", type=Path, nargs="?")
-    parser.add_argument("--review-verdict", type=Path)
+    parser.add_argument("--review-audit", type=Path)
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--deliver", action="store_true")
     args = parser.parse_args()
-    if args.review_verdict:
-        print(audit_markdown(approved_verdict(args.review_verdict)))
+    if args.review_audit:
+        approved_audit(args.review_audit)
     elif args.deliver:
         deliver(args.context, args.candidate, args.audit)
     elif args.verify:

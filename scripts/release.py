@@ -286,6 +286,7 @@ def publish(plan, artifacts, day, data, output, *, commit=None, build=None, buil
 def publish_validated(receipt, artifacts, data, output, event):
     """Publish the accepted PR artifacts at the exact merged commit, without rebuilding."""
     from generate import recipe
+    from pr import series_hash
     source_run = event["workflow_run"]
     repository = os.environ["GITHUB_REPOSITORY"]
     commit = git("rev-parse", "HEAD")
@@ -294,7 +295,7 @@ def publish_validated(receipt, artifacts, data, output, event):
             or receipt["run"] != str(source_run["id"])
             or not any(item["number"] == receipt["pr"] and item["head"]["sha"] == receipt["head"]
                        and item["base"]["sha"] == receipt["base"] for item in source_run["pull_requests"])
-            or git("rev-list", "--parents", "-n", "1", commit) != f"{commit} {receipt['base']}"
+            or series_hash(receipt["base"], commit) != series_hash(receipt["base"], receipt["head"])
             or git("rev-parse", "HEAD^{tree}") != receipt["tree"]):
         raise ValueError("Merged checkout differs from the validated PR build")
     run("git", "merge-base", "--is-ancestor", commit, "origin/main")

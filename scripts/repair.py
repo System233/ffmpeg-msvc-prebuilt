@@ -13,7 +13,7 @@ import yaml
 from generate import ROOT, feature_manifest, merge, recipe
 from dependencies import generate_dependencies, cache_keys
 from plan import settings
-from pr import VERSION, bot_proposal, changes, existing_master_proposal, master_pin, proposal_target, proposal_version, scope
+from pr import VERSION, bot_proposal, changes, existing_master_proposal, master_pin, proposal_target, proposal_version, scope, linear_commits, commit_message
 
 WORKFLOWS = {"Check Patches", "Build All", "Build Release", "Build Master"}
 JOB = re.compile(r"(?:^| / )build-(master|\d+\.\d+(?:\.\d+)?) / build-((?:arm64|arm|x86|x64)-windows-(?:shared|static)-(?:lgpl|gpl))$")
@@ -196,45 +196,49 @@ def check_candidate(context, candidate):
         proposal_version(main, base, version)
     elif base != main or (version != "master" and not context.get("dry_run")):
         raise ValueError("Only Master may be repaired directly from main")
-    patch = candidate / "repair.patch"
-    if not patch.stat().st_size or not (candidate / "report.md").read_text(encoding="utf-8").strip():
-        raise ValueError("Empty repair candidate or report")
-    with tempfile.TemporaryDirectory() as temp:
-        env = {**os.environ, "GIT_INDEX_FILE": str(Path(temp) / "index")}
-        subprocess.run(["git", "read-tree", main], cwd=ROOT, env=env, check=True)
-        subprocess.run(["git", "apply", "--cached", str(patch)], cwd=ROOT, env=env, check=True)
-        tree = subprocess.check_output(["git", "write-tree"], cwd=ROOT, env=env, text=True).strip()
-        final_changes = changes(main, tree)
-        scope(final_changes, version, proposal=not context.get("dry_run"))
-        if tree == git("rev-parse", base + "^{tree}"):
-            raise ValueError("Candidate is unchanged from the failed checkout")
-        if version.count(".") == 2 and git("diff", "--name-only", base, tree, "--",
-                                          f"ffmpeg/{version.rsplit('.', 1)[0]}.yaml"):
-            raise ValueError("Unauthorized change to the inherited family recipe")
-        old = yaml.safe_load(git("show", f"{base}:ffmpeg/{version}.yaml"))
-        new = yaml.safe_load(git("show", f"{tree}:ffmpeg/{version}.yaml"))
-        if old.get("source") != new.get("source") or old.get("extends") != new.get("extends"):
-            raise ValueError(f"Source or recipe inheritance changed: {version}")
-        parent = version.rsplit(".", 1)[0] if version.count(".") == 2 else old.get("extends", "base")
-        inherited = recipe(parent, ROOT / "ffmpeg")
-        before, after = merge(inherited, old), merge(inherited, new)
-        for key in ("FFMPEG_REF", "FFMPEG_SHA512", "FFMPEG_VERSION"):
-            if before["build"].get("cmake_defines", {}).get(key) != after["build"].get("cmake_defines", {}).get(key):
-                raise ValueError(f"Source override changed: {key}")
-        pin, source = context["pin"], before["source"]
-        expected = {"repository": source["repo"],
-                    "ref": pin["ref"] if pin else source["ref"].replace("${VERSION}", version),
-                    "sha512": pin["sha512"] if pin else source["sha512"]}
-        if expected != context["source"]:
-            raise ValueError("Source identity differs from failed build")
-        label = pin["version"].split("-", 1)[0] if pin else version
-        if dependency_contract(before, label) != dependency_contract(after, label):
-            raise ValueError("Generated feature or dependency contract changed")
-        added_patches = {path.removeprefix("patches/") for status, path, _ in final_changes
-                         if status == "A" and path.startswith("patches/")}
-        if not added_patches <= set(after.get("patches", [])):
-            raise ValueError("Candidate contains unused new source patches")
-        return version
+    if not (candidate / "report.md").read_text(encoding="utf-8").strip():
+        raise ValueError("Empty repair report")
+    bundle = candidate / "repair.bundle"
+    git("bundle", "verify", str(bundle))
+    git("fetch", "--no-tags", str(bundle), "refs/heads/repair-candidate")
+    head = git("rev-parse", "FETCH_HEAD")
+    commits = linear_commits(main, head)
+    for commit in commits:
+        scope(changes(main, commit), version, proposal=not context.get("dry_run"), require_target=False)
+        if re.search(rb"(?m)^Repair-Audit:", commit_message(commit)):
+            raise ValueError("Candidate cannot declare its own audit reference")
+    tree = git("rev-parse", head + "^{tree}")
+    final_changes = changes(main, tree)
+    scope(final_changes, version, proposal=not context.get("dry_run"))
+    if tree == git("rev-parse", base + "^{tree}"):
+        raise ValueError("Candidate is unchanged from the failed checkout")
+    if version.count(".") == 2 and git("diff", "--name-only", base, tree, "--",
+                                      f"ffmpeg/{version.rsplit('.', 1)[0]}.yaml"):
+        raise ValueError("Unauthorized change to the inherited family recipe")
+    old = yaml.safe_load(git("show", f"{base}:ffmpeg/{version}.yaml"))
+    new = yaml.safe_load(git("show", f"{tree}:ffmpeg/{version}.yaml"))
+    if old.get("source") != new.get("source") or old.get("extends") != new.get("extends"):
+        raise ValueError(f"Source or recipe inheritance changed: {version}")
+    parent = version.rsplit(".", 1)[0] if version.count(".") == 2 else old.get("extends", "base")
+    inherited = recipe(parent, ROOT / "ffmpeg")
+    before, after = merge(inherited, old), merge(inherited, new)
+    for key in ("FFMPEG_REF", "FFMPEG_SHA512", "FFMPEG_VERSION"):
+        if before["build"].get("cmake_defines", {}).get(key) != after["build"].get("cmake_defines", {}).get(key):
+            raise ValueError(f"Source override changed: {key}")
+    pin, source = context["pin"], before["source"]
+    expected = {"repository": source["repo"],
+                "ref": pin["ref"] if pin else source["ref"].replace("${VERSION}", version),
+                "sha512": pin["sha512"] if pin else source["sha512"]}
+    if expected != context["source"]:
+        raise ValueError("Source identity differs from failed build")
+    label = pin["version"].split("-", 1)[0] if pin else version
+    if dependency_contract(before, label) != dependency_contract(after, label):
+        raise ValueError("Generated feature or dependency contract changed")
+    added_patches = {path.removeprefix("patches/") for status, path, _ in final_changes
+                     if status == "A" and path.startswith("patches/")}
+    if not added_patches <= set(after.get("patches", [])):
+        raise ValueError("Candidate contains unused new source patches")
+    return head
 
 
 if __name__ == "__main__":
