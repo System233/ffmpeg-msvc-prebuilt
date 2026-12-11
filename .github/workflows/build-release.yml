@@ -131,7 +131,6 @@ jobs:
         with:
           name: publication-plan
           path: ${{ runner.temp }}/publication.json
-          overwrite: true
           retention-days: 5
           if-no-files-found: error
 

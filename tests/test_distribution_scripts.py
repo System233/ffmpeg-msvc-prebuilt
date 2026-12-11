@@ -97,40 +97,37 @@ class DistributionScripts(unittest.TestCase):
     def test_upload_session_is_rolled_back_on_failure(self):
         from unittest.mock import patch
         from release import release_record, upload_release, verify_assets
-        from plan import digest
         release = release_record({"version": "9.1"}, {
             "x64-windows-static-lgpl": {"binary": {
                 "file": "asset.zip", "sha256": "a" * 64, "size": 5}}},
             "2026-12-07", "ffmpeg-9.1-261207", "example/ffmpeg")
-        marker = "\n\n<!-- ffbuild-batch: " + digest(release) + " -->"
         draft = {"id": 123, "draft": True, "prerelease": False,
-                 "tag_name": release["tag"], "body": "notes" + marker, "assets": []}
+                 "tag_name": release["tag"], "body": "notes", "assets": []}
         remote = {"name": "asset.zip", "size": 5, "digest": "sha256:" + "a" * 64,
                   "browser_download_url": release["variants"]["x64-windows-static-lgpl"]["binary"]["url"]}
         full = {**draft, "assets": [{**remote, "browser_download_url": "https://github.com/example/ffmpeg/releases/download/untagged-draft/asset.zip"}]}
-        public = {**full, "draft": False, "assets": [remote]}
         with self.assertRaisesRegex(ValueError, "Published asset URL mismatch"):
             verify_assets({**full, "draft": False}, release)
-        with patch("release.release_by_tag", side_effect=[None, full, public]), \
-                patch("release.subprocess.check_output", return_value=json.dumps(draft)), \
+        with patch("release.release_by_tag", return_value=None), \
+                patch("release.subprocess.check_output", side_effect=[json.dumps(draft), json.dumps(full)]), \
                 patch("release.run") as run, patch.dict("os.environ", {"GITHUB_SHA": "b" * 40}):
             upload_release("example/ffmpeg", release, Path("out"), "notes", True)
             self.assertEqual(run.call_count, 2)
             self.assertEqual(run.call_args_list[0].args[:3], ("gh", "release", "upload"))
             self.assertIn("--draft=false", run.call_args_list[1].args)
-        with patch("release.release_by_tag", side_effect=[None, draft]), \
-                patch("release.subprocess.check_output", return_value=json.dumps(draft)), \
+        with patch("release.release_by_tag", return_value=None), \
+                patch("release.subprocess.check_output", side_effect=[json.dumps(draft), json.dumps(draft)]), \
                 patch("release.run", side_effect=[RuntimeError("upload interrupted"), None]) as run, \
                 patch.dict("os.environ", {"GITHUB_SHA": "b" * 40}):
             with self.assertRaisesRegex(RuntimeError, "upload interrupted"):
                 upload_release("example/ffmpeg", release, Path("out"), "notes", True)
             self.assertEqual(run.call_args_list[-1].args, ("gh", "api", "--method", "DELETE", "repos/example/ffmpeg/releases/123"))
         with patch("release.release_by_tag", return_value={**draft, "body": "unrelated"}), patch("release.run") as run:
-            with self.assertRaisesRegex(ValueError, "does not belong"):
+            with self.assertRaisesRegex(ValueError, "Release already exists"):
                 upload_release("example/ffmpeg", release, Path("out"), "notes", True)
             run.assert_not_called()
 
-    def test_same_publication_batch_reuses_annotated_git_tag(self):
+    def test_publication_revision_uses_only_registered_releases(self):
         import os
         import subprocess
         from release import publication_tag
@@ -154,23 +151,23 @@ class DistributionScripts(unittest.TestCase):
             previous = Path.cwd()
             os.chdir(repo)
             try:
-                record, existing = publication_tag(entry, variants, "2026-12-07", "example/ffmpeg", commit)
-                self.assertFalse(existing)
+                data = root / "data"
+                data.mkdir()
+                (data / "index.json").write_text('{"schema":1,"releases":[],"master":[]}')
+                record = publication_tag(entry, variants, "2026-12-07", "example/ffmpeg", data)
                 self.assertEqual(record["tag"], "ffmpeg-9.1-261207")
                 annotation = {"repository_commit": commit, "release": record, "batch": digest(record)}
                 git("tag", "-a", record["tag"], commit, "-m", json.dumps(annotation))
                 git("push", "origin", "refs/tags/" + record["tag"])
-                same, existing = publication_tag(entry, variants, "2026-12-07", "example/ffmpeg", commit)
-                self.assertTrue(existing)
-                self.assertEqual(same, record)
-                variants["x64-windows-static-lgpl"]["binary"]["sha256"] = "b" * 64
-                different, existing = publication_tag(entry, variants, "2026-12-07", "example/ffmpeg", commit)
-                self.assertFalse(existing)
-                self.assertEqual(different["tag"], "ffmpeg-9.1-261207R2")
+                self.assertEqual(publication_tag(entry, variants, "2026-12-07", "example/ffmpeg", data), record)
+                register(data, entry["version"], record)
+                next_record = publication_tag(entry, variants, "2026-12-07", "example/ffmpeg", data)
+                self.assertEqual(next_record["tag"], "ffmpeg-9.1-261207R2")
+                self.assertEqual(git("rev-parse", "refs/tags/" + record["tag"] + "^{commit}"), commit)
             finally:
                 os.chdir(previous)
 
-    def test_complete_publication_and_retry_without_remote_writes(self):
+    def test_complete_publication_and_refuse_existing_release(self):
         from unittest.mock import patch
         import release
         with tempfile.TemporaryDirectory() as tmp:
@@ -206,14 +203,16 @@ class DistributionScripts(unittest.TestCase):
                     self.assertEqual(len(remote["assets"]), 24)
                     self.assertIn("--latest=true", args)
                     remote["draft"] = False
-            def create(args, *, input, **kwargs):
+            def create(args, *, input=None, **kwargs):
+                if input is None:
+                    return json.dumps(remote)
                 fields = json.loads(input)
                 self.assertTrue(fields["draft"])
                 remote.update(fields, id=1, assets=[])
                 return json.dumps(remote)
             with patch.dict("os.environ", env), patch.object(release, "git", return_value=commit), \
-                 patch.object(release, "publication_tag", side_effect=lambda p,v,d,r,c: (
-                     release.release_record(p,v,d,"ffmpeg-9.1-261207",r), bool(remote))), \
+                 patch.object(release, "publication_tag", side_effect=lambda p,v,d,r,data:
+                     release.release_record(p,v,d,"ffmpeg-9.1-261207",r)), \
                  patch.object(release, "release_by_tag", side_effect=lambda *a: dict(remote) if remote else None), \
                  patch.object(release, "run", side_effect=command), \
                  patch.object(release.subprocess, "check_output", side_effect=create), \
@@ -230,7 +229,7 @@ class DistributionScripts(unittest.TestCase):
                 self.assertFalse(remote["draft"])
                 self.assertEqual(len(remote["assets"]), 24)
                 self.assertEqual(remote["name"], "FFmpeg 9.1 (MSVC Prebuilt) — 2026-12-07")
-                notes = remote["body"].split("\n\n<!-- ffbuild-batch:")[0]
+                notes = remote["body"]
                 rows = [line for line in notes.splitlines() if line.startswith("|")]
                 self.assertEqual(rows[0], "| Architecture | Shared LGPL | Shared GPL | Static LGPL | Static GPL |")
                 self.assertEqual([row.split("|")[1].strip() for row in rows[2:]], ["X64", "ARM64", "X86", "ARM"])
@@ -241,7 +240,8 @@ class DistributionScripts(unittest.TestCase):
                 self.assertIn("https://github.com/ffmpeg/ffmpeg/tree/n9.1", notes)
                 self.assertEqual(len(json.loads((data / "releases/9.1.json").read_text())["releases"][0]["variants"]), 16)
                 before = list(calls)
-                release.publish(entry, artifacts, day, data, output)
+                with self.assertRaisesRegex(ValueError, "Release already exists"):
+                    release.upload_release(repo, json.loads((data / "releases/9.1.json").read_text())["releases"][0], output, notes, True)
                 self.assertEqual(calls, before)
                 self.assertEqual(len(json.loads((data / "releases/9.1.json").read_text())["releases"]), 1)
                 self.assertEqual(plan(["9.1"], data), [])
@@ -282,7 +282,7 @@ class DistributionScripts(unittest.TestCase):
                 release.publish_validated(receipt, root, root, root, event)
                 git_run.assert_called_with("git", "merge-base", "--is-ancestor", merged, "origin/main")
                 publish.assert_called_once_with(entry, root, "2026-12-07", root, root, commit=merged,
-                                                build={"run": "123", "commit": built, "tree": tree}, build_run=(123, 2))
+                                                build={"run": "123", "commit": built, "tree": tree}, build_run=123)
                 release_record = release.release_record(entry, {}, "2026-12-07", "ffmpeg-master-261207", repo)
                 self.assertEqual(release_record["version"], pin["version"])
                 self.assertEqual(release_record["commit"], pin["ref"])
@@ -304,7 +304,7 @@ class DistributionScripts(unittest.TestCase):
             notes = release_notes(release, {"repository": "ffmpeg/ffmpeg", "ref": pin}, "example/ffmpeg")
         self.assertEqual(release_title(release), "FFmpeg Master (MSVC Prebuilt) — 2026-12-07 R2")
         self.assertIn(f"https://github.com/ffmpeg/ffmpeg/commit/{pin}", notes)
-        self.assertIn("https://github.com/example/ffmpeg/actions/runs/123/attempts/2", notes)
+        self.assertIn("https://github.com/example/ffmpeg/actions/runs/123", notes)
         self.assertIn(variants["x64-windows-shared-lgpl"]["debug"]["url"], notes)
         self.assertEqual(notes.count("[Binary]("), 16)
         self.assertEqual(notes.count("[Debug]("), 8)

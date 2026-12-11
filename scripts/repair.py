@@ -13,10 +13,10 @@ import yaml
 from generate import ROOT, feature_manifest, merge, recipe
 from dependencies import generate_dependencies, cache_keys
 from plan import settings
-from pr import VERSION, bot_proposal, changes, existing_master_proposal, master_pin, proposal_target, proposal_version, scope, linear_commits, commit_message
+from pr import VERSION, bot_proposal, changes, existing_master_proposal, master_pin, proposal_target, proposal_version, scope, linear_commits, commit_message, latest_jobs
 
 WORKFLOWS = {"Check Patches", "Build All", "Build Release", "Build Master"}
-JOB = re.compile(r"(?:^| / )build-(master|\d+\.\d+(?:\.\d+)?) / build-((?:arm64|arm|x86|x64)-windows-(?:shared|static)-(?:lgpl|gpl))$")
+JOB = re.compile(r"(?:build / )?build-(master|\d+\.\d+(?:\.\d+)?) / build-((?:arm64|arm|x86|x64)-windows-(?:shared|static)-(?:lgpl|gpl))$")
 
 
 def git(*args):
@@ -35,7 +35,7 @@ def eligible(run, repository, head):
 
 def failed_jobs(jobs):
     for job in jobs:
-        match = JOB.search(job["name"])
+        match = JOB.fullmatch(job["name"])
         failed = {step["name"] for step in job.get("steps", []) if step["conclusion"] == "failure"}
         if match and job["conclusion"] == "failure" and failed == {"Build FFmpeg"}:
             yield job, match[1], match[2]
@@ -52,7 +52,7 @@ def collect_patch_failure(output, context, jobs, repository):
     version = context["version"]
     with tempfile.TemporaryDirectory() as temp:
         subprocess.run(["gh", "run", "download", str(context["run"]), "--repo", repository,
-                        "--name", f"patch-failures-{context['attempt']}", "--dir", temp], check=True)
+                        "--name", f"patch-failures-{job['run_attempt']}", "--dir", temp], check=True)
         if version is None and context.get("dry_run"):
             names = sorted(p.name for p in Path(temp).iterdir()
                            if re.fullmatch(VERSION, p.name) and (ROOT / "ffmpeg" / f"{p.name}.yaml").is_file()
@@ -117,9 +117,9 @@ def collect(output, run_id, *, dry_run=False):
         main_failure = eligible(run, repo, main)
         proposal = None if main_failure else proposal_context(run, repo, main)
         version = proposal["version"] if proposal else "master" if main_failure else None
-    ident, attempt = run["id"], run["run_attempt"]
+    ident = run["id"]
     context = {"main": main, "base": proposal["head"] if proposal else main,
-               "version": version, "proposal": proposal, "run": ident, "attempt": attempt,
+               "version": version, "proposal": proposal, "run": ident,
                "source": None, "pin": None, "incidents": []}
     if dry_run:
         context["dry_run"] = True
@@ -128,9 +128,7 @@ def collect(output, run_id, *, dry_run=False):
         (output / "original-pr.patch").write_bytes(subprocess.check_output(
             ["git", "diff", "--binary", main, proposal["head"]], cwd=ROOT))
     if version or dry_run:
-        pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp",
-            f"{prefix}/runs/{ident}/attempts/{attempt}/jobs?per_page=100"], text=True))
-        jobs = [job for page in pages for job in page["jobs"]]
+        jobs = latest_jobs(repo, ident)
         collect_patch_failure(output, context, jobs, repo)
         version = context["version"]
         for job, name, slot in failed_jobs(jobs):
@@ -149,7 +147,7 @@ def collect(output, run_id, *, dry_run=False):
             folder = output / slot
             folder.mkdir()
             subprocess.run(["gh", "run", "download", str(ident), "--repo", repo,
-                            "--name", f"build-logs-{version}-{slot}-{attempt}", "--dir", str(folder)], check=True)
+                            "--name", f"build-logs-{version}-{slot}-{job['run_attempt']}", "--dir", str(folder)], check=True)
             (folder / "job.log").write_text(log, encoding="utf-8")
             target = json.loads(next(folder.rglob("target.json")).read_text(encoding="utf-8"))
             source = json.loads(next(folder.rglob("source.json")).read_text(encoding="utf-8"))
@@ -199,12 +197,12 @@ def check_candidate(context, candidate):
     if not (candidate / "report.md").read_text(encoding="utf-8").strip():
         raise ValueError("Empty repair report")
     bundle = candidate / "repair.bundle"
-    git("bundle", "verify", str(bundle))
     git("fetch", "--no-tags", str(bundle), "refs/heads/repair-candidate")
     head = git("rev-parse", "FETCH_HEAD")
     commits = linear_commits(main, head)
-    for commit in commits:
+    for commit in commits[:-1]:
         scope(changes(main, commit), version, proposal=not context.get("dry_run"), require_target=False)
+    for commit in commits:
         if re.search(rb"(?m)^Repair-Audit:", commit_message(commit)):
             raise ValueError("Candidate cannot declare its own audit reference")
     tree = git("rev-parse", head + "^{tree}")

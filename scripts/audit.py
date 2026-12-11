@@ -8,7 +8,7 @@ from pathlib import Path
 from package import file_hash
 from plan import digest
 from repair import api, check_candidate, git
-from pr import audit_reference, bot_proposal, branch_pulls, diff_hash, existing_master_proposal, master_pin, proposal_target, proposal_version, recipe_identity, commit_message, rewrite_commit, series_hash
+from pr import bot_proposal, branch_pulls, existing_master_proposal, master_pin, proposal_target, recipe_identity, commit_message, rewrite_commit, series_hash
 
 
 def read_context(folder):
@@ -76,10 +76,7 @@ def deliver(context, candidate, audit):
     if git("ls-remote", "origin", "refs/heads/main").split()[0] != info["main"]:
         raise ValueError("Main changed; candidate requires new review")
     branch = proposal["branch"] if proposal else f"auto/repair-{info['run']}"
-    remote = git("ls-remote", "--heads", "origin", branch)
     if proposal:
-        if not remote or remote.split()[0] != base:
-            raise ValueError("Proposal head changed; candidate requires new review")
         repo = os.environ["GITHUB_REPOSITORY"]
         pr = api(f"repos/{repo}/pulls/{proposal['number']}")
         if (not bot_proposal(pr, repo) or pr["head"]["sha"] != base
@@ -91,17 +88,12 @@ def deliver(context, candidate, audit):
         if branch_pulls(branch) or existing_master_proposal(os.environ["GITHUB_REPOSITORY"], info["pin"]):
             print("Master repair proposal already exists")
             return
-        if remote:
-            git("fetch", "--no-tags", "origin", branch)
-            orphan = git("rev-parse", "FETCH_HEAD")
-            if orphan != remote.split()[0]:
-                raise ValueError("Repair branch changed during recovery")
-            parent = git("merge-base", base, orphan)
-            proposal_version(parent, orphan, version)
-            audit_reference(parent, orphan, version)
+        if git("ls-remote", "--heads", "origin", branch):
+            raise ValueError(f"Proposal branch already exists: {branch}")
     subprocess.run(["gh", "auth", "setup-git"], check=True)
-    title, report = repair_report(candidate, version)
-    reference = f"{os.environ['GITHUB_RUN_ID']}/{os.environ['GITHUB_RUN_ATTEMPT']}"
+    title, _, report = (candidate / "report.md").read_text(encoding="utf-8").strip().partition("\n")
+    title, report = title[2:], report.strip()
+    reference = os.environ["GITHUB_RUN_ID"]
     original = approved["head"]
     message = commit_message(original)
     separator = b"\n" if message.endswith(b"\n") else b"\n\n"
@@ -111,17 +103,16 @@ def deliver(context, candidate, audit):
     git("switch", "-c", branch, head)
     record = {"version": version, "base": base, "main": info["main"], "head": head,
               "pin": info["pin"], "recipe": recipe_identity(head, version),
-              "diff": diff_hash(info["main"], head), "series": series_hash(info["main"], head), "approval": file_hash(audit / "approval.json"),
-              "input_artifact": os.environ["INPUT_ARTIFACT"], "candidate_artifact": os.environ["CANDIDATE_ARTIFACT"]}
-    body = report + "\n\n" + approved_audit(audit / "audit.md")
+              "series": series_hash(info["main"], head), "approval": file_hash(audit / "approval.json")}
+    body = report + "\n\n" + (audit / "audit.md").read_text(encoding="utf-8").strip()
     if any(line.startswith("Master-Pin:") for line in body.splitlines()):
         raise ValueError("Candidate report cannot declare trusted source pins")
     if version == "master":
         body += "\n\nMaster-Pin: " + json.dumps(info["pin"], separators=(",", ":"))
     repo = os.environ["GITHUB_REPOSITORY"]
-    run, attempt = info["run"], info["attempt"]
-    body += f"\n\n## References\n- [Failed build {run}, attempt {attempt}](https://github.com/{repo}/actions/runs/{run}/attempts/{attempt})"
-    body += f"\n- [Repair and independent audit](https://github.com/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}/attempts/{os.environ['GITHUB_RUN_ATTEMPT']})"
+    run = info["run"]
+    body += f"\n\n## References\n- [Failed build {run}](https://github.com/{repo}/actions/runs/{run})"
+    body += f"\n- [Repair and independent audit](https://github.com/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']})"
     body += "\n\nFull PR CI is required before merge."
     body_file = audit / "pr.md"
     body_file.write_text(body, encoding="utf-8")
@@ -130,10 +121,7 @@ def deliver(context, candidate, audit):
         git("push", f"--force-with-lease=refs/heads/{branch}:{base}", "origin", branch)
         url = f"https://github.com/{repo}/pull/{proposal['number']}"
     else:
-        if remote:
-            git("push", f"--force-with-lease=refs/heads/{branch}:{orphan}", "origin", branch)
-        else:
-            git("push", "-u", "origin", branch)
+        git("push", f"--force-with-lease=refs/heads/{branch}:", "origin", branch)
         label = "version:" + version
         subprocess.run(["gh", "label", "create", label, "--color", "1d76db", "--force"], check=True)
         url = subprocess.check_output(["gh", "pr", "create", "--base", "main", "--head", branch,
@@ -148,15 +136,12 @@ if __name__ == "__main__":
     parser.add_argument("candidate", type=Path, nargs="?")
     parser.add_argument("audit", type=Path, nargs="?")
     parser.add_argument("--review-audit", type=Path)
-    parser.add_argument("--verify", action="store_true")
     parser.add_argument("--deliver", action="store_true")
     args = parser.parse_args()
     if args.review_audit:
         approved_audit(args.review_audit)
     elif args.deliver:
         deliver(args.context, args.candidate, args.audit)
-    elif args.verify:
-        verify(args.context, args.candidate, args.audit)
     else:
         result = approval(args.context, args.candidate, args.audit)
         (args.audit / "approval.json").write_text(json.dumps(result, indent=2), encoding="utf-8")

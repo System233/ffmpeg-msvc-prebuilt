@@ -135,10 +135,30 @@ class CoreScripts(unittest.TestCase):
             self.assertIn('cat "$RUNNER_TEMP/', review["run"])
             self.assertEqual(review["env"]["OPENAI_API_KEY"], "${{ secrets.OPENAI_API_KEY }}")
             self.assertEqual(review["env"]["OPENAI_BASE_URL"], "${{ vars.OPENAI_BASE_URL }}")
-        evidence = next(s for s in heal["jobs"]["merge"]["steps"] if s.get("name") == "Download current build evidence")
-        self.assertEqual(evidence["if"], "steps.gate.outputs.renew == 'true'")
-        self.assertIn('gh run view "$RUN" --attempt "$ATTEMPT" --log', evidence["run"])
-        self.assertIn('--pattern "license-audit-$VERSION-*-$ATTEMPT"', evidence["run"])
+        self.assertIn("'--evidence','Release/audit'", package["run"])
+        self.assertEqual(build_steps[-1], upload)
+        self.assertNotIn("overwrite", upload["with"])
+        self.assertEqual(upload["with"]["if-no-files-found"], "error")
+        self.assertEqual([s for s in build_steps if s.get("uses", "").startswith("actions/upload-artifact@")],
+                         [failure_logs, upload])
+        for name in ("auto-heal", "build-version", "build-release", "check-patches", "seed-setup"):
+            workflow = (workflows / (name + ".yml")).read_text()
+            self.assertNotIn("overwrite:", workflow)
+            self.assertNotIn("GITHUB_RUN_ATTEMPT", workflow)
+            for line in workflow.splitlines():
+                if "run_attempt" in line:
+                    self.assertRegex(line.strip(), r"^name: (repair-feedback|build-logs-|patch-failures)")
+        for job, name in (("collect", "repair-input"), ("repair", "repair-candidate"),
+                          ("audit", "repair-audit"), ("deliver", "repair-delivery")):
+            step = heal["jobs"][job]["steps"][-1]
+            self.assertEqual(step["with"]["name"], name)
+            self.assertNotIn("overwrite", step["with"])
+            self.assertEqual(step["with"]["if-no-files-found"], "error")
+            self.assertNotIn("always()", step.get("if", ""))
+            self.assertNotIn("failure()", step.get("if", ""))
+        self.assertFalse(any(s.get("uses", "").startswith("actions/upload-artifact@")
+                             for s in heal["jobs"]["merge"]["steps"]))
+
 
     def test_publish_only_after_validated_merge(self):
         import yaml

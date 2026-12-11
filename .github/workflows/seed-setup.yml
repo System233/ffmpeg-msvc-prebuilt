@@ -89,6 +89,6 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: failure()
         with:
-          name: build-logs-seed-${{ matrix.triplet }}
+          name: build-logs-seed-${{ matrix.triplet }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ffbuild/vcpkg/buildtrees/**/*.log
           if-no-files-found: ignore

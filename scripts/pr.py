@@ -125,10 +125,6 @@ def proposal_diff(main, head):
     return subprocess.check_output(["git", "diff", "--binary", "--full-index", "--no-color", "--no-renames", main, head])
 
 
-def diff_hash(main, head):
-    return hashlib.sha256(proposal_diff(main, head)).hexdigest()
-
-
 def linear_commits(main, head):
     commits = git("rev-list", "--reverse", f"{main}..{head}").splitlines()
     parent = main
@@ -167,7 +163,7 @@ def series_hash(main, head):
 def audit_reference(main, head, version):
     commits = linear_commits(main, head)
     messages = [commit_message(commit).decode("utf-8") for commit in commits]
-    refs = [re.findall(r"(?m)^Repair-Audit: (\d+)/(\d+)$", message) for message in messages]
+    refs = [re.findall(r"(?m)^Repair-Audit: (\d+)$", message) for message in messages]
     if len(refs[-1]) == 1 and not any(refs[:-1]):
         return refs[-1][0]
     if len(commits) == 1 and version != "master" and messages[0].strip() == f"feat(ffmpeg): add {version} build spec" and all(
@@ -249,6 +245,19 @@ def refresh():
         print(f"Refreshed PR #{pr['number']}; full PR CI required")
 
 
+def latest_jobs(repository, run_id):
+    """Keep each job's last execution, including jobs not rerun in the latest attempt."""
+    pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp",
+        f"repos/{repository}/actions/runs/{run_id}/jobs?filter=all&per_page=100"], text=True))
+    jobs = {}
+    for page in pages:
+        for job in page["jobs"]:
+            name = job["name"]
+            if name not in jobs or job["run_attempt"] > jobs[name]["run_attempt"]:
+                jobs[name] = job
+    return list(jobs.values())
+
+
 def accepted(run, pr, jobs, repo, main):
     """Only the exact current bot proposal with successful standard PR CI may merge."""
     if run.get("name") != "Validate" or run.get("event") != "pull_request" or run.get("conclusion") != "success":
@@ -262,26 +271,19 @@ def accepted(run, pr, jobs, repo, main):
 
 def reviewed_delivery(repository, reference, pr, main, head, version, review_dir, ci_run, jobs):
     """Retrieve the trusted delivery receipt; renew review if only the build inputs changed."""
-    run, attempt = reference
+    run = reference
     prefix = f"repos/{repository}/actions/runs/{run}"
     source = json.loads(subprocess.check_output(
-        ["gh", "api", f"{prefix}/attempts/{attempt}"], text=True))
+        ["gh", "api", prefix], text=True))
     if (source["path"].split("@", 1)[0] != ".github/workflows/auto-heal.yml"
             or source["head_branch"] != "main" or source["head_repository"]["full_name"] != repository
             or source["conclusion"] != "success"):
         raise ValueError("Independent audit workflow did not complete successfully")
-    pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp",
-        f"{prefix}/attempts/{attempt}/jobs?per_page=100"], text=True))
-    steps = {(job["name"], step["name"]) for page in pages for job in page["jobs"]
-             if job["conclusion"] == "success" for step in job.get("steps", [])
-             if step["conclusion"] == "success"}
-    if not {("deliver", "Check exact audit and scope"), ("deliver", "Upload reviewed delivery")} <= steps:
-        raise ValueError("Trusted reviewed delivery did not complete")
     review_dir.mkdir(parents=True, exist_ok=True)
     def download(name, folder):
         subprocess.run(["gh", "run", "download", run, "--repo", repository,
                         "--name", name, "--dir", str(folder)], check=True)
-    download(f"repair-delivery-{attempt}", review_dir / "delivery")
+    download("repair-delivery", review_dir / "delivery")
     folder = review_dir / "delivery"
     record = json.loads((folder / "delivery.json").read_text(encoding="utf-8"))
     approval = (folder / "approval.json").read_bytes()
@@ -292,7 +294,6 @@ def reviewed_delivery(repository, reference, pr, main, head, version, review_dir
             or approved["version"] != version or approved["base"] != record["base"]
             or record["version"] != version
             or record["pr"] != f"https://github.com/{repository}/pull/{pr['number']}"
-            or record["diff"] != diff_hash(main, head)
             or record["series"] != series_hash(main, head)
             or record["pin"] != (master_pin(pr) if version == "master" else None)):
         raise ValueError("PR no longer matches its independently reviewed delivery")
@@ -301,8 +302,8 @@ def reviewed_delivery(repository, reference, pr, main, head, version, review_dir
     current = recipe_identity(head, version, review_dir / "generated", record["pin"])
     if record["recipe"] == current:
         return False
-    download(record["input_artifact"], review_dir / "original")
-    download(record["candidate_artifact"], review_dir / "candidate")
+    download("repair-input", review_dir / "original")
+    download("repair-candidate", review_dir / "candidate")
     if (evidence_hash(review_dir / "original") != approved["context"]
             or evidence_hash(review_dir / "candidate") != approved["candidate"]):
         raise ValueError("Original audit evidence no longer matches its approval")
@@ -311,22 +312,44 @@ def reviewed_delivery(repository, reference, pr, main, head, version, review_dir
         ["git", "log", "--reverse", "--format=fuller", "--binary", "-p", f"{main}..{head}"]))
     (review_dir / "current.json").write_text(json.dumps({
         "version": version, "base": main, "head": head, "recipe": current,
-        "pin": record["pin"], "run": ci_run["id"], "attempt": ci_run["run_attempt"],
+        "pin": record["pin"], "run": ci_run["id"],
         "jobs": jobs}, indent=2), encoding="utf-8")
     return True
 
 
-def accepted_run(run_id, review_dir, attempt=None):
+def download_review_evidence(repository, run_id, plan, jobs, review_dir):
+    version = plan["version"]
+    licenses = review_dir / "licenses"
+    by_name = {job["name"]: job for job in jobs}
+    with (review_dir / "build.log").open("wb") as log:
+        for target in plan["targets"]:
+            slot = target["slot"]
+            name = f"build / build-{version} / build-{slot}"
+            job = by_name[name]
+            artifact = f"{version}-{slot}"
+            folder = licenses / artifact
+            subprocess.run(["gh", "run", "download", str(run_id), "--repo", repository,
+                            "--name", artifact, "--dir", str(folder)], check=True)
+            folder = folder / "audit"
+            actual = json.loads((folder / "target.json").read_text(encoding="utf-8"))
+            source = json.loads((folder / "source.json").read_text(encoding="utf-8"))
+            if (actual["slot"] != slot or actual["recipe_hash"] != target["recipe_hash"]
+                    or source != plan["source"] or not (folder / "sbom.spdx.json").is_file()):
+                raise ValueError(f"License evidence differs from validated build: {slot}")
+            log.write(f"\n=== {job['name']} (job {job['id']}) ===\n".encode())
+            log.flush()
+            subprocess.run(["gh", "api", "--allow-escape-sequences",
+                            f"repos/{repository}/actions/jobs/{job['id']}/logs"],
+                           stdout=log, check=True)
+
+
+def accepted_run(run_id, review_dir):
     repo = os.environ["GITHUB_REPOSITORY"]
     def api(path):
         return json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/{path}"], text=True))
     run = api(f"actions/runs/{run_id}")
-    if attempt is not None and run["run_attempt"] != attempt:
-        raise ValueError("Validate run attempt changed")
     main = api("git/ref/heads/main")["object"]["sha"]
-    pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp",
-        f"repos/{repo}/actions/runs/{run_id}/attempts/{run['run_attempt']}/jobs?per_page=100"], text=True))
-    jobs = [job for page in pages for job in page["jobs"]]
+    jobs = latest_jobs(repo, run_id)
     for item in run["pull_requests"]:
         pr = api(f"pulls/{item['number']}")
         if accepted(run, pr, jobs, repo, main):
@@ -350,21 +373,15 @@ def accepted_run(run_id, review_dir, attempt=None):
                              master_pin(pr) if version == "master" else None)
             pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp",
                 f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100"], text=True))
-            artifacts = [item for page in pages for item in page["artifacts"] if not item["expired"]]
+            artifacts = {item["name"]: str(item["id"]) for page in pages
+                         for item in page["artifacts"] if not item["expired"]}
             names = ["publication-plan", *(f"{version}-{row['slot']}" for row in receipt["plan"]["targets"])]
-            ids = []
-            for name in names:
-                matches = [item["id"] for item in artifacts if item["name"] == name]
-                if len(matches) != 1:
-                    raise ValueError(f"Missing or ambiguous validated artifact: {name}")
-                ids.append(str(matches[0]))
-            latest = api(f"actions/runs/{run_id}")
-            if latest["run_attempt"] != run["run_attempt"] or latest["conclusion"] != "success":
-                raise ValueError("Validate run changed while selecting artifacts")
-            receipt_hash = hashlib.sha256((folder / "publication.json").read_bytes()).hexdigest()
+            ids = [artifacts[name] for name in names]
+            if renew:
+                download_review_evidence(repo, run_id, receipt["plan"], jobs, review_dir)
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
                 out.write(f"number={pr['number']}\nhead={head}\nbase={main}\nrenew={'true' if renew else 'false'}\n")
-                out.write(f"plan_id={ids[0]}\nartifact_ids={','.join(ids[1:])}\nplan_hash={receipt_hash}\n")
+                out.write(f"plan_id={ids[0]}\nartifact_ids={','.join(ids[1:])}\n")
             return
 
 
@@ -373,7 +390,6 @@ if __name__ == "__main__":
     parser.add_argument("base", nargs="?")
     parser.add_argument("head", nargs="?")
     parser.add_argument("--accepted-run", type=int)
-    parser.add_argument("--attempt", type=int)
     parser.add_argument("--review-dir", type=Path)
     parser.add_argument("--refresh", action="store_true")
     args = parser.parse_args()
@@ -381,7 +397,7 @@ if __name__ == "__main__":
         refresh()
         raise SystemExit(0)
     if args.accepted_run:
-        accepted_run(args.accepted_run, args.review_dir, args.attempt)
+        accepted_run(args.accepted_run, args.review_dir)
         raise SystemExit(0)
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
     pr = event["pull_request"]

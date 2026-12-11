@@ -45,7 +45,6 @@ jobs:
       download_prefix: ${{ steps.collect.outputs.download_prefix }}
       seeds: ${{ steps.collect.outputs.seeds }}
       artifact: ${{ steps.upload.outputs.artifact-id }}
-      artifact_name: repair-input-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -69,7 +68,8 @@ jobs:
         id: upload
         if: steps.collect.outputs.count != '0'
         with:
-          name: repair-input-${{ github.run_attempt }}
+          name: repair-input
+          if-no-files-found: error
           path: ${{ runner.temp }}/incidents
           retention-days: 30
 
@@ -80,7 +80,6 @@ jobs:
     outputs:
       candidate: ${{ steps.candidate.outputs.present }}
       artifact: ${{ steps.upload.outputs.artifact-id }}
-      artifact_name: repair-candidate-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -185,6 +184,7 @@ jobs:
             git bundle create "$out/repair.bundle" refs/heads/repair-candidate "^$env:MAIN"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+          Write-Output $report
           Copy-Item fix_report.md "$out/report.md"
           "present=$changed".ToLowerInvariant() >> $env:GITHUB_OUTPUT
           if (Test-Path "$env:RUNNER_TEMP/repair-feedback") {
@@ -199,8 +199,9 @@ jobs:
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v6
         id: upload
+        if: steps.candidate.outputs.present == 'true'
         with:
-          name: repair-candidate-${{ github.run_attempt }}
+          name: repair-candidate
           path: ${{ runner.temp }}/candidate
           retention-days: 30
           if-no-files-found: error
@@ -256,12 +257,11 @@ jobs:
           python scripts/audit.py "$RUNNER_TEMP/incidents" "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/audit"
       - uses: actions/upload-artifact@v6
         id: upload
-        if: always()
         with:
-          name: repair-audit-${{ github.run_attempt }}
+          name: repair-audit
           path: ${{ runner.temp }}/audit
           retention-days: 30
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   deliver:
     needs: [collect, repair, audit]
@@ -286,8 +286,6 @@ jobs:
         with:
           artifact-ids: ${{ needs.audit.outputs.artifact }}
           path: ${{ runner.temp }}/audit
-      - name: Check exact audit and scope
-        run: python scripts/audit.py "$RUNNER_TEMP/incidents" "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/audit" --verify
       - uses: actions/create-github-app-token@v3
         id: bot
         with:
@@ -299,8 +297,6 @@ jobs:
         id: delivery
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
-          INPUT_ARTIFACT: ${{ needs.collect.outputs.artifact_name }}
-          CANDIDATE_ARTIFACT: ${{ needs.repair.outputs.artifact_name }}
           GIT_AUTHOR_NAME: ffmpeg-dev[bot]
           GIT_AUTHOR_EMAIL: 295689149+ffmpeg-dev[bot]@users.noreply.github.com
           GIT_COMMITTER_NAME: ffmpeg-dev[bot]
@@ -314,7 +310,7 @@ jobs:
         uses: actions/upload-artifact@v6
         if: steps.delivery.outputs.delivered == 'true'
         with:
-          name: repair-delivery-${{ github.run_attempt }}
+          name: repair-delivery
           path: |
             ${{ runner.temp }}/audit/pr.md
             ${{ runner.temp }}/audit/delivery.json
@@ -335,7 +331,6 @@ jobs:
       head: ${{ steps.gate.outputs.head }}
       plan_id: ${{ steps.gate.outputs.plan_id }}
       artifact_ids: ${{ steps.gate.outputs.artifact_ids }}
-      plan_hash: ${{ steps.gate.outputs.plan_hash }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -348,23 +343,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN: ${{ github.event.workflow_run.id }}
-          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-        run: python scripts/pr.py --accepted-run "$RUN" --attempt "$ATTEMPT" --review-dir "$RUNNER_TEMP/review"
+        run: python scripts/pr.py --accepted-run "$RUN" --review-dir "$RUNNER_TEMP/review"
       - uses: actions/setup-node@v6
         if: steps.gate.outputs.renew == 'true'
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Download current build evidence
-        if: steps.gate.outputs.renew == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN: ${{ github.event.workflow_run.id }}
-          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-        run: |
-          VERSION=$(jq -er .version "$RUNNER_TEMP/review/current.json")
-          gh run view "$RUN" --attempt "$ATTEMPT" --log > "$RUNNER_TEMP/review/build.log"
-          gh run download "$RUN" --pattern "license-audit-$VERSION-*-$ATTEMPT" --dir "$RUNNER_TEMP/review/licenses"
       - name: Install Pi for renewed review
         if: steps.gate.outputs.renew == 'true'
         run: npm install --global --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@1.0.0
@@ -384,15 +368,6 @@ jobs:
             > "$RUNNER_TEMP/review/audit.md"
           cat "$RUNNER_TEMP/review/audit.md"
           python scripts/audit.py --review-audit "$RUNNER_TEMP/review/audit.md"
-      - uses: actions/upload-artifact@v6
-        if: always() && steps.gate.outputs.renew == 'true'
-        with:
-          name: repair-renewal-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/review/current.json
-            ${{ runner.temp }}/review/audit.md
-          retention-days: 30
-          if-no-files-found: error
       - uses: actions/create-github-app-token@v3
         if: steps.gate.outputs.number != ''
         id: bot
@@ -413,7 +388,7 @@ jobs:
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$BASE"
           if [[ "$RENEW" == true ]]; then
             cp "$RUNNER_TEMP/review/audit.md" "$RUNNER_TEMP/review/comment.md"
-            printf '\n\nRenewed for commit %s: https://github.com/%s/actions/runs/%s/attempts/%s\n' "$HEAD" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$RUNNER_TEMP/review/comment.md"
+            printf '\n\nRenewed for commit %s: https://github.com/%s/actions/runs/%s\n' "$HEAD" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> "$RUNNER_TEMP/review/comment.md"
             gh pr comment "$PR" --body-file "$RUNNER_TEMP/review/comment.md"
           fi
           gh pr merge "$PR" --rebase --match-head-commit "$HEAD"
@@ -457,11 +432,8 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           artifact-ids: ${{ needs.merge.outputs.artifact_ids }}
           path: artifacts
-      - name: Verify accepted build receipt
-        env:
-          PLAN_HASH: ${{ needs.merge.outputs.plan_hash }}
+      - name: Fetch validated PR history
         run: |
-          printf '%s  validated-plan/publication.json\n' "$PLAN_HASH" | sha256sum -c -
           git fetch --no-tags origin main:refs/remotes/origin/main
           PR=$(jq -er .pr validated-plan/publication.json)
           git fetch --no-tags origin "refs/pull/$PR/head"

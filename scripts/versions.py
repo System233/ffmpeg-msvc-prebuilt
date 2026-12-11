@@ -12,7 +12,7 @@ import yaml
 
 from generate import ROOT, number, recipe, versions
 from plan import LTS, maintained, published, settings
-from pr import audit_reference, branch_pulls, proposal_version
+from pr import branch_pulls
 
 UPSTREAM = "https://github.com/FFmpeg/FFmpeg"
 
@@ -114,16 +114,8 @@ def apply(version, supplied, data):
     if branch_pulls(branch):
         print(f"Version proposal already exists: {branch}")
         return
-    remote = git("ls-remote", "--heads", "origin", branch)
-    if remote:
-        git("fetch", "--no-tags", "origin", branch)
-        orphan = git("rev-parse", "FETCH_HEAD")
-        if orphan != remote.split()[0]:
-            raise ValueError("Proposal branch changed during recovery")
-        parent = git("merge-base", "HEAD", orphan)
-        proposal_version(parent, orphan, version)
-        if audit_reference(parent, orphan, version):
-            raise ValueError("Existing repaired branch requires its reviewed delivery")
+    if git("ls-remote", "--heads", "origin", branch):
+        raise ValueError(f"Proposal branch already exists: {branch}")
     value = supplied or checksum(version)
     if not re.fullmatch(r"[0-9a-f]{128}", value):
         raise ValueError("Invalid SHA512")
@@ -137,10 +129,7 @@ def apply(version, supplied, data):
             git("add", str(path))
         git("commit", "-m", f"feat(ffmpeg): add {version} build spec")
         subprocess.run(["gh", "auth", "setup-git"], check=True)
-        if remote:
-            git("push", f"--force-with-lease=refs/heads/{branch}:{orphan}", "origin", branch)
-        else:
-            git("push", "-u", "origin", branch)
+        git("push", f"--force-with-lease=refs/heads/{branch}:", "origin", branch)
         label = f"version:{version}"
         subprocess.run(["gh", "label", "create", label, "--color", "1d76db", "--force"], check=True)
         body = (f"Add support for [FFmpeg n{version}]({UPSTREAM}/tree/n{version}).\n\n"

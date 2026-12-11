@@ -90,7 +90,7 @@ jobs:
         env:
           BUILD_DATE: ${{ inputs.date }}
         run: |
-          $args = @($env:VERSION,'--target','target.json','--source','source.json','--port',$env:FFMPEG_PORT,'--date',$env:BUILD_DATE)
+          $args = @($env:VERSION,'--target','target.json','--source','source.json','--port',$env:FFMPEG_PORT,'--date',$env:BUILD_DATE,'--evidence','Release/audit')
           if (Test-Path pin.json) { $args += @('--pin','pin.json') }
           python scripts/package.py @args
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -101,25 +101,9 @@ jobs:
             @{run=$env:GITHUB_RUN_ID; commit=$commit; tree=$tree} |
               ConvertTo-Json | Set-Content Release/build.json -Encoding utf8NoBOM
           }
-      - uses: actions/upload-artifact@v6
-        if: "!inputs.dry_run"
-        with:
-          name: ${{ env.VERSION }}-${{ matrix.slot }}
-          path: Release/
-          overwrite: true
-          if-no-files-found: error
-          retention-days: 5
-          compression-level: 0
-      - uses: actions/upload-artifact@v6
-        if: always() && !inputs.dry_run
-        with:
-          name: license-audit-${{ env.VERSION }}-${{ matrix.slot }}-${{ github.run_attempt }}
-          path: audit/
-          if-no-files-found: ignore
-          retention-days: 7
-      - uses: actions/upload-artifact@v6
+      - name: Upload build failures
+        uses: actions/upload-artifact@v6
         if: failure()
-        continue-on-error: true
         with:
           name: build-logs-${{ env.VERSION }}-${{ matrix.slot }}-${{ github.run_attempt }}
           path: |
@@ -128,8 +112,16 @@ jobs:
             target.json
             source.json
             pin.json
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 7
+      - uses: actions/upload-artifact@v6
+        if: "!inputs.dry_run"
+        with:
+          name: ${{ env.VERSION }}-${{ matrix.slot }}
+          path: Release/
+          if-no-files-found: error
+          retention-days: 5
+          compression-level: 0
 
   publish:
     needs: build
@@ -147,11 +139,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-python
-      - uses: actions/download-artifact@v8
+      - name: Download planned build artifacts
         if: needs.build.result == 'success'
-        with:
-          pattern: ${{ fromJSON(inputs.version).version }}-*-windows-*
-          path: artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN: ${{ inputs.version }}
+        run: |
+          while IFS= read -r name; do
+            gh run download "$GITHUB_RUN_ID" --name "$name" --dir "artifacts/$name"
+          done < <(jq -r '.version as $version | .jobs[].slot | $version + "-" + .' <<< "$PLAN")
       - uses: actions/create-github-app-token@v3
         id: bot
         with:

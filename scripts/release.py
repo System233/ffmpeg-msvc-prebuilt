@@ -9,7 +9,7 @@ from datetime import date
 from pathlib import Path
 
 from package import asset_names, file_hash
-from plan import LTS, digest, number, settings
+from plan import LTS, digest, number, published, settings
 
 
 def run(*args, cwd=None):
@@ -130,14 +130,14 @@ def release_by_tag(repository, tag):
     return matches[0] if matches else None
 
 
-def verify_assets(response, release, draft=False, partial=False):
+def verify_assets(response, release, draft=False):
     expected = {asset["file"]: asset for variant in release["variants"].values()
                 for kind, asset in variant.items() if kind in ("binary", "debug")}
     if (response["draft"] != draft or response["tag_name"] != release["tag"]
             or response["prerelease"] != ("version" in release)):
         raise ValueError("Release state or identity differs")
     actual = {asset["name"]: asset for asset in response["assets"]}
-    if not actual.keys() <= expected.keys() or (not partial and set(expected) != set(actual)):
+    if set(expected) != set(actual):
         raise ValueError("Release assets differ")
     for name, remote in actual.items():
         asset = expected[name]
@@ -145,7 +145,6 @@ def verify_assets(response, release, draft=False, partial=False):
             raise ValueError(f"Published asset digest mismatch: {name}")
         if not draft and remote["browser_download_url"] != asset["url"]:
             raise ValueError(f"Published asset URL mismatch: {name}")
-    return sorted(expected.keys() - actual.keys())
 
 
 def verify_remote(repository, release):
@@ -184,45 +183,36 @@ def release_notes(release, source, repository, *, build_run=None):
                   "", "License notices and an SPDX SBOM are included in each archive.",
                   "", "## Source and build", "", "**Source:** " + source_link])
     if build_run or os.environ.get("GITHUB_RUN_ID"):
-        run_id, attempt = build_run or (os.environ["GITHUB_RUN_ID"], os.environ.get("GITHUB_RUN_ATTEMPT", "1"))
-        url = f"https://github.com/{repository}/actions/runs/{run_id}/attempts/{attempt}"
+        run_id = build_run or os.environ["GITHUB_RUN_ID"]
+        url = f"https://github.com/{repository}/actions/runs/{run_id}"
         lines.append(f"**Build:** [GitHub Actions]({url})")
     return "\n".join(lines)
 
 
 def upload_release(repository, release, output, notes, latest, *, commit=None):
     tag = release["tag"]
-    response = release_by_tag(repository, tag)
-    if response is not None and not response["draft"]:
-        verify_assets(response, release)
-        return
-    marker = "\n\n<!-- ffbuild-batch: " + digest(release) + " -->"
-    if response is not None and not (response.get("body") or "").endswith(marker):
-        raise ValueError("Existing draft does not belong to the verified batch")
-    owned = None
+    if release_by_tag(repository, tag) is not None:
+        raise ValueError(f"Release already exists: {tag}")
+    fields = {"tag_name": tag, "name": release_title(release), "body": notes,
+              "target_commitish": commit or os.environ["GITHUB_SHA"], "draft": True,
+              "prerelease": "version" in release}
+    response = json.loads(subprocess.check_output(
+        ["gh", "api", "--method", "POST", f"repos/{repository}/releases", "--input", "-"],
+        input=json.dumps(fields), text=True))
+    endpoint = f"repos/{repository}/releases/{response['id']}"
     try:
-        if response is None:
-            # No staging until every local matrix artifact has been verified.
-            fields = {"tag_name": tag, "name": release_title(release), "body": notes + marker,
-                      "target_commitish": commit or os.environ["GITHUB_SHA"], "draft": True,
-                      "prerelease": "version" in release}
-            response = json.loads(subprocess.check_output(
-                ["gh", "api", "--method", "POST", f"repos/{repository}/releases", "--input", "-"],
-                input=json.dumps(fields), text=True))
-        owned = response["id"]
-        missing = verify_assets(response, release, draft=True, partial=True)
-        if missing:
-            run("gh", "release", "upload", tag, "--repo", repository,
-                *map(str, (output / name for name in missing)))
-        verify_assets(release_by_tag(repository, tag), release, draft=True)
+        names = [asset["file"] for variant in release["variants"].values()
+                 for kind, asset in variant.items() if kind in ("binary", "debug")]
+        run("gh", "release", "upload", tag, "--repo", repository,
+            *map(str, (output / name for name in names)))
+        verify_assets(json.loads(subprocess.check_output(["gh", "api", endpoint], text=True)), release, draft=True)
         run("gh", "release", "edit", tag, "--repo", repository, "--draft=false",
-            "--title", release_title(release), "--notes", notes, f"--latest={'true' if latest else 'false'}")
-        verify_remote(repository, release)
+            "--title", release_title(release), f"--latest={'true' if latest else 'false'}")
     except Exception:
-        if owned is not None:
-            current = release_by_tag(repository, tag)
-            if current and current["id"] == owned and current["draft"] and (current.get("body") or "").endswith(marker):
-                run("gh", "api", "--method", "DELETE", f"repos/{repository}/releases/{owned}")
+        # Only discard the draft created by this invocation, never an earlier release.
+        current = json.loads(subprocess.check_output(["gh", "api", endpoint], text=True))
+        if current["draft"]:
+            run("gh", "api", "--method", "DELETE", endpoint)
         raise
 
 
@@ -238,25 +228,14 @@ def release_record(plan, variants, day, tag, repository):
     return release
 
 
-def publication_tag(plan, variants, day, repository, commit):
+def publication_tag(plan, variants, day, repository, data):
     base = f"ffmpeg-{plan['version']}-{day[2:].replace('-', '')}"
-    refs = {ref: sha for sha, ref in (line.split() for line in
-            git("ls-remote", "--tags", "origin", f"refs/tags/{base}*").splitlines())}
+    tags = {release["tag"] for release in published(data, plan["version"])}
     revision = 1
     while True:
         tag = base if revision == 1 else base + "R" + str(revision)
-        ref = "refs/tags/" + tag
-        release = release_record(plan, variants, day, tag, repository)
-        if ref not in refs:
-            return release, False
-        if refs.get(ref + "^{}") == commit:
-            run("git", "fetch", "--no-tags", "origin", f"{ref}:{ref}")
-            try:
-                annotation = json.loads(git("for-each-ref", "--format=%(contents)", ref))
-            except json.JSONDecodeError:
-                annotation = None
-            if annotation == {"repository_commit": commit, "release": release, "batch": digest(release)}:
-                return release, True
+        if tag not in tags:
+            return release_record(plan, variants, day, tag, repository)
         revision += 1
 
 
@@ -267,17 +246,16 @@ def publish(plan, artifacts, day, data, output, *, commit=None, build=None, buil
     commit = commit or os.environ["GITHUB_SHA"]
     if git("rev-parse", "HEAD") != commit:
         raise ValueError("Publication checkout differs from build checkout")
-    release, existing = publication_tag(plan, variants, day, repository, commit)
+    release = publication_tag(plan, variants, day, repository, data)
     tag = release["tag"]
     notes = release_notes(release, plan["source"], repository, build_run=build_run)
     index = json.loads((data / "index.json").read_text(encoding="utf-8"))
     latest = version != "master" and number(version) >= max(map(number, index["releases"]), default=(0, 0, 0))
     # All matrix archives were checked before creating any tag or release.
-    if not existing:
-        annotation = {"repository_commit": commit, "release": release, "batch": digest(release)}
-        run("gh", "auth", "setup-git")
-        run("git", "tag", "-a", tag, commit, "-m", json.dumps(annotation, separators=(",", ":")))
-        run("git", "push", "origin", "refs/tags/" + tag)
+    annotation = {"repository_commit": commit, "release": release, "batch": digest(release)}
+    run("gh", "auth", "setup-git")
+    run("git", "tag", "-a", tag, commit, "-m", json.dumps(annotation, separators=(",", ":")))
+    run("git", "push", "origin", "refs/tags/" + tag)
     upload_release(repository, release, output, notes, latest, commit=commit)
     register(data, version, release)
     push_data(data, tag)
@@ -308,7 +286,7 @@ def publish_validated(receipt, artifacts, data, output, event):
         raise ValueError("Publication source differs from the merged recipe")
     build = {key: receipt[key] for key in ("run", "commit", "tree")}
     publish(plan, artifacts, day, data, output, commit=commit, build=build,
-            build_run=(source_run["id"], source_run["run_attempt"]))
+            build_run=source_run["id"])
 
 
 def recover(tag, data):

@@ -12,7 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import repair
 import audit
-from pr import accepted, accepted_run, audit_reference, diff_hash, merged_master_pin, proposal_version, recipe_identity, refresh_head, reviewed_delivery, linear_commits, commit_message, series_hash
+from pr import latest_jobs, download_review_evidence, accepted, accepted_run, audit_reference, proposal_diff, merged_master_pin, proposal_version, recipe_identity, refresh_head, reviewed_delivery, linear_commits, commit_message, series_hash
 
 REPOSITORY = "example/ffmpeg"
 PIN = {"version": "9.2-dev-1", "ref": "a" * 40, "sha512": "b" * 128}
@@ -183,7 +183,7 @@ class RepairTests(unittest.TestCase):
             spec.write_text(spec.read_text().replace("patches: []", "patches: [9.x/fix.patch]"))
             (repo / "patches/9.x/fix.patch").write_text("fixture patch")
             git("add", ".")
-            git("commit", "-qm", "fix(9.1.1): adapt source", "-m", "Repair-Audit: 102/2")
+            git("commit", "-qm", "fix(9.1.1): adapt source", "-m", "Repair-Audit: 102")
             head = git("rev-parse", "HEAD")
             tree = git("rev-parse", "HEAD^{tree}")
             receipt = {"run": "101", "pr": 7, "head": head, "base": main,
@@ -225,14 +225,28 @@ class RepairTests(unittest.TestCase):
         slots = ["x64-windows-shared-lgpl", "arm64-windows-static-gpl", "x86-windows-shared-gpl",
                  "arm-windows-shared-lgpl"]
         jobs = [{"id": i, "name": f"build / build-{version} / build-{slot}", "conclusion": "failure",
-                 "steps": [{"name": "Build FFmpeg", "conclusion": "failure"}]}
+                 "run_attempt": 1 if i == 1 else 2,
+                 "steps": [{"name": "Build FFmpeg", "conclusion": "failure"},
+                           {"name": "Upload build failures", "conclusion": "success"}]}
                 for i, (version, slot) in enumerate(zip(("master", "master", "master", "9.1"), slots), 1)]
         jobs.append({"id": 5, "name": "build / build-master / build-arm-windows-static-gpl",
-                     "conclusion": "failure", "steps": [{"name": "Test and package SDK", "conclusion": "failure"}]})
+                     "run_attempt": 2, "conclusion": "failure",
+                     "steps": [{"name": "Test and package SDK", "conclusion": "failure"}]})
+        jobs += [
+            {**jobs[1], "id": 6, "run_attempt": 1},
+            {**jobs[4], "id": 7, "run_attempt": 1, "steps": [{"name": "Build FFmpeg", "conclusion": "failure"},
+                           {"name": "Upload build failures", "conclusion": "success"}]},
+            {"id": 8, "name": "build / build-master / build-arm-windows-shared-gpl", "run_attempt": 1,
+             "conclusion": "failure", "steps": [{"name": "Build FFmpeg", "conclusion": "failure"},
+                           {"name": "Upload build failures", "conclusion": "success"}]},
+            {"id": 9, "name": "build / build-master / build-arm-windows-shared-gpl", "run_attempt": 2,
+             "conclusion": "success", "steps": [{"name": "Build FFmpeg", "conclusion": "success"}]},
+        ]
         logs = []
         def response(args, **kwargs):
             if "--paginate" in args:
-                return json.dumps([{"jobs": jobs}])
+                self.assertTrue(args[-1].endswith("/jobs?filter=all&per_page=100"))
+                return json.dumps([{"jobs": jobs[:5]}, {"jobs": jobs[5:]}])
             if args[:3] == ["gh", "api", "--allow-escape-sequences"] and args[3].endswith("/logs"):
                 job = int(args[3].split("/")[-2])
                 self.assertEqual(args, ["gh", "api", "--allow-escape-sequences", f"repos/{REPOSITORY}/actions/jobs/{job}/logs"])
@@ -258,6 +272,8 @@ class RepairTests(unittest.TestCase):
             self.assertEqual(result["source"], MASTER_SOURCE)
             self.assertEqual([i["slot"] for i in result["incidents"]], slots[:2])
             self.assertEqual(fetch.call_count, 2)
+            self.assertEqual([call.args[0][call.args[0].index("--name") + 1] for call in fetch.call_args_list],
+                             [f"build-logs-master-{slots[0]}-1", f"build-logs-master-{slots[1]}-2"])
             self.assertEqual(logs, [1, 2, 3])
             self.assertEqual(result["base"], main)
             self.assertEqual(result, json.loads((Path(tmp) / "context.json").read_text()))
@@ -269,17 +285,62 @@ class RepairTests(unittest.TestCase):
             self.assertEqual(repair.collect(Path(tmp) / "duplicate", 100)["incidents"], [])
             pending.assert_called_with(REPOSITORY, PIN)
 
+    def test_renewed_review_collects_successful_build_evidence_across_attempts(self):
+        slots = ["x64-windows-shared-lgpl", "arm64-windows-static-gpl"]
+        targets = [{"slot": slot, "recipe_hash": "recipe-" + slot} for slot in slots]
+        plan = {"version": "master", "source": MASTER_SOURCE, "targets": targets}
+        jobs = [
+            {"name": f"build / build-master / build-{slots[0]}", "id": 10, "run_attempt": 1, "conclusion": "success"},
+            {"name": f"build / build-master / build-{slots[1]}", "id": 20, "run_attempt": 1, "conclusion": "failure"},
+            {"name": f"build / build-master / build-{slots[1]}", "id": 21, "run_attempt": 2, "conclusion": "success"},
+        ]
+        with patch.object(subprocess, "check_output", return_value=json.dumps([{"jobs": jobs[:2]}, {"jobs": jobs[2:]}])) as query:
+            effective = latest_jobs(REPOSITORY, 100)
+            self.assertEqual([j["id"] for j in effective], [10, 21])
+            self.assertTrue(query.call_args.args[0][-1].endswith("/jobs?filter=all&per_page=100"))
+        logs = []
+        def command(args, **kwargs):
+            if args[:3] == ["gh", "run", "download"]:
+                name = args[args.index("--name") + 1]
+                self.assertNotIn("--pattern", args)
+                target = next(t for t in targets if name == "master-" + t["slot"])
+                folder = Path(args[args.index("--dir") + 1])
+                self.assertEqual(folder.name, name)
+                folder = folder / "audit"
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / "target.json").write_text(json.dumps(target))
+                (folder / "source.json").write_text(json.dumps(MASTER_SOURCE))
+                (folder / "sbom.spdx.json").write_text("{}")
+            else:
+                job_id = int(args[-1].split("/")[-2])
+                logs.append(job_id)
+                kwargs["stdout"].write(f"Build {job_id} succeeded\n".encode())
+        with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "run", side_effect=command):
+            root = Path(tmp)
+            download_review_evidence(REPOSITORY, 100, plan, effective, root)
+            self.assertEqual(logs, [10, 21])
+            content = (root / "build.log").read_text()
+            self.assertIn("(job 10)", content)
+            self.assertIn("(job 21)", content)
+            self.assertNotIn("job 20", content)
+            with patch.dict(effective[0], {"name": "unrelated / " + effective[0]["name"]}):
+                with self.assertRaises(KeyError):
+                    download_review_evidence(REPOSITORY, 100, plan, effective, root)
+            with patch.dict(plan, {"source": STABLE_SOURCE}):
+                with self.assertRaisesRegex(ValueError, "License evidence differs"):
+                    download_review_evidence(REPOSITORY, 100, plan, effective, root)
+
     def test_patch_failure_collection_preserves_one_version_level_incident(self):
         main = "d" * 40
         run = {"id": 100, "run_attempt": 2, "name": "Check Patches", "conclusion": "failure",
                "head_branch": "main", "head_sha": main, "head_repository": {"full_name": REPOSITORY}}
-        job = {"id": 1, "name": "check", "conclusion": "failure", "steps": [
+        job = {"id": 1, "name": "check", "run_attempt": 1, "conclusion": "failure", "steps": [
             {"name": "Check Patches", "conclusion": "failure"},
             {"name": "Upload patch failures", "conclusion": "success"}]}
         failure_version = "master"
         def download(args, **kwargs):
             self.assertEqual(args[:8], ["gh", "run", "download", "100", "--repo", REPOSITORY,
-                                      "--name", "patch-failures-2"])
+                                      "--name", "patch-failures-1"])
             folder = Path(args[args.index("--dir") + 1]) / failure_version
             folder.mkdir()
             (folder / "failure.json").write_text(json.dumps({"version": failure_version, "patch": "001-test.patch"}))
@@ -324,7 +385,8 @@ class RepairTests(unittest.TestCase):
 
     def test_only_native_build_failure_is_eligible(self):
         job = {"name": "build / build-9.1 / build-x64-windows-shared-lgpl",
-               "conclusion": "failure", "steps": [{"name": "Build FFmpeg", "conclusion": "failure"}]}
+               "conclusion": "failure", "steps": [{"name": "Build FFmpeg", "conclusion": "failure"},
+                           {"name": "Upload build failures", "conclusion": "success"}]}
         self.assertEqual([(v, s) for _, v, s in repair.failed_jobs([job])],
                          [("9.1", "x64-windows-shared-lgpl")])
         job["steps"][0]["name"] = "Test and package SDK"
@@ -359,8 +421,9 @@ class RepairTests(unittest.TestCase):
                 with patch.object(repair, "git", side_effect=fetch), patch.object(repair, "api", return_value=pr):
                     self.assertEqual(repair.proposal_context(run, REPOSITORY, main)["version"], "9.1.1")
                     slot = "x64-windows-shared-lgpl"
-                    jobs = [{"id": 1, "name": f"build / build-9.1.1 / build-{slot}",
-                             "conclusion": "failure", "steps": [{"name": "Build FFmpeg", "conclusion": "failure"}]}]
+                    jobs = [{"id": 1, "run_attempt": 1, "name": f"build / build-9.1.1 / build-{slot}",
+                             "conclusion": "failure", "steps": [{"name": "Build FFmpeg", "conclusion": "failure"},
+                           {"name": "Upload build failures", "conclusion": "success"}]}]
                     real_output, real_run = subprocess.check_output, subprocess.run
 
                     def output(args, **kwargs):
@@ -412,7 +475,7 @@ class RepairTests(unittest.TestCase):
             finally:
                 os.chdir(original_cwd)
 
-    def test_version_discovery_recovers_orphan_branch_without_duplicate_pr(self):
+    def test_version_discovery_never_adopts_orphan_branch(self):
         import versions
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -458,15 +521,13 @@ class RepairTests(unittest.TestCase):
                     self.assertFalse(created)
                     self.assertEqual(git("rev-parse", "HEAD"), main)
                     git("branch", "-D", branch)
-                    versions.apply("9.1.1", STABLE_SOURCE["sha512"], root)
-                    self.assertEqual(len(created), 1)
-                    self.assertEqual(git("rev-parse", "main"), main)
-                    self.assertIn(f"--force-with-lease=refs/heads/{branch}:{orphan}",
-                                  [x for c in commands for x in c])
                     before = len(commands)
-                    versions.apply("9.1.1", STABLE_SOURCE["sha512"], root)
-                    self.assertEqual(len(created), 1)
+                    with self.assertRaisesRegex(ValueError, "branch already exists"):
+                        versions.apply("9.1.1", STABLE_SOURCE["sha512"], root)
+                    self.assertFalse(created)
+                    self.assertEqual(git("ls-remote", "origin", branch).split()[0], orphan)
                     self.assertFalse(any(c[:2] == ("git", "push") for c in commands[before:]))
+                    self.assertEqual(git("rev-parse", "main"), main)
             finally:
                 os.chdir(previous)
 
@@ -527,10 +588,11 @@ class RepairTests(unittest.TestCase):
             git("push", "origin", "main", f"{head}:refs/pull/7/head")
             git("switch", "--detach", main)
             pr = proposal(head, main, version)
-            run = {"id": 101, "run_attempt": 2, "name": "Validate", "event": "pull_request",
+            run = {"id": 101, "run_attempt": 2, "updated_at": "2026-12-07T12:00:00Z", "name": "Validate", "event": "pull_request",
                    "conclusion": "success", "head_repository": {"full_name": REPOSITORY},
                    "pull_requests": [{"number": 7, "head": {"sha": head}, "base": {"sha": main}}]}
-            jobs = [{"name": "all-checks-passed", "conclusion": "success"}]
+            jobs = [{"name": "all-checks-passed", "run_attempt": 2, "conclusion": "success"},
+                    {"name": "all-checks-passed", "run_attempt": 1, "conclusion": "failure"}]
             previous = Path.cwd()
             os.chdir(repo)
             try:
@@ -541,6 +603,7 @@ class RepairTests(unittest.TestCase):
                         return real_output(args, **kwargs)
                     path = args[-1]
                     if "/jobs?" in path:
+                        self.assertTrue(path.endswith("/jobs?filter=all&per_page=100"))
                         return json.dumps([{"jobs": jobs}])
                     if "/artifacts?" in path:
                         return json.dumps([{"artifacts": artifact_rows}])
@@ -566,35 +629,20 @@ class RepairTests(unittest.TestCase):
                        "GITHUB_SHA": main, "GITHUB_RUN_ID": "999", "GITHUB_RUN_ATTEMPT": "1"}
                 with patch.dict(os.environ, env), patch.object(subprocess, "check_output", side_effect=api), \
                      patch.object(subprocess, "run", side_effect=command):
-                    with self.assertRaisesRegex(ValueError, "attempt changed"):
-                        accepted_run(101, root / "review", 1)
                     with patch.dict(artifact_rows[-1], {"expired": True}):
-                        with self.assertRaisesRegex(ValueError, "Missing or ambiguous"):
-                            accepted_run(101, root / "review", 2)
+                        with self.assertRaises(KeyError):
+                            accepted_run(101, root / "review")
                     with patch.dict(receipt, {"tree": "0" * 40}):
                         with self.assertRaisesRegex(ValueError, "does not match"):
-                            accepted_run(101, root / "review", 2)
+                            accepted_run(101, root / "review")
                     with patch.dict(entry, {"jobs": rows[:-1]}):
                         with self.assertRaisesRegex(ValueError, "every freshly built"):
-                            accepted_run(101, root / "review", 2)
-                    # A newer attempt must not replace the artifacts being accepted.
-                    reads = 0
-                    def rerun(args, **kwargs):
-                        nonlocal reads
-                        if args[0] == "gh" and args[-1].endswith("/actions/runs/101"):
-                            reads += 1
-                            if reads == 2:
-                                return json.dumps({**run, "run_attempt": 3, "conclusion": None})
-                        return api(args, **kwargs)
-                    with patch.object(subprocess, "check_output", side_effect=rerun):
-                        with self.assertRaisesRegex(ValueError, "changed while selecting artifacts"):
-                            accepted_run(101, root / "review", 2)
+                            accepted_run(101, root / "review")
                     self.assertFalse((root / "outputs").exists())
-                    accepted_run(101, root / "review", 2)
+                    accepted_run(101, root / "review")
                 outputs = dict(line.split("=", 1) for line in (root / "outputs").read_text().splitlines())
                 self.assertEqual(outputs["plan_id"], "1000")
                 self.assertEqual(outputs["artifact_ids"], ",".join(str(i) for i in range(1001, 1017)))
-                self.assertEqual(outputs["plan_hash"], file_hash(root / "review/publication/publication.json"))
                 # A real cherry-pick reproduces GitHub's one-commit rebase with a different SHA.
                 with patch.dict(os.environ, {"GIT_COMMITTER_DATE": "2020-01-01T00:00:00Z"}):
                     git("cherry-pick", head)
@@ -638,10 +686,8 @@ class RepairTests(unittest.TestCase):
                     self.assertEqual(len(annotation["release"]["variants"]), 16)
                     self.assertEqual(len(list((root / "out").glob("*.zip"))), 24)
                     self.assertEqual(upload.call_args.kwargs["commit"], merged)
-                    self.assertIn("/actions/runs/101/attempts/2", upload.call_args.args[3])
+                    self.assertIn("/actions/runs/101", upload.call_args.args[3])
                     push.assert_called_once_with(data, tag)
-                    # Publish retry uses the identical tag rather than creating a revision.
-                    release.publish_validated(receipt, artifacts, data, root / "out", {"workflow_run": run})
                     self.assertEqual(git("tag", "--list"), tag)
                     self.assertEqual(len(json.loads((data / "releases" / f"{version}.json").read_text())["releases"]), 1)
             finally:
@@ -782,9 +828,7 @@ class RepairTests(unittest.TestCase):
             try:
                 with patch.object(repair, "ROOT", repo), \
                      patch.object(audit, "api", side_effect=lambda _: pr), \
-                     patch.dict(os.environ, {"GITHUB_REPOSITORY": REPOSITORY, "GITHUB_RUN_ATTEMPT": "1",
-                                             "INPUT_ARTIFACT": "repair-input-1",
-                                             "CANDIDATE_ARTIFACT": "repair-candidate-1"}):
+                     patch.dict(os.environ, {"GITHUB_REPOSITORY": REPOSITORY}):
                     real_run = subprocess.run
                     def invoke(args, **kwargs):
                         if args[:3] == ["gh", "pr", "edit"]:
@@ -835,11 +879,11 @@ class RepairTests(unittest.TestCase):
                         head = git("rev-parse", "HEAD")
                         self.assertEqual(len(linear_commits(main, head)), 2 if round == 2 else 1)
                         self.assertEqual(linear_commits(main, head)[:-1], linear_commits(main, original_head)[:-1])
-                        self.assertEqual(commit_message(head), commit_message(original_head) + f"\nRepair-Audit: {200 + round}/1\n".encode())
+                        self.assertEqual(commit_message(head), commit_message(original_head) + f"\nRepair-Audit: {200 + round}\n".encode())
                         self.assertEqual(git("ls-remote", "origin", branch).split()[0], head)
-                        self.assertEqual(audit_reference(main, head, "9.1.1"), (str(200 + round), "1"))
+                        self.assertEqual(audit_reference(main, head, "9.1.1"), str(200 + round))
                         self.assertEqual(git("show", "-s", "--format=%s", head), f"fix(9.1.1): correct candidate {round}")
-                        self.assertEqual(diff_hash(main, original_head), diff_hash(main, head))
+                        self.assertEqual(proposal_diff(main, original_head), proposal_diff(main, head))
                         self.assertNotIn("Subsequent repair", pr["body"])
                         self.assertEqual(pr["body"].count("## Root cause"), 1)
                         self.assertEqual((repo / "patches/9.x/existing.patch").read_text(), "existing patch fixture")
@@ -851,7 +895,7 @@ class RepairTests(unittest.TestCase):
                         pr["head"]["sha"] = head
                     # An empty experimental commit must not pass the merge gate.
                     git("commit", "--allow-empty", "-qm", "obsolete intermediate commit",
-                        "-m", "Repair-Audit: 203/1")
+                        "-m", "Repair-Audit: 203")
                     stacked = git("rev-parse", "HEAD")
                     with self.assertRaisesRegex(ValueError, "empty commit"):
                         linear_commits(main, stacked)
@@ -868,7 +912,7 @@ class RepairTests(unittest.TestCase):
                         if args[0] != "gh":
                             return real_output(args, **kwargs)
                         if "--paginate" in args:
-                            return json.dumps([{"jobs": [{"name": "all-checks-passed", "conclusion": "success"}]}])
+                            return json.dumps([{"jobs": [{"name": "all-checks-passed", "run_attempt": 1, "conclusion": "success"}]}])
                         if args[-1].endswith("/pulls/7"):
                             return json.dumps(pr)
                         if args[-1].endswith("/git/ref/heads/main"):
@@ -912,14 +956,14 @@ class RepairTests(unittest.TestCase):
                     (repo / "patches/9.x/fix.patch").write_text("previous incorrect patch")
                     (repo / "patches/9.x/obsolete.patch").write_text("obsolete experiment")
                     git("add", ".")
-                    git("commit", "-qm", "fix: intermediate iteration", "-m", "Repair-Audit: 100/1")
+                    git("commit", "-qm", "fix: intermediate iteration", "-m", "Repair-Audit: 100")
                     git("push", "origin", branch)
                 base = git("rev-parse", "HEAD")
                 git("switch", "--detach", base)
                 if orphan:
                     spec.write_text(spec.read_text().replace("patches: []", "patches: [9.x/existing.patch]"))
                     git("add", ".")
-                    git("commit", "-qm", "fix(master): previous repair", "-m", "Repair-Audit: 102/1")
+                    git("commit", "-qm", "fix(master): previous repair", "-m", "Repair-Audit: 102")
                     git("push", "origin", f"HEAD:refs/heads/{branch}")
                     orphan_head = git("rev-parse", "HEAD")
                     git("switch", "--detach", base)
@@ -967,8 +1011,7 @@ class RepairTests(unittest.TestCase):
                     with patch.object(repair, "ROOT", repo), \
                          patch.object(subprocess, "run", side_effect=invoke), \
                          patch.dict(os.environ, {"GITHUB_REPOSITORY": REPOSITORY, "GITHUB_RUN_ID": "102",
-                                                 "GITHUB_RUN_ATTEMPT": "2", "INPUT_ARTIFACT": "repair-input-1",
-                                                 "CANDIDATE_ARTIFACT": "repair-candidate-1"}):
+                                                 "GITHUB_RUN_ATTEMPT": "2"}):
                         (review / "approval.json").write_text(json.dumps(audit.approval(context, candidate, review)))
                         if existing:
                             # A real REST response has user.login and nested base/head.
@@ -989,12 +1032,19 @@ class RepairTests(unittest.TestCase):
                                         audit.deliver(context, candidate, review)
                             self.assertFalse(any(c[:3] == ("gh", "pr", "edit") or c[:2] == ("git", "push")
                                                  for c in commands))
+                        if orphan:
+                            with self.assertRaisesRegex(ValueError, "branch already exists"):
+                                audit.deliver(context, candidate, review)
+                            self.assertEqual(git("ls-remote", "origin", branch).split()[0], orphan_head)
+                            self.assertFalse((review / "delivery.json").exists())
+                            self.assertFalse(any(c[:2] == ("git", "push") for c in commands))
+                            continue
                         audit.deliver(context, candidate, review)
                 finally:
                     os.chdir(previous)
                 self.assertEqual(git("show", "-s", "--format=%s"), title)
                 self.assertEqual(git("show", "-s", "--format=%b"),
-                                 "Original agent commit body.\n\nRepair-Audit: 102/2")
+                                 "Original agent commit body.\n\nRepair-Audit: 102")
                 self.assertEqual(git("rev-parse", "HEAD^"), git("rev-parse", original_head + "^"))
                 self.assertEqual(git("rev-list", "--count", f"{main}..HEAD"), "2")
                 self.assertEqual(git("rev-parse", "main"), main)
@@ -1005,20 +1055,16 @@ class RepairTests(unittest.TestCase):
                 body = (review / "pr.md").read_text()
                 self.assertIn(REPORT, body)
                 self.assertIn(audit_report().strip(), body)
-                self.assertIn("/actions/runs/101/attempts/2", body)
-                self.assertIn("/actions/runs/102/attempts/2", body)
+                self.assertIn("/actions/runs/101", body)
+                self.assertIn("/actions/runs/102", body)
                 self.assertEqual(body.count("Master-Pin: "), int(version == "master"))
                 record = json.loads((review / "delivery.json").read_text())
                 self.assertEqual(record["head"], git("rev-parse", "HEAD"))
                 self.assertEqual(record["pr"], "https://github.com/example/ffmpeg/pull/7")
-                self.assertEqual(record["input_artifact"], "repair-input-1")
-                self.assertEqual(record["candidate_artifact"], "repair-candidate-1")
+                self.assertNotIn("input_artifact", record)
+                self.assertNotIn("candidate_artifact", record)
                 self.assertEqual(len(record["recipe"]), 16)
                 self.assertEqual(record["pin"], PIN if version == "master" else None)
-                if orphan:
-                    self.assertIn(f"--force-with-lease=refs/heads/{branch}:{orphan_head}",
-                                  next(c for c in commands if c[:2] == ("git", "push")))
-                    self.assertEqual(git("ls-remote", "origin", branch).split()[0], record["head"])
                 pr_action = "edit" if existing else "create"
                 pr_call = next(c for c in commands if c[:3] == ("gh", "pr", pr_action))
                 self.assertEqual(pr_call[pr_call.index("--title") + 1], title)
@@ -1035,20 +1081,17 @@ class RepairTests(unittest.TestCase):
                 current["body"] = body
                 workflow = {"path": ".github/workflows/auto-heal.yml", "head_branch": "main",
                             "head_repository": {"full_name": REPOSITORY}, "conclusion": "success"}
-                jobs = [{"name": "deliver", "conclusion": "success", "steps": [
-                    {"name": name, "conclusion": "success"} for name in
-                    ("Check exact audit and scope", "Upload reviewed delivery")]}]
                 def api(args, **kwargs):
                     if args[0] != "gh":
                         return original_output(args, **kwargs)
-                    return json.dumps([{"jobs": jobs}] if "--paginate" in args else workflow)
+                    return json.dumps(workflow)
                 def download(args, **kwargs):
                     if args[:3] != ["gh", "run", "download"]:
                         return real_run(args, **kwargs)
                     name = args[args.index("--name") + 1]
                     folder = Path(args[args.index("--dir") + 1])
-                    src = {"repair-delivery-2": review, "repair-input-1": context,
-                           "repair-candidate-1": candidate}[name]
+                    src = {"repair-delivery": review, "repair-input": context,
+                           "repair-candidate": candidate}[name]
                     shutil.copytree(src, folder)
                     return subprocess.CompletedProcess(args, 0)
 
@@ -1059,7 +1102,7 @@ class RepairTests(unittest.TestCase):
                     with patch.object(subprocess, "check_output", side_effect=api), \
                          patch.object(subprocess, "run", side_effect=download):
                         reference = audit_reference(main, record["head"], version)
-                        self.assertEqual(reference, ("102", "2"))
+                        self.assertEqual(reference, "102")
                         ci = {"id": 103, "run_attempt": 1}
                         def gate(folder, base=main, head=record["head"]):
                             return reviewed_delivery(REPOSITORY, reference, current, base, head,
@@ -1067,10 +1110,9 @@ class RepairTests(unittest.TestCase):
                         self.assertFalse(gate("exact"))
                         with patch.object(audit, "required_checks", return_value=["Updated checklist"]):
                             self.assertFalse(gate("checklist-refresh"))
-                        jobs[0]["steps"][1]["conclusion"] = "skipped"
-                        with self.assertRaisesRegex(ValueError, "delivery did not complete"):
-                            gate("missing-delivery")
-                        jobs[0]["steps"][1]["conclusion"] = "success"
+                        with patch.dict(workflow, {"conclusion": "failure"}):
+                            with self.assertRaisesRegex(ValueError, "did not complete successfully"):
+                                gate("failed-delivery")
                         if version == "master":
                             current["body"] = body.replace(PIN["ref"], "e" * 40)
                             with self.assertRaisesRegex(ValueError, "no longer matches"):
@@ -1091,7 +1133,7 @@ class RepairTests(unittest.TestCase):
                             git("commit", "-qm", "change inherited build input")
                             new_main = git("rev-parse", "HEAD")
                             refreshed = refresh_head(new_main, record["head"], version)
-                            self.assertEqual(diff_hash(main, record["head"]), diff_hash(new_main, refreshed))
+                            self.assertEqual(proposal_diff(main, record["head"]), proposal_diff(new_main, refreshed))
                             self.assertTrue(gate("recipe-refresh", new_main, refreshed))
                             self.assertEqual(json.loads((root / "recipe-refresh/current.json").read_text())["head"], refreshed)
                             self.assertTrue((root / "recipe-refresh/generated/ffmpeg-9-1-1/portfile.cmake").is_file())
