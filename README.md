@@ -37,14 +37,14 @@ Alternatively, download directly from **[GitHub Releases](https://github.com/Sys
 
    | Decision    | Options                                                                  |
    | ----------- | ------------------------------------------------------------------------ |
-   | **Version** | Stable release (7.x, 8.x) or **Master** (latest weekly build)            |
-   | **License** | **GPL** (includes x264, x265) / **LGPL** (more permissive)               |
-   | **Linkage** | **Shared** (DLLs, for dev & runtime) / **Static** (single exe, portable) |
+   | **Version** | Stable release or **Master** (latest weekly build)            |
+   | **License** | **GPL** (includes x264, x265) / **LGPL** (for applications requiring LGPL libraries)               |
+   | **Linkage** | **Shared** (DLLs, for dev & runtime) / **Static** (standalone executables) |
    | **Arch**    | x64, x86, ARM64, ARM                                                     |
 
 3. Download the `.zip` file and extract anywhere
 
-If unsure, pick a **stable shared GPL** variant — it covers most use cases.
+Start with Shared Binary from the latest stable release. Choose GPL or LGPL according to your project's requirements.
 
 ---
 
@@ -62,9 +62,9 @@ ffmpeg-9.1_arm64-windows-shared-gpl-debug-261125.zip
 ffmpeg-master_x64-windows-static-gpl-261125.zip
 ```
 
-Dates use UTC YYMMDD, fixed once by the plan. No ABI, Revision, or packaging format suffix appears in public filenames. Release tags use version and date, e.g. `ffmpeg-9.1-261125` (same-day batches use R2, R3, etc.). Tags are created after verification, not as build triggers. Full project recipe identity and archive SHA-256 remain in the data branch. Historical native ABI metadata remains readable. Incremental publication reuses unchanged ZIPs with their original filename/date and digest; history is immutable.
+Dates use UTC YYMMDD. Release tags use version and date, e.g. `ffmpeg-9.1-261125` (same-day batches use R2, R3, etc.). Incremental publication reuses unchanged ZIPs with their original filenames and SHA-256. Project recipe hashes and archive digests are recorded in the data branch.
 
-A complete standard matrix publishes only 24 ZIPs (8 Static, 8 Shared, 8 Debug). All license evidence for redistribution is collected in `share/ffmpeg/copyright` and `share/ffmpeg/sbom.spdx.json`, with the primary license in `LICENSE.txt`. Build provenance and original dependency evidence remain outside the public ZIP. Corresponding source obligations remain separate.
+A complete release contains 24 ZIPs (8 Static, 8 Shared, 8 Debug).
 
 ### Binary vs Debug Add-on (shared only)
 
@@ -82,15 +82,14 @@ A complete standard matrix publishes only 24 ZIPs (8 Static, 8 Shared, 8 Debug).
 
 | I want to...                     | Download                                            |
 | -------------------------------- | --------------------------------------------------- |
-| Run FFmpeg commands              | **Static Binary** (single exe) or **Shared Binary** |
+| Run FFmpeg commands              | **Shared Binary** |
 | Build my own app with FFmpeg     | **Shared Binary** (headers + libs)                  |
 | Debug my app with FFmpeg symbols | **Shared Binary + Debug Add-on** (includes PDB)                   |
-| Carry one exe, no DLLs           | **Static Binary**                                   |
+| Standalone executables without FFmpeg DLLs           | **Static Binary**                                   |
 
 **Static** variants contain executables and lightweight license/SPDX files,
 but no headers or imported/static libraries.
-The Shared SDK is for dynamic linking with the provided import libraries and DLLs only.
-Private third-party static libraries are not distributed; `pkg-config --static` does not make this a static SDK.
+The Shared SDK supports dynamic linking. Build from source for a static SDK.
 
 ---
 
@@ -103,14 +102,11 @@ Private third-party static libraries are not distributed; `pkg-config --static` 
 - **Integration** (shared only): pkg-config files (`.pc`), CMake `FindFFmpeg.cmake`
 - **Licenses**: `LICENSE.txt`, combined `share/ffmpeg/copyright`
 - **SBOM**: `share/ffmpeg/sbom.spdx.json` (SPDX 2.3)
-- `share/` contains only the FFmpeg package namespace; native vcpkg metadata
-  and original dependency SPDX are retained as audit evidence outside the ZIP.
-- No extra third-party runtime DLL deployment is intended; normal Windows
-  operating-system DLLs are still required.
+- Runtime uses the supplied FFmpeg DLLs and Windows system DLLs.
 
 ### Debug Add-on (shared only, requires Binary)
 
-New format v1 archives are differential. Historical Develop archives remain standalone.
+Extract Debug over the matching Binary. Older Develop archives are standalone.
 
 - **PDB symbol files** for FFmpeg release/debug DLLs; CLI executable PDBs are included only when available and matched.
 - **Debug build libraries** under `debug/lib/` and debug DLLs under `debug/bin/`.
@@ -120,11 +116,7 @@ New format v1 archives are differential. Historical Develop archives remain stan
 - Self-contained executables plus compliance metadata — no external FFmpeg
   DLLs needed at runtime
 
-The SPDX document describes the **installed vcpkg dependency graph**, not an
-object-file-level link map. The `lgpl`/`gpl` filename is FFmpeg's configured
-license mode, **not** proof that every third-party redistribution obligation is
-satisfied. Source availability, applicable notices, and LGPL relinking
-obligations must still be evaluated before downstream redistribution.
+See [Licenses and redistribution](https://system233.github.io/ffmpeg-msvc-prebuilt/licenses/) for applicable obligations and historical LGPL build issues.
 
 ---
 
@@ -152,7 +144,7 @@ See [`examples/README.md`](./examples/README.md) for CMake, Meson, and GNU Make 
 - **Multi-architecture** — x64, x86, ARM, ARM64
 - **Weekly master builds** — tracks the latest FFmpeg development branch
 - **Automated upstream detection** — new upstream releases receive version-scoped validation PRs
-- **LTS maintenance** — stable versions with long-term support
+- **LTS release series** — builds for long-term support release series
 
 ---
 

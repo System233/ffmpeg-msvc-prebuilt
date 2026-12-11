@@ -37,5 +37,3 @@ python scripts/vcpkg.py master install "ffmpeg[all-gpl]"
 ```
 
 Use separate native install, package and buildtree directories for each representative variant. The repair report explains actual results and unresolved failures. The independent full PR CI, not the agent's report, is the build acceptance gate.
-
-The rewritten workflow requires remote end-to-end validation before deployment.

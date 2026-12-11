@@ -42,4 +42,4 @@ The packaging script checks the installed vcpkg dependency graph and actual FFmp
 
 `versions.py` discovers upstream releases and prepares proposals. `retention.py` selects expired Master snapshots; without `--apply` it only reports them. `release.py --recover TAG` recovers the index from a verified published release annotation.
 
-Automatic repair collects eligible patch failures and failed native builds, runs Pi on an isolated Windows runner, checks the candidate diff in a scratch Git index, and uses a separate read-only review before PR delivery. The standard PR CI remains the merge gate. The new workflow still requires remote end-to-end validation.
+Automatic repair collects eligible patch failures and failed native builds, runs Pi on an isolated Windows runner, checks the candidate diff in a scratch Git index, and uses a separate read-only review before PR delivery. The standard PR CI remains the merge gate.

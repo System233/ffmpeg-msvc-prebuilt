@@ -37,14 +37,14 @@
 
    | 选项         | 说明                                                        |
    | ------------ | ----------------------------------------------------------- |
-   | **版本**     | 稳定版 (7.x, 8.x) 或 **Master**（每周最新构建）             |
-   | **许可证**   | **GPL**（包含 x264、x265）/ **LGPL**（更宽松）              |
-   | **链接方式** | **Shared**（DLL，可开发可运行）/ **Static**（单 exe，便携） |
+   | **版本**     | 稳定版 或 **Master**（每周最新构建）             |
+   | **许可证**   | **GPL**（包含 x264、x265）/ **LGPL**（适用于需要 LGPL 库的应用）              |
+   | **链接方式** | **共享库**（DLL，开发与运行）/ **静态库**（独立可执行文件） |
    | **架构**     | x64、x86、ARM64、ARM                                        |
 
 3. 下载 `.zip` 压缩包，解压即可使用
 
-不确定如何选择？推荐 **稳定版 + Shared + GPL**，覆盖大部分使用场景。
+推荐最新稳定版的共享库二进制包，按项目要求选择 GPL 或 LGPL。
 
 ---
 
@@ -62,9 +62,9 @@ ffmpeg-9.1_arm64-windows-shared-gpl-debug-261125.zip
 ffmpeg-master_x64-windows-static-gpl-261125.zip
 ```
 
-日期采用 UTC 的 YYMMDD，由规划阶段统一确定。公开文件名不含 ABI、Revision 或打包格式编号。Release 按版本及日期分组，例如 `ffmpeg-9.1-261125`（同日发布批次追加 R2、R3 等）。Tag 仅在构建和产物验证成功后创建，不触发构建。完整构建 ABI 与 ZIP SHA-256 保留在 data 分支。增量构建复用已有归档，保留其原始日期和 SHA-256。历史资产不覆盖。
+日期采用 UTC 的 YYMMDD 格式。Release 按版本及日期分组，例如 `ffmpeg-9.1-261125`（同日发布批次追加 R2、R3 等）。增量发布复用未变化的归档，保留原文件名和 SHA-256；项目配方哈希及归档摘要记录于 data 分支。
 
-常规完整矩阵仅发布 24 个 ZIP（8 Static、8 Shared、8 Debug）；主许可证保留于 `LICENSE.txt`，合并版权及 SPDX 位于 `share/ffmpeg/copyright` 和 `share/ffmpeg/sbom.spdx.json`；构建溯源和原始依赖证据不进入公开 ZIP。对应源码仍须按许可证义务提供。
+完整发布包含 24 个 ZIP（8 个静态库、8 个共享库、8 个调试包）。
 
 ### Binary 与 Debug Add-on 的区别（仅 shared）
 
@@ -82,13 +82,13 @@ ffmpeg-master_x64-windows-static-gpl-261125.zip
 
 | 你的需求               | 下载                                            |
 | ---------------------- | ----------------------------------------------- |
-| 运行 FFmpeg 命令行     | **Static Binary**（单文件）或 **Shared Binary** |
+| 运行 FFmpeg 命令行     | **共享库二进制包** |
 | 开发自己的 FFmpeg 应用 | **Shared Binary**（头文件 + 库）                |
 | 调试 FFmpeg 相关应用   | **Shared Binary + Debug Add-on**（含 PDB）                    |
-| 单个 exe，无需 DLL     | **Static Binary**                               |
+| 独立可执行文件，无需 FFmpeg DLL     | **Static Binary**                               |
 
 **Static** 变体仅包含可执行文件及许可证/SPDX 文件，没有头文件和导入库。
-Shared SDK 仅支持使用随包提供的导入库和 DLL 进行动态链接；不分发第三方静态库，`pkg-config --static` 不代表可获得静态 SDK。
+共享库 SDK 用于动态链接。如需静态 SDK，请自行构建。
 
 ---
 
@@ -101,12 +101,11 @@ Shared SDK 仅支持使用随包提供的导入库和 DLL 进行动态链接；�
 - **集成支持**（仅 shared）：pkg-config 文件 (`.pc`)、CMake `FindFFmpeg.cmake`
 - **许可证**：`LICENSE.txt`、合并版权 `share/ffmpeg/copyright`
 - **SBOM**：`share/ffmpeg/sbom.spdx.json`（SPDX 2.3）
-- `share/` 仅包含 FFmpeg 命名空间，原生 vcpkg 元数据及依赖 SPDX 保存在 ZIP 外的审计证据中。
-- 第三方依赖不单独分发运行时 DLL；仍需要 Windows 系统 DLL。
+- 运行时使用随包提供的 FFmpeg DLL 和 Windows 系统 DLL。
 
 ### Debug Add-on（仅 shared，依赖 Binary）
 
-v1 格式采用差分打包；历史 Develop 包保持原有独立安装语义。
+调试包需覆盖解压到对应的二进制包。旧版 Develop 为完整独立包。
 
 - **PDB 符号文件**：FFmpeg Release/Debug DLL 的符号，CLI EXE PDB 在现有构建生成且匹配时提供。
 - **调试库**：`debug/lib/` 中的导入库及 `debug/bin/` 中的调试 DLL。
@@ -141,14 +140,15 @@ cmake --build build
 - **多架构支持** — x64、x86、ARM、ARM64
 - **每周 Master 构建** — 追踪 FFmpeg 最新开发分支
 - **自动上游检测** — 检测新上游版本并创建单版本验证 PR
-- **LTS 长期维护** — 稳定版持续支持
+- **LTS 版本系列** — 提供长期支持系列的构建
 
 ---
 
 ## 许可证
 
 - 仓库脚本和配置：**MIT License**
-- FFmpeg 及其依赖：**GPL** / **LGPL**（按所选变体）
+- FFmpeg 及其依赖：**GPL** / **LGPL**（按所选构建）
+- 历史 LGPL 构建的许可证问题及再分发要求见[许可证与再分发](https://system233.github.io/ffmpeg-msvc-prebuilt/zh/licenses/)。
 
 ---
 
