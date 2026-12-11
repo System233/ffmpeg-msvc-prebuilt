@@ -709,9 +709,10 @@ test("self-build documentation is available in both languages with styled links"
       lang === "zh" ? "自行构建" : "Build from source",
     );
     await expect(page.locator(".prose")).toContainText(
-      "python -m ffbuild generate 8.1.3",
+      'python scripts/vcpkg.py 8.1.3 install "ffmpeg[all-gpl]"',
     );
-    await expect(page.locator(".prose")).toContainText("ffmpeg[all-gpl]");
+    await expect(page.locator(".prose")).toContainText("ffmpeg[all-gpl,static]");
+    await expect(page.locator(".prose")).toContainText("_work/installed/8.1.3/x64-windows/");
     await expect(page.locator(".prose pre code.hljs").first()).toBeVisible();
     await expect(page.locator(".doc-nav a.active")).toHaveText(
       lang === "zh" ? "自行构建" : "Build from source",
