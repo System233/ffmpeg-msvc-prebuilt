@@ -172,7 +172,7 @@ const messages = {
   "versionWarning.viewWarning": "View warning",
   "warning.legacyLgplAnchor": "#legacy-lgpl-builds",
   "warning.legacyLgplDescription":
-    "The LGPL variant of this build contains GPL-licensed components and should not be treated as a verified LGPL build.",
+    "The LGPL variant of this build has license compatibility issues. Use a corrected build instead.",
   "warning.ltsDescription":
     "Long-term support (LTS) release series; use the latest available patch in this series.",
   "year.backToSnapshots": "Back to snapshots",

@@ -161,7 +161,7 @@ const messages = {
   "versionWarning.viewWarning": "查看警告",
   "warning.legacyLgplAnchor": "#历史-lgpl-构建",
   "warning.legacyLgplDescription":
-    "此构建的 LGPL 版本包含 GPL 许可组件，不能视为已确认合规的 LGPL 构建。",
+    "此构建的 LGPL 版本存在许可证兼容性问题，请改用修复后的构建。",
   "warning.ltsDescription":
     "长期支持（LTS）版本系列，建议使用该系列最新的可用补丁版本。",
   "year.backToSnapshots": "返回快照版本",

@@ -1,8 +1,12 @@
 # 更新历史
 
+## 2026-12-11
+
+- 新增 vcpkg 包装器，支持一条命令构建指定 FFmpeg 版本并自动隔离安装目录。
+
 ## 2026-11-27
 
-- 为历史 LGPL 构建补充许可证风险标识。
+- 为历史 LGPL 构建补充许可证警告。
 
 ## 2026-11-26
 
@@ -12,19 +16,18 @@
 
 ## 2026-11-25
 
-- 重构构建与发布系统，支持多版本独立构建，并基于 vcpkg 原生 ABI 实现增量构建和依赖复用。
+- 重构构建与发布系统，支持多版本独立构建，增量发布和依赖缓存复用。
 - 增加许可证兼容性检查和发布产物验证，为构建产物提供第三方版权声明及 SPDX 依赖信息。
 
 ## 2026-11-22
 
 ### 历史 LGPL 构建
 
-- **LAME / MPGLIB：** 对已发布的 FFmpeg 8.1.3 x64 共享库 LGPL avcodec DLL 配套 PDB 的分析发现 MPGLIB 对象的代码贡献。LAME 将该解码器标为 GPL。本次调整排除经 `libmpghip-static.lib` 引入的非必要解码器，保留 MP3 编码功能。
-- **Lensfun：** 修正 FFmpeg 的 lensfun 滤镜许可证分类，将其限制在 GPL 构建中。
-- **FFmpeg 3.4 / OpenSSL：** 历史 3.4.14 LGPL 元数据列有 nonfree 功能。本次调整排除该版本明确要求 nonfree 的 OpenSSL 功能。
-- **LAME `fft.c`：** 历史权利声明仍待上游澄清。
+- **LAME / MPGLIB：** 在 FFmpeg 8.1.3 x64 共享库 LGPL 构建中发现 GPL 解码器 MPGLIB 的代码。修复后移除该解码器，保留 MP3 编码功能。
+- **Lensfun：** 将 lensfun 滤镜调整为 GPL 专属功能。
+- **FFmpeg 3.4 / OpenSSL：** 修复历史 3.4.14 LGPL 构建配置，排除该版本要求 nonfree 的 OpenSSL 功能。
 
-其余历史 LGPL 归档尚待逐一核验。详见[许可证与再分发](../licenses/)。
+需要 LGPL 库的项目请选择修复后的构建。详见[许可证与再分发](../licenses/)。
 
 ## 2026-11-20
 

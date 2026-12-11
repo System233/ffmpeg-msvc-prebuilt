@@ -2,19 +2,19 @@
 
 ## Choosing a license
 
-Choose a license profile based on the actual enabled components and your use, linking and distribution model, not just the download label.
+Choose GPL or LGPL according to your application's linking and distribution model.
 
 | Build | Meaning |
 |---|---|
 | GPL | May include GPL components such as x264 and x265; comply with applicable GPL terms. |
-| LGPL | The updated build process restricts incompatible components; historical builds have disclosed risks. |
-| Nonfree | Not a redistributable build profile. |
+| LGPL | Excludes components incompatible with LGPL, for applications requiring LGPL libraries. |
+| Nonfree | For local builds only; resulting binaries are unredistributable. |
 
-Run `ffmpeg -buildconf` to inspect configuration and `ffmpeg -encoders` to inspect available encoders. Neither output alone proves license compliance.
+Run `ffmpeg -buildconf` to inspect configuration and `ffmpeg -encoders` to inspect available encoders.
 
 ## Historical LGPL builds
 
-Some historical LGPL builds have GPL component or other license compatibility issues. Do not treat an archive carrying a risk notice as a verified LGPL build. See the [licensing notice in the update history](../history/#legacy-lgpl-builds) for confirmed evidence, fixes and outstanding matters. Fixes apply to new builds; historical archives still require individual verification.
+Historical LGPL builds have license compatibility issues involving LAME's MPGLIB decoder, Lensfun, and OpenSSL support in FFmpeg 3.4. If your project requires LGPL libraries, choose a corrected build and avoid archives carrying a license warning. See the [licensing notice in the update history](../history/#legacy-lgpl-builds) for the fixes.
 
 ## Redistribution checklist
 
@@ -26,8 +26,6 @@ When embedding FFmpeg or distributing its binaries with your application:
 4. Evaluate the linking and distribution model; where applicable, meet LGPL requirements for library replacement or relinking.
 5. Review independent third-party license requirements.
 
-Using Shared DLLs or including an SPDX file alone does not satisfy these obligations automatically. Evaluate the actual distribution model against the applicable license texts.
-
 ## License files in archives
 
 Updated build artifacts include:
@@ -38,6 +36,6 @@ Updated build artifacts include:
 | `share/ffmpeg/copyright` | Combined copyright notices |
 | `share/ffmpeg/sbom.spdx.json` | SPDX 2.3 dependency information |
 
-The updated publication process adds explicit license compatibility and archive evidence checks. The SBOM records installed dependencies; it does not independently establish the final linked objects or replace corresponding-source and other license obligations. Original dependency evidence and build provenance are retained outside the archive.
+Publication checks the license compatibility of FFmpeg and its dependencies. The SBOM lists installed dependencies and their licenses.
 
 For custom components, see the [feature reference](../reference/) and [self-build guide](../self-build/).

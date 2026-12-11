@@ -2,7 +2,7 @@
 
 ## Quick start
 
-Choose a stable version and the target architecture on the [download page](../), then download the **Binary** ZIP. Shared is the usual choice; choose Static when you need standalone command-line executables. See [license selection](../licenses/#choosing-a-license) for GPL/LGPL.
+Choose a stable version and the target architecture on the [download page](../), then download the **Binary** ZIP. Shared is recommended; choose Static when you need standalone command-line executables. See [license selection](../licenses/#choosing-a-license) for GPL/LGPL.
 
 ### Verifying downloads
 
@@ -12,12 +12,12 @@ Copy the SHA-256 from the download information panel, then hash the original ZIP
 Get-FileHash -Algorithm SHA256 -LiteralPath ".\ffmpeg.zip"
 ```
 
-Replace the filename with the actual ZIP. The hash must match the corresponding download record (case-insensitive). If it differs, do not use the file; download it again. Older archives without a recorded hash cannot be checked this way. This is not digital-signature verification.
+Replace the filename with the actual ZIP. The hash must match the corresponding download record (case-insensitive). If it differs, do not use the file; download it again. This check is available for downloads with a recorded SHA-256.
 
 ## Installation and first commands
 
 1. Extract the ZIP to a permanent directory, such as `C:\Tools\ffmpeg`.
-2. Locate `ffmpeg.exe`: typically in `bin/` for Shared, or the extraction root for Static.
+2. Locate `ffmpeg.exe`: `bin/` in current Shared Binary archives, or the extraction root in Static Binary archives.
 3. Add that directory to the Windows user PATH and reopen PowerShell. Keep the matching Shared DLLs next to the executables.
 
 Verify your installation first:

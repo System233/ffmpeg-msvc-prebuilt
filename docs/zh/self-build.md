@@ -27,7 +27,7 @@ python -m pip install -r requirements.txt
 python scripts/vcpkg.py 8.1.3 install "ffmpeg[all-gpl]"
 ```
 
-在仓库根目录执行。上述命令选择 GPL 共享库，架构遵循 vcpkg 默认 Triplet。脚本自动生成对应版本的 Port，配置 Overlay 环境并按版本隔离安装目录。版本号之后的参数均原样传给 vcpkg。如果未设置 `VCPKG_ROOT` 且 PATH 中没有 vcpkg，脚本会下载并初始化项目 CI 使用的固定版本。
+在仓库根目录执行。上述命令使用 vcpkg 默认 Triplet 构建 GPL 共享库，自动配置所选版本的构建环境及安装目录。支持原生 vcpkg 命令和参数。如果未设置 `VCPKG_ROOT` 且 PATH 中没有 vcpkg，脚本会下载并初始化项目 CI 使用的固定版本。
 
 已有 vcpkg 时，可通过 `VCPKG_ROOT` 指定兼容的安装目录。vcpkg 自动管理依赖、编译及二进制缓存。
 
@@ -89,6 +89,6 @@ _work/installed/8.1.3/x64-windows/
 
 SDK 位于安装前缀下的 `bin/`、`lib/`、`include/` 等目录。将安装前缀传给 CMake 的 `CMAKE_PREFIX_PATH` 即可使用 SDK，详见[开发集成](../integration/)。
 
-同版本的不同特性组合共用安装树，Master 快照共用 `master` 安装树。切换特性或修改配方、更新快照时，按 vcpkg 原生语义管理已安装的软件包。包装器自动提供 `--x-install-root`，无需重复指定。
+同版本的不同特性组合共用安装目录，Master 快照共用 `master` 安装目录。使用原生 vcpkg 命令管理已安装的软件包。
 
-本地构建不会创建 GitHub Release 或上传产物。公开 ZIP 的打包与发布流程见[项目构建工具文档](https://github.com/System233/ffmpeg-msvc-prebuilt/blob/main/docs/build-tools.md)。
+ZIP 打包与发布流程见[项目构建工具文档](https://github.com/System233/ffmpeg-msvc-prebuilt/blob/main/docs/build-tools.md)。

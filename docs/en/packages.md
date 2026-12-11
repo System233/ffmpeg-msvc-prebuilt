@@ -7,7 +7,7 @@
 | FFmpeg CLI tools | Yes | No | Yes |
 | Headers, import libraries, DLLs | Yes | Debug libraries and DLLs only | No SDK |
 | CMake and pkg-config integration | Yes | No | No |
-| PDB symbols | — | Yes (as supplied) | — |
+| PDB symbols | — | DLL PDBs, optional CLI PDBs | — |
 
 The Shared SDK supports dynamic linking. A complete static SDK would include many third-party static libraries and be too large to distribute, so Static builds ship standalone command-line tools only. For static linking in your application, [build from source](../self-build/). Static executables do not require separate FFmpeg DLLs.
 
@@ -33,7 +33,7 @@ See [debug builds and symbols](../integration/#debug-builds-and-symbols).
 | `debug/` | Optional Debug libraries |
 | `LICENSE.txt` | Primary license |
 
-Static archives typically contain CLI tools at the archive root. Historical archives may have different layouts.
+Current Static Binary archives place CLI tools at the extraction root.
 
 ## File naming
 
@@ -44,7 +44,7 @@ ffmpeg-9.1_arm64-windows-shared-gpl-debug-261125.zip
 ffmpeg-master_x64-windows-static-gpl-261125.zip
 ```
 
-These are filename format examples. Dates use UTC YYMMDD; same-day Release tags can have R2, R3 and later suffixes. Public filenames omit ABI and packaging format identifiers. Reused archives retain their original names and SHA-256; older archives may use revision-based names.
+Dates use UTC YYMMDD; same-day Release tags can have R2, R3 and later suffixes. Reused archives retain their original names and SHA-256.
 
 The standard matrix has 16 build variants (4 architectures × 2 licenses × 2 linkages), with 24 ZIPs for a complete publication (8 Static, 8 Shared, 8 Debug). Check the download page for actual availability.
 

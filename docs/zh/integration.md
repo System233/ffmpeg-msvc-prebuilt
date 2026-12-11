@@ -69,11 +69,11 @@ cmake --install build --config Release --prefix dist
 
 ## 调试构建与符号
 
-1. 下载同一构建批次、架构、许可证和链接方式的调试库，覆盖解压到 共享库二进制目录。旧版完整 Develop 包可直接使用。
+1. 下载同一构建批次、架构、许可证和链接方式的调试库，覆盖解压到共享库二进制目录。旧版完整 Develop 包可直接使用。
 2. 重新配置并执行 `cmake --build build --config Debug`；如采用自动部署，运行 Debug 输出目录中的程序。
 3. 在 Visual Studio「调试 → 窗口 → 模块」检查实际加载的 DLL 与 PDB 是否匹配。
 
-新版 CMake 模块在完整 Debug 库和 DLL 可用时选择 Debug 配置，否则使用 Release 库。Release PDB 位于 `bin/`（如果提供），Debug DLL/PDB 位于 `debug/bin/`。不要混用不同构建的库和符号。
+新版 CMake 模块在完整 Debug 库和 DLL 可用时选择 Debug 配置，否则使用 Release 库。调试包中的 Release DLL PDB 位于 `bin/`，Debug DLL/PDB 位于 `debug/bin/`。不要混用不同构建的库和符号。
 
 ## 其他链接方式
 
@@ -91,7 +91,7 @@ target_link_libraries(myapp PRIVATE
 
 `CMAKE_PREFIX_PATH` 指向 SDK 根目录，CMake 自动查找 `FFmpegConfig.cmake`。两种查找方式共用导入目标与配置选择逻辑。`TARGET_RUNTIME_DLLS` 根据导入目标解析运行时 DLL。更换 SDK 后重新配置。
 
-如果使用尚未包含 Config 接口的历史 SDK，请继续使用原有方式，并传入 `-DFFMPEG_ROOT=C:/Tools/ffmpeg`：
+对于未提供 `FFmpegConfig.cmake` 的旧版 SDK，请使用 Module 模式，并传入 `-DFFMPEG_ROOT=C:/Tools/ffmpeg`：
 
 ```cmake
 list(APPEND CMAKE_MODULE_PATH "${FFMPEG_ROOT}/share/ffmpeg")

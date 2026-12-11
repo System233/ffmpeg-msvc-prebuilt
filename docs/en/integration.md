@@ -73,7 +73,7 @@ Before distributing your application, read [Licenses and redistribution](../lice
 2. Reconfigure and run `cmake --build build --config Debug`. If automatic deployment is enabled, run the application from the Debug output directory.
 3. In Visual Studio, open Debug > Windows > Modules and verify the loaded DLLs and PDBs match.
 
-The updated CMake module selects Debug libraries when a complete Debug library/DLL set is available; otherwise it uses Release libraries. Release PDBs are in `bin/` (when supplied); Debug DLLs and PDBs are in `debug/bin/`. Never mix libraries or symbols from unrelated builds.
+The updated CMake module selects Debug libraries when a complete Debug library/DLL set is available; otherwise it uses Release libraries. The Debug archive supplies Release DLL PDBs in `bin/` and Debug DLLs/PDBs in `debug/bin/`. Never mix libraries or symbols from unrelated builds.
 
 ## Other linking methods
 
@@ -91,7 +91,7 @@ Legacy projects can use `${FFMPEG_INCLUDE_DIRS}` and `${FFMPEG_LIBRARIES}`. With
 
 `CMAKE_PREFIX_PATH` points to the SDK root; CMake locates its `FFmpegConfig.cmake`. Both discovery modes use the same imported targets and configuration-selection logic. `TARGET_RUNTIME_DLLS` resolves DLLs from those targets. Reconfigure after changing SDKs.
 
-For previously released SDKs without Config Mode, use the original interface and pass `-DFFMPEG_ROOT=C:/Tools/ffmpeg`:
+For older SDKs without `FFmpegConfig.cmake`, use Module Mode and pass `-DFFMPEG_ROOT=C:/Tools/ffmpeg`:
 
 ```cmake
 list(APPEND CMAKE_MODULE_PATH "${FFMPEG_ROOT}/share/ffmpeg")

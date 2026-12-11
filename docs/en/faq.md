@@ -1,18 +1,16 @@
 ## Which FFmpeg version should I choose?
 
-For a new installation, start with Shared Binary from the latest release. For an existing application, match its required FFmpeg major or exact version rather than upgrading blindly.
-
+For a new installation, start with Shared Binary from the latest release. For an existing application, match its required FFmpeg major or exact version.
 
 - **Stable versions:** for daily use, production and reproducible deployments.
-- **LTS:** use the newest available patch in the required long-term support family. The label is a catalog classification and does not guarantee current upstream maintenance.
+- **LTS:** use the newest available patch in the required long-term support family.
 - **Snapshots:** for recent upstream features and fixes; APIs and behavior may change.
 
 Match the architecture to the target: x64 for typical 64-bit Intel/AMD Windows, ARM64 for native Windows on Arm, and x86 or ARM only when a 32-bit target requires it. See the [quick start](/guide/#quick-start) for all build options.
 
 ## What is the difference between Shared and Static?
 
-Shared is the usual choice. Static is intended for single-executable deployments.
-
+Shared is recommended. Static provides standalone executables.
 
 - **Shared (recommended):** includes executables, DLLs, headers and import libraries. Keep the matching DLLs at runtime and use the corresponding headers and .lib files when compiling.
 - **Static:** executables such as ffmpeg.exe and ffprobe.exe do not need separate FFmpeg DLLs. No application-linkable SDK is included.
@@ -23,9 +21,8 @@ A complete static SDK would include many third-party static libraries and be too
 
 GPL builds offer more optional components; LGPL builds suit projects that require LGPL libraries.
 
-
 - **GPL:** may include GPL encoders such as x264 and x265, for workflows that require those encoders.
-- **LGPL:** updated builds restrict GPL components; historical LGPL builds have disclosed licensing risks.
+- **LGPL:** excludes components incompatible with LGPL. Choose a corrected build and avoid historical archives carrying a license warning.
 
 Run `ffmpeg -encoders` to check for required encoders. The archives include license notices and dependency information. See [licenses and redistribution](/licenses/#choosing-a-license).
 
@@ -33,9 +30,8 @@ Run `ffmpeg -encoders` to check for required encoders. The archives include lice
 
 Extract the binary archive and add its executable directory to PATH to run FFmpeg from a terminal.
 
-
 1. Prefer the Shared Binary ZIP and extract it to a permanent directory, e.g. `C:\Tools\ffmpeg`.
-2. Find the directory containing ffmpeg.exe: typically `bin` for Shared, or the extraction root for Static.
+2. Find the directory containing ffmpeg.exe: `bin/` in current Shared Binary archives, or the extraction root in Static Binary archives.
 3. Add that directory to your Windows user PATH and reopen the terminal.
 
 ```powershell
@@ -61,7 +57,6 @@ Here myapp is an existing CMake target. Configure with `-DCMAKE_PREFIX_PATH=C:/T
 
 Extract Debug over the matching Binary to use debug libraries and symbols. Normal execution and Release development do not require Debug.
 
-
 1. Download Binary and Debug from the same release batch, architecture, linkage and license.
 2. Extract both ZIPs into the same directory, retaining their directory structure. If the release offers Develop instead, use that complete archive.
 3. Use import libraries under `debug/lib` and DLLs under `debug/bin` for Debug builds. Release DLL PDBs are under `bin`. In Visual Studio, verify symbols match loaded modules.
@@ -76,4 +71,4 @@ Compare the downloaded ZIP's SHA-256 with the catalog digest. Open the informati
 Get-FileHash -Algorithm SHA256 -LiteralPath ".\ffmpeg.zip"
 ```
 
-Replace the example filename with the actual ZIP name. Compare the Hash value with the catalog (case-insensitive). If they differ, do not use the file; download it again and verify. SHA-256 checks consistency with the recorded file, not a digital signature. See [verifying downloads](/guide/#verifying-downloads).
+Replace the example filename with the actual ZIP name. Compare the Hash value with the catalog (case-insensitive). If they differ, do not use the file; download it again and verify. See [verifying downloads](/guide/#verifying-downloads).

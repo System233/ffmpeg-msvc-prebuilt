@@ -27,7 +27,7 @@ python -m pip install -r requirements.txt
 python scripts/vcpkg.py 8.1.3 install "ffmpeg[all-gpl]"
 ```
 
-Run from the repository root. This command selects GPL shared libraries and uses the native vcpkg default triplet. The script generates the selected port, configures the overlay environment and isolates the installation tree by FFmpeg version. All arguments after the version are forwarded unchanged. If neither `VCPKG_ROOT` nor a vcpkg executable on PATH is available, it downloads and bootstraps the version pinned by project CI.
+Run from the repository root. This command builds GPL shared libraries for the default vcpkg triplet and configures the selected version's build environment and installation directory. Native vcpkg commands and options are supported. If neither `VCPKG_ROOT` nor a vcpkg executable on PATH is available, it downloads and bootstraps the version pinned by project CI.
 
 If you already have vcpkg, set `VCPKG_ROOT` to a compatible installation. vcpkg manages dependencies, compilation and its binary cache.
 
@@ -89,6 +89,6 @@ Verify the build:
 
 The SDK is installed in directories such as `bin/`, `lib/` and `include/` under the installation prefix. Pass that prefix to CMake via `CMAKE_PREFIX_PATH`; see [application integration](../integration/).
 
-Feature combinations of the same version share an install tree, and Master snapshots share the `master` tree. Follow native vcpkg semantics for changing features, updating recipes or refreshing snapshots. The wrapper supplies `--x-install-root` automatically; do not specify it again.
+Feature combinations of the same version share an installation directory, and Master snapshots share the `master` directory. Manage installed packages using native vcpkg commands.
 
-Local builds do not create GitHub Releases or upload artifacts. For public ZIP packaging and release publication, see the [project build tooling documentation](https://github.com/System233/ffmpeg-msvc-prebuilt/blob/main/docs/build-tools.md).
+For ZIP packaging and release publication, see the [project build tooling documentation](https://github.com/System233/ffmpeg-msvc-prebuilt/blob/main/docs/build-tools.md).

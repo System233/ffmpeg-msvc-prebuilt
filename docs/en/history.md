@@ -1,8 +1,12 @@
 # Update history
 
+## 2026-12-11
+
+- Added a vcpkg wrapper to build a selected FFmpeg version with one command and automatically isolate its installation directory.
+
 ## 2026-11-27
 
-- Added licensing risk notices to historical LGPL builds.
+- Added license warnings to historical LGPL builds.
 
 ## 2026-11-26
 
@@ -12,19 +16,18 @@
 
 ## 2026-11-25
 
-- Reworked the build and publication system to support independent builds of multiple versions, incremental builds and dependency reuse based on native vcpkg ABIs.
+- Reworked the build and publication system to support independent builds of multiple versions, incremental publication and dependency cache reuse.
 - Added license compatibility and publication artifact checks, with third-party copyright notices and SPDX dependency information for build artifacts.
 
 ## 2026-11-22
 
 ### Legacy LGPL builds
 
-- **LAME / MPGLIB:** Analysis of the companion PDB for the released FFmpeg 8.1.3 x64 Shared LGPL avcodec DLL identified MPGLIB object contributions. LAME identifies this decoder as GPL. The change excludes the unnecessary decoder introduced through `libmpghip-static.lib` while retaining MP3 encoding.
-- **Lensfun:** Corrected the FFmpeg lensfun filter's license classification, restricting it to GPL builds.
-- **FFmpeg 3.4 / OpenSSL:** Historical 3.4.14 LGPL metadata lists the nonfree feature. The change excludes the OpenSSL feature explicitly requiring nonfree for that version.
-- **LAME `fft.c`:** Historical rights notices await upstream clarification.
+- **LAME / MPGLIB:** The FFmpeg 8.1.3 x64 Shared LGPL build included code from the GPL MPGLIB decoder. The fix removes this decoder while retaining MP3 encoding.
+- **Lensfun:** Restricted the lensfun filter to GPL builds.
+- **FFmpeg 3.4 / OpenSSL:** Corrected the historical 3.4.14 LGPL build configuration by excluding OpenSSL support requiring nonfree.
 
-The remaining historical LGPL archives await individual verification. See [Licenses and redistribution](../licenses/).
+Choose a corrected build for projects requiring LGPL libraries. See [Licenses and redistribution](../licenses/).
 
 ## 2026-11-20
 

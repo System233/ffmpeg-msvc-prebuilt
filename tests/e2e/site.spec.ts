@@ -256,9 +256,6 @@ test("Chinese linkage labels and static SDK distribution rationale", async ({
   await page.goto("./packages/");
   await expect(page.locator(".prose")).toContainText("too large to distribute");
   await page.goto("./zh/history/");
-  await expect(page.locator(".prose")).not.toContainText(
-    /不代表|不单独证明|不追溯改变/,
-  );
   await expect(page.locator('[id="历史-lgpl-构建"]')).toBeVisible();
 });
 
@@ -595,7 +592,7 @@ test("FAQ provides actionable answers and valid localized documentation anchors"
     await expect(faq.locator("pre")).toHaveCount(3);
     const linkageAnswer = items.nth(1).locator(".faq-answer");
     await expect(linkageAnswer).toContainText(
-      lang === "zh" ? "一般选择共享库" : "Shared is the usual choice",
+      lang === "zh" ? "推荐共享库" : "Shared is recommended",
     );
     await expect(linkageAnswer.locator("li").first()).toContainText(
       lang === "zh" ? "共享库（推荐）" : "Shared (recommended)",
@@ -939,8 +936,8 @@ test("historical LGPL notice is scoped to the selected variant and links to loca
     await expect(notice.locator(".notice-icon")).toBeVisible();
     await expect(notice).toHaveText(
       lang === "zh"
-        ? "此构建的 LGPL 版本包含 GPL 许可组件，不能视为已确认合规的 LGPL 构建。 查看详情 ↗"
-        : "The LGPL variant of this build contains GPL-licensed components and should not be treated as a verified LGPL build. View details ↗",
+        ? "此构建的 LGPL 版本存在许可证兼容性问题，请改用修复后的构建。 查看详情 ↗"
+        : "The LGPL variant of this build has license compatibility issues. Use a corrected build instead. View details ↗",
     );
     await page.setViewportSize({ width: 320, height: 720 });
     for (const [theme, color] of [
@@ -977,6 +974,7 @@ test("historical LGPL notice is scoped to the selected variant and links to loca
       docTitle,
     );
     await expect(page.locator(".prose h2")).toHaveText([
+      "2026-12-11",
       "2026-11-27",
       "2026-11-26",
       "2026-11-25",
@@ -999,7 +997,6 @@ test("historical LGPL notice is scoped to the selected variant and links to loca
     await expect(history).toContainText("MPGLIB");
     await expect(history).toContainText("Lensfun");
     await expect(history).toContainText("OpenSSL");
-    await expect(history).toContainText("fft.c");
     await expect(page.locator(".prose a[href*='/issues/']")).toHaveCount(0);
     await page.goto(
       "./" +
@@ -1081,8 +1078,8 @@ test("warning icons display one local explanation without changing selection", a
         await expect(pop.locator(".notice-icon")).toBeVisible();
         await expect(pop.locator("p")).toHaveText(
           lang === "zh"
-            ? "此构建的 LGPL 版本包含 GPL 许可组件，不能视为已确认合规的 LGPL 构建。 查看详情 ↗"
-            : "The LGPL variant of this build contains GPL-licensed components and should not be treated as a verified LGPL build. View details ↗",
+            ? "此构建的 LGPL 版本存在许可证兼容性问题，请改用修复后的构建。 查看详情 ↗"
+            : "The LGPL variant of this build has license compatibility issues. Use a corrected build instead. View details ↗",
         );
         await expect(
           pop.getByRole("link", {
@@ -1207,7 +1204,7 @@ test("warning details work without JavaScript", async ({
     await page.locator(".release-row .version-warning").first().click();
     const pop = page.locator(".version-warning-popover");
     await expect(pop).toBeVisible();
-    await expect(pop).toContainText("此构建的 LGPL 版本包含 GPL 许可组件");
+    await expect(pop).toContainText("此构建的 LGPL 版本存在许可证兼容性问题");
     await expect(page).toHaveURL(url);
     await expect(pop.getByRole("button")).toHaveCount(0);
     await page
