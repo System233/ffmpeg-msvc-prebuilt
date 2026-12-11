@@ -8,7 +8,7 @@ from pathlib import Path
 from package import file_hash
 from plan import digest
 from repair import api, check_candidate, git
-from pr import bot_proposal, branch_pulls, existing_master_proposal, master_pin, proposal_target, recipe_identity, commit_message, rewrite_commit, series_hash
+from pr import bot_proposal, branch_pulls, master_pin, proposal_target, recipe_identity, commit_message, rewrite_commit, series_hash, version_label
 
 
 def read_context(folder):
@@ -85,11 +85,8 @@ def deliver(context, candidate, audit):
                 or (version == "master" and master_pin(pr) != info["pin"])):
             raise ValueError("Proposal is no longer the approved open PR")
     else:
-        if branch_pulls(branch) or existing_master_proposal(os.environ["GITHUB_REPOSITORY"], info["pin"]):
-            print("Master repair proposal already exists")
-            return
-        if git("ls-remote", "--heads", "origin", branch):
-            raise ValueError(f"Proposal branch already exists: {branch}")
+        if branch_pulls(branch):
+            raise ValueError(f"Repair proposal already exists: {branch}")
     subprocess.run(["gh", "auth", "setup-git"], check=True)
     title, _, report = (candidate / "report.md").read_text(encoding="utf-8").strip().partition("\n")
     title, report = title[2:], report.strip()
@@ -121,9 +118,8 @@ def deliver(context, candidate, audit):
         git("push", f"--force-with-lease=refs/heads/{branch}:{base}", "origin", branch)
         url = f"https://github.com/{repo}/pull/{proposal['number']}"
     else:
+        label = version_label(version)
         git("push", f"--force-with-lease=refs/heads/{branch}:", "origin", branch)
-        label = "version:" + version
-        subprocess.run(["gh", "label", "create", label, "--color", "1d76db", "--force"], check=True)
         url = subprocess.check_output(["gh", "pr", "create", "--base", "main", "--head", branch,
                                       "--label", label, "--title", title, "--body-file", str(body_file)], text=True).strip()
     record["pr"] = url

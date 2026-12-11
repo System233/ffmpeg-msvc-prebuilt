@@ -96,7 +96,7 @@ def register(data, version, release):
     shard = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {
         "year" if snapshot else "version": key,
         "lts": not snapshot and ".".join(version.split(".")[:2]) in LTS, "releases": []}
-    shard["releases"] = [release, *(r for r in shard["releases"] if r["tag"] != release["tag"])]
+    shard["releases"].insert(0, release)
     header = [f"  {json.dumps(k)}: {json.dumps(v, ensure_ascii=False)},"
               for k, v in shard.items() if k != "releases"]
     rows = ["    " + json.dumps(r, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -122,12 +122,7 @@ def release_by_tag(repository, tag):
         return json.loads(response.stdout)
     if "HTTP 404" not in response.stderr:
         raise RuntimeError(response.stderr)
-    pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp",
-        f"repos/{repository}/releases?per_page=100"], text=True))
-    matches = [item for page in pages for item in page if item["tag_name"] == tag]
-    if len(matches) > 1:
-        raise ValueError(f"Ambiguous Release: {tag}")
-    return matches[0] if matches else None
+    return None
 
 
 def verify_assets(response, release, draft=False):
@@ -206,8 +201,8 @@ def upload_release(repository, release, output, notes, latest, *, commit=None):
         run("gh", "release", "upload", tag, "--repo", repository,
             *map(str, (output / name for name in names)))
         verify_assets(json.loads(subprocess.check_output(["gh", "api", endpoint], text=True)), release, draft=True)
-        run("gh", "release", "edit", tag, "--repo", repository, "--draft=false",
-            "--title", release_title(release), f"--latest={'true' if latest else 'false'}")
+        run("gh", "api", "--method", "PATCH", endpoint, "-F", "draft=false",
+            "-f", f"make_latest={'true' if latest else 'false'}")
     except Exception:
         # Only discard the draft created by this invocation, never an earlier release.
         current = json.loads(subprocess.check_output(["gh", "api", endpoint], text=True))
@@ -299,6 +294,8 @@ def recover(tag, data):
         raise ValueError("Tag and release annotation differ")
     verify_remote(os.environ["GITHUB_REPOSITORY"], release)
     version = re.fullmatch(r"ffmpeg-(master|\d+\.\d+(?:\.\d+)?)-\d{6}(?:R\d+)?", tag)[1]
+    if any(item["tag"] == tag for item in published(data, version)):
+        raise ValueError(f"Release already registered: {tag}")
     register(data, version, release)
     push_data(data, tag)
 

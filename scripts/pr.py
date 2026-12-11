@@ -172,6 +172,17 @@ def audit_reference(main, head, version):
     raise ValueError("Repaired proposal requires its independent audit reference")
 
 
+def version_label(version):
+    label = "version:" + version
+    result = subprocess.run(["gh", "api", "--silent", f"repos/{{owner}}/{{repo}}/labels/version%3A{version}"],
+                            capture_output=True, text=True)
+    if result.returncode:
+        if "HTTP 404" not in result.stderr:
+            result.check_returncode()
+        subprocess.run(["gh", "label", "create", label, "--color", "1d76db"], check=True)
+    return label
+
+
 def branch_pulls(branch):
     return json.loads(subprocess.check_output(["gh", "pr", "list", "--state", "all", "--base", "main",
         "--head", branch, "--limit", "100", "--json", "number,state,url"], text=True))

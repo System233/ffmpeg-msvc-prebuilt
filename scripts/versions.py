@@ -12,7 +12,7 @@ import yaml
 
 from generate import ROOT, number, recipe, versions
 from plan import LTS, maintained, published, settings
-from pr import branch_pulls
+from pr import branch_pulls, version_label
 
 UPSTREAM = "https://github.com/FFmpeg/FFmpeg"
 
@@ -114,8 +114,6 @@ def apply(version, supplied, data):
     if branch_pulls(branch):
         print(f"Version proposal already exists: {branch}")
         return
-    if git("ls-remote", "--heads", "origin", branch):
-        raise ValueError(f"Proposal branch already exists: {branch}")
     value = supplied or checksum(version)
     if not re.fullmatch(r"[0-9a-f]{128}", value):
         raise ValueError("Invalid SHA512")
@@ -129,9 +127,8 @@ def apply(version, supplied, data):
             git("add", str(path))
         git("commit", "-m", f"feat(ffmpeg): add {version} build spec")
         subprocess.run(["gh", "auth", "setup-git"], check=True)
+        label = version_label(version)
         git("push", f"--force-with-lease=refs/heads/{branch}:", "origin", branch)
-        label = f"version:{version}"
-        subprocess.run(["gh", "label", "create", label, "--color", "1d76db", "--force"], check=True)
         body = (f"Add support for [FFmpeg n{version}]({UPSTREAM}/tree/n{version}).\n\n"
                 f"**Configuration:** inherits `{docs[version]['extends']}`.\n\n"
                 "## Changes\n" + "\n".join(f"- `ffmpeg/{name}.yaml`" for name in docs)

@@ -114,7 +114,8 @@ class DistributionScripts(unittest.TestCase):
             upload_release("example/ffmpeg", release, Path("out"), "notes", True)
             self.assertEqual(run.call_count, 2)
             self.assertEqual(run.call_args_list[0].args[:3], ("gh", "release", "upload"))
-            self.assertIn("--draft=false", run.call_args_list[1].args)
+            self.assertEqual(run.call_args_list[1].args, ("gh", "api", "--method", "PATCH",
+                "repos/example/ffmpeg/releases/123", "-F", "draft=false", "-f", "make_latest=true"))
         with patch("release.release_by_tag", return_value=None), \
                 patch("release.subprocess.check_output", side_effect=[json.dumps(draft), json.dumps(draft)]), \
                 patch("release.run", side_effect=[RuntimeError("upload interrupted"), None]) as run, \
@@ -199,9 +200,9 @@ class DistributionScripts(unittest.TestCase):
                         remote["assets"].append({"name": p.name, "size": p.stat().st_size,
                             "digest": "sha256:" + file_hash(p),
                             "browser_download_url": f"https://github.com/{repo}/releases/download/{remote['tag_name']}/{p.name}"})
-                elif args[:3] == ("gh", "release", "edit"):
+                elif args[:4] == ("gh", "api", "--method", "PATCH"):
                     self.assertEqual(len(remote["assets"]), 24)
-                    self.assertIn("--latest=true", args)
+                    self.assertIn("make_latest=true", args)
                     remote["draft"] = False
             def create(args, *, input=None, **kwargs):
                 if input is None:
@@ -245,6 +246,27 @@ class DistributionScripts(unittest.TestCase):
                 self.assertEqual(calls, before)
                 self.assertEqual(len(json.loads((data / "releases/9.1.json").read_text())["releases"]), 1)
                 self.assertEqual(plan(["9.1"], data), [])
+
+    def test_manual_index_recovery_only_registers_missing_release(self):
+        from unittest.mock import patch
+        from plan import digest
+        from release import recover
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            (data / "index.json").write_text('{"schema":1,"releases":[],"master":[]}')
+            release = {"tag": "ffmpeg-9.1-261207", "date": "2026-12-07", "variants": {}}
+            commit = "a" * 40
+            annotation = {"release": release, "batch": digest(release), "repository_commit": commit}
+            with patch.dict("os.environ", {"GITHUB_REPOSITORY": "example/ffmpeg"}), \
+                 patch("release.git", side_effect=[json.dumps(annotation), commit] * 2), \
+                 patch("release.run"), patch("release.verify_remote"), patch("release.push_data") as push:
+                recover(release["tag"], data)
+                shard = data / "releases/9.1.json"
+                original = shard.read_bytes()
+                with self.assertRaisesRegex(ValueError, "Release already registered"):
+                    recover(release["tag"], data)
+                self.assertEqual(shard.read_bytes(), original)
+                push.assert_called_once_with(data, release["tag"])
 
     def test_pr_publication_preserves_master_pin_and_build_date(self):
         from unittest.mock import patch

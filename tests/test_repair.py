@@ -522,14 +522,31 @@ class RepairTests(unittest.TestCase):
                     self.assertEqual(git("rev-parse", "HEAD"), main)
                     git("branch", "-D", branch)
                     before = len(commands)
-                    with self.assertRaisesRegex(ValueError, "branch already exists"):
+                    with self.assertRaises((ValueError, subprocess.CalledProcessError)):
                         versions.apply("9.1.1", STABLE_SOURCE["sha512"], root)
                     self.assertFalse(created)
                     self.assertEqual(git("ls-remote", "origin", branch).split()[0], orphan)
-                    self.assertFalse(any(c[:2] == ("git", "push") for c in commands[before:]))
+                    self.assertEqual(sum(c[:2] == ("git", "push") for c in commands[before:]), 1)
+                    self.assertFalse(any(c[:3] == ("gh", "pr", "create") for c in commands[before:]))
                     self.assertEqual(git("rev-parse", "main"), main)
             finally:
                 os.chdir(previous)
+
+    def test_version_labels_are_created_only_when_missing(self):
+        from pr import version_label
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as invoke:
+            self.assertEqual(version_label("master"), "version:master")
+            self.assertEqual(invoke.call_count, 1)
+        with patch.object(subprocess, "run", side_effect=[
+                subprocess.CompletedProcess([], 1, stderr="gh: Not Found (HTTP 404)"),
+                subprocess.CompletedProcess([], 0)]) as invoke:
+            self.assertEqual(version_label("9.1.1"), "version:9.1.1")
+            self.assertEqual(invoke.call_args_list[1].args[0],
+                             ["gh", "label", "create", "version:9.1.1", "--color", "1d76db"])
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, stderr="HTTP 403")) as invoke:
+            with self.assertRaises(subprocess.CalledProcessError):
+                version_label("master")
+            self.assertEqual(invoke.call_count, 1)
 
     def test_merge_requires_exact_current_bot_pr_and_successful_gate(self):
         main, head = "a" * 40, "b" * 40
@@ -1033,11 +1050,15 @@ class RepairTests(unittest.TestCase):
                             self.assertFalse(any(c[:3] == ("gh", "pr", "edit") or c[:2] == ("git", "push")
                                                  for c in commands))
                         if orphan:
-                            with self.assertRaisesRegex(ValueError, "branch already exists"):
+                            with patch.object(audit, "branch_pulls", return_value=[{"number": 7}]):
+                                with self.assertRaisesRegex(ValueError, "Repair proposal already exists"):
+                                    audit.deliver(context, candidate, review)
+                            self.assertFalse(any(c[:2] == ("git", "push") for c in commands))
+                            with self.assertRaises((ValueError, subprocess.CalledProcessError)):
                                 audit.deliver(context, candidate, review)
                             self.assertEqual(git("ls-remote", "origin", branch).split()[0], orphan_head)
                             self.assertFalse((review / "delivery.json").exists())
-                            self.assertFalse(any(c[:2] == ("git", "push") for c in commands))
+                            self.assertFalse(any(c[:3] == ("gh", "pr", "create") for c in commands))
                             continue
                         audit.deliver(context, candidate, review)
                 finally:
