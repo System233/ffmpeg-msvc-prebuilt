@@ -1,6 +1,6 @@
 {
   "name": "ffmpeg",
-  "version": "5.1.10",
+  "version": "6.1.6",
   "port-version": 0,
   "description": "Prebuilt FFmpeg SDK for MSVC (LGPL by default; GPL with gpl feature)",
   "homepage": "https://ffmpeg.org",
