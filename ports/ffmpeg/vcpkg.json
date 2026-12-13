@@ -1,0 +1,47 @@
+{
+  "name": "ffmpeg",
+  "version": "3.4.14",
+  "port-version": 0,
+  "description": "Prebuilt FFmpeg SDK for MSVC (LGPL by default; GPL with gpl feature)",
+  "homepage": "https://ffmpeg.org",
+  "license": "LGPL-3.0-or-later OR GPL-3.0-or-later",
+  "supports": "windows & !uwp & !static & (x86 | x64 | arm | arm64)",
+  "features": {
+    "gpl": {
+      "description": "Use the GPL build"
+    },
+    "debug": {
+      "description": "Install native Debug libraries and PDBs"
+    },
+    "avcodec": {
+      "description": "Included avcodec component"
+    },
+    "avformat": {
+      "description": "Included avformat component"
+    },
+    "avfilter": {
+      "description": "Included avfilter component"
+    },
+    "avdevice": {
+      "description": "Included avdevice component"
+    },
+    "swresample": {
+      "description": "Included swresample component"
+    },
+    "swscale": {
+      "description": "Included swscale component"
+    },
+    "ffmpeg": {
+      "description": "Included ffmpeg component"
+    },
+    "ffprobe": {
+      "description": "Included ffprobe component"
+    },
+    "ffplay": {
+      "description": "Included ffplay component"
+    },
+    "version3": {
+      "description": "Included GNU license version 3 support"
+    }
+  }
+}
