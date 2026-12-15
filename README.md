@@ -6,8 +6,8 @@
 
 # FFmpeg MSVC Prebuilt
 
-Prebuilt FFmpeg binaries for Windows, compiled with MSVC.
-Download, extract, and run — no environment setup required.
+Download, integrate, and customize FFmpeg for Windows with MSVC.
+[Download binaries](https://github.com/System233/ffmpeg-msvc-prebuilt/releases) · [CMake / vcpkg / Meson integration](https://system233.github.io/ffmpeg-msvc-prebuilt/)
 
 [![Build](https://img.shields.io/github/actions/workflow/status/System233/ffmpeg-msvc-prebuilt/build-release.yml?label=Build&logo=github)](https://github.com/System233/ffmpeg-msvc-prebuilt/actions/workflows/build-release.yml)
 [![Master](https://img.shields.io/github/actions/workflow/status/System233/ffmpeg-msvc-prebuilt/build-master.yml?label=Master&logo=github)](https://github.com/System233/ffmpeg-msvc-prebuilt/actions/workflows/build-master.yml)
@@ -24,7 +24,7 @@ Download, extract, and run — no environment setup required.
 
 **[https://system233.github.io/ffmpeg-msvc-prebuilt/](https://system233.github.io/ffmpeg-msvc-prebuilt/)**
 
-Search all releases by version, filter by architecture or license, and download directly — no CLI or GitHub account needed.
+Choose a version, architecture and license, then download a ZIP or copy the integration configuration for CMake, vcpkg or Meson.
 
 Alternatively, download directly from **[GitHub Releases](https://github.com/System233/ffmpeg-msvc-prebuilt/releases)**.
 
@@ -116,7 +116,7 @@ Extract Debug over the matching Binary. Older Develop archives are standalone.
 - Self-contained executables plus compliance metadata — no external FFmpeg
   DLLs needed at runtime
 
-See [Licenses and redistribution](https://system233.github.io/ffmpeg-msvc-prebuilt/licenses/) for applicable obligations and historical LGPL build issues.
+See [Licenses and redistribution](https://system233.github.io/ffmpeg-msvc-prebuilt/licenses/) for applicable license and redistribution obligations.
 
 ---
 

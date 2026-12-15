@@ -6,8 +6,8 @@
 
 # FFmpeg MSVC 预构建
 
-使用 MSVC 编译的 Windows FFmpeg 预构建二进制包。
-解压即用，无需配置环境。
+面向 MSVC 的 FFmpeg 预编译、开发集成与自定义构建。
+[下载二进制包](https://github.com/System233/ffmpeg-msvc-prebuilt/releases) · [CMake / vcpkg / Meson 集成](https://system233.github.io/ffmpeg-msvc-prebuilt/zh/)
 
 [![Build](https://img.shields.io/github/actions/workflow/status/System233/ffmpeg-msvc-prebuilt/build-release.yml?label=Build&logo=github)](https://github.com/System233/ffmpeg-msvc-prebuilt/actions/workflows/build-release.yml)
 [![Master](https://img.shields.io/github/actions/workflow/status/System233/ffmpeg-msvc-prebuilt/build-master.yml?label=Master&logo=github)](https://github.com/System233/ffmpeg-msvc-prebuilt/actions/workflows/build-master.yml)
@@ -24,7 +24,7 @@
 
 **[https://system233.github.io/ffmpeg-msvc-prebuilt/](https://system233.github.io/ffmpeg-msvc-prebuilt/)**
 
-按版本、架构、许可证搜索所有构建产物，一键下载。无需命令行，无需 GitHub 账号。
+选择版本、架构与许可证，直接下载 ZIP，或复制 CMake、vcpkg、Meson 集成配置。
 
 也可直接访问 **[GitHub Releases](https://github.com/System233/ffmpeg-msvc-prebuilt/releases)** 下载。
 
@@ -148,7 +148,7 @@ cmake --build build
 
 - 仓库脚本和配置：**MIT License**
 - FFmpeg 及其依赖：**GPL** / **LGPL**（按所选构建）
-- 历史 LGPL 构建的许可证问题及再分发要求见[许可证与再分发](https://system233.github.io/ffmpeg-msvc-prebuilt/zh/licenses/)。
+- 许可证及再分发要求见[许可证与再分发](https://system233.github.io/ffmpeg-msvc-prebuilt/zh/licenses/)。
 
 ---
 
