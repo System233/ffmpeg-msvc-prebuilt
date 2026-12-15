@@ -7,12 +7,15 @@ import { describe, it, expect } from "vitest";
 const workflow = readFileSync(".github/workflows/pages.yml", "utf8");
 
 describe("Pages release catalog workflow", () => {
-  it("validates data before building and uploads only the current site", () => {
+  it("deploys directly when the web branch changes", () => {
+    expect(workflow).toContain("branches: [web]");
+    expect(workflow).toContain("push:");
     expect(workflow).toContain("sparse-checkout: schema");
     expect(workflow).toContain("pnpm prepareData");
     expect(workflow).toContain("path: web/build/client");
+    expect(workflow).toContain("actions/deploy-pages@");
     expect(workflow).not.toMatch(
-      /catalogSchema|steps\.contract|\.vitepress\/dist|Build legacy/,
+      /repository_dispatch|workflow_call|\.github\/workflows\/.+@main/,
     );
   });
 });
