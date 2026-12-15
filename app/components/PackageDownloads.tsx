@@ -50,7 +50,7 @@ export function PackageDownloads({
       <VariantNotice note={variant.note} lang={lang} />
       {note && (
         <p className="package-note muted">
-          <PackageNoteText note={note} lang={lang} />
+          <PackageNoteText note={note} lang={lang} multiline />
         </p>
       )}
     </>

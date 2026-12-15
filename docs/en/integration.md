@@ -1,5 +1,21 @@
 # Integration
 
+## Automatic integration (recommended)
+
+Open the [home page](../), select a shared SDK, and choose CMake, vcpkg or Meson as the acquisition method. The Developer integration section on version and build detail pages also provides configuration for the exact build. Add the generated configuration to your existing project to obtain the selected prebuilt SDK automatically, with SHA256 verification of downloaded archives.
+
+- **CMake**: Use CMake 3.24 or later. Create the generated `cmake/FFmpegConfig.cmake` in your project root, add the `CMakeLists.txt` fragment to your existing project, and link your target to `FFmpeg::FFmpeg`. CMake obtains, verifies and loads the SDK during configuration. Match the target architecture to the selected SDK.
+- **vcpkg / Visual Studio**: For a new project, initialize the manifest and default registry baseline with `vcpkg new --application --single-file`. Merge the generated configuration into `vcpkg.json`, adding the FFmpeg registry, dependency and version override while preserving the existing default registry and baseline. For an existing manifest without a default registry baseline, run `vcpkg x-update-baseline --add-initial-baseline` before merging. If using a separate `vcpkg-configuration.json`, put the registry entry there instead of embedding it. Installing manifest dependencies automatically obtains and installs the selected SDK. Your project's target triplet determines the architecture.
+- **Meson**: Install CMake 3.24 or later. Create the generated `cmake/FFmpegConfig.cmake` in your project root, add the `meson.build` fragment to your existing project, and add `ffmpeg` to your target's `dependencies`. Meson uses CMake to obtain, verify and load the SDK during configuration. Match the target architecture to the selected SDK. Run with `meson devenv -C build`.
+
+The home page provides integration fragments, not complete application projects. The example build below shows how to consume the dependency. For automatic acquisition, use the generated configuration and dependency fragment instead of manually setting an SDK prefix.
+
+Generated integration configurations include FFmpeg's debug libraries and symbols by default. Clear the Debug option next to the affected file name to generate a configuration that obtains only Binary. The application's Debug build configuration alone does not request the add-on. Direct downloads still offer Binary and Debug separately. For customized or Nonfree builds, [build from source](../self-build/).
+
+## Manual integration
+
+The following instructions apply to projects that already have an extracted SDK.
+
 ## Prerequisites
 
 Download **Shared Binary** for the target application's architecture, [verify the ZIP](../guide/#verifying-downloads), and extract it, for example to `C:\Tools\ffmpeg`. The SDK root should contain `bin/`, `lib/`, `include/` and `share/ffmpeg/`. A complete static SDK is too large to distribute, so Static archives contain command-line tools only. For static linking, [build from source](../self-build/).

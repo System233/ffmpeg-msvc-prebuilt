@@ -156,7 +156,7 @@ test("full native matrix and historical Develop package", async ({ page }) => {
   await expect(page.locator(".matrix-actions .secondary")).toHaveCount(0);
   await expect(page.locator(".matrix-note > span:visible")).toHaveCount(1);
   await expect(page.locator(".matrix-note > span:visible")).toContainText(
-    "Debug adds debug libraries and PDBs to the matching Binary",
+    "Debug adds debug libraries and PDBs when extracted over the matching Binary",
   );
   await expect(page.locator(".license-note")).toHaveCount(0);
   await expect(
@@ -196,7 +196,7 @@ test("full native matrix and historical Develop package", async ({ page }) => {
     await expect(link).toHaveAttribute("href", /-develop(?:-|\.zip)/);
   }
   await expect(page.locator(".matrix-note > span:visible")).toHaveText(
-    "Binary includes executables, DLLs, headers and import libraries; Develop additionally includes debug libraries and PDBs",
+    "Binary provides tools and an SDK (DLLs, headers and import libraries) after extraction; Develop provides the full SDK, debug libraries and PDBs for development after extraction",
   );
 });
 
@@ -249,7 +249,7 @@ test("Binary and optional Debug share one row with clear default hierarchy", asy
       await expect(page.locator(".fixture-notice")).toHaveCount(0);
       await expect(page.locator(".package-note")).toHaveCount(1);
       await expect(page.locator(".package-note")).toContainText(
-        "Debug adds debug libraries and PDBs to the matching Binary",
+        "Debug adds debug libraries and PDBs when extracted over the matching Binary",
       );
       expect(
         await page.evaluate(() => document.documentElement.scrollWidth),
@@ -285,17 +285,17 @@ test("visible packages always have one concise localized note", async ({
   for (const lang of ["en", "zh"]) {
     const zh = lang === "zh";
     const nativeMatrix = zh
-      ? "二进制 包含可执行文件（共享库还包含 DLL、头文件及导入库）；调试库 包含调试库和 PDB，需解压至对应二进制目录"
-      : "Binary includes executables (Shared also includes DLLs, headers and import libraries); Debug adds debug libraries and PDBs to the matching Binary";
+      ? "二进制 解压后可使用命令行工具（共享库还提供 DLL、头文件及导入库供开发集成）；调试库 包含调试库和 PDB，解压至对应二进制包的目录即可使用"
+      : "Binary provides tools after extraction (Shared also includes DLLs, headers and import libraries); Debug adds debug libraries and PDBs when extracted over the matching Binary";
     const shared = zh
-      ? "二进制 包含可执行文件、DLL、头文件及导入库；调试库 包含调试库和 PDB，需解压至对应二进制目录"
-      : "Binary includes executables, DLLs, headers and import libraries; Debug adds debug libraries and PDBs to the matching Binary";
+      ? "二进制 解压后可使用命令行工具及包含 DLL、头文件和导入库的 SDK 调试库 包含调试库和 PDB，解压至对应二进制包的目录即可使用"
+      : "Binary provides tools and an SDK (DLLs, headers and import libraries) after extraction Debug adds debug libraries and PDBs when extracted over the matching Binary";
     const legacy = zh
-      ? "二进制 包含可执行文件、DLL、头文件及导入库；开发版 还额外包含调试库和 PDB"
-      : "Binary includes executables, DLLs, headers and import libraries; Develop additionally includes debug libraries and PDBs";
+      ? "二进制 解压后可使用命令行工具及包含 DLL、头文件和导入库的 SDK；开发版 包含完整 SDK、调试库和 PDB，解压后即可用于开发集成"
+      : "Binary provides tools and an SDK (DLLs, headers and import libraries) after extraction; Develop provides the full SDK, debug libraries and PDBs for development after extraction";
     const cli = zh
-      ? "二进制 包含独立可执行文件"
-      : "Binary includes standalone executables";
+      ? "二进制 解压后可直接使用独立命令行工具"
+      : "Binary provides standalone command-line tools after extraction";
     for (const width of [1440, 1024, 820, 390, 320]) {
       await page.setViewportSize({ width, height: 900 });
       await page.goto(
@@ -340,9 +340,14 @@ test("visible packages always have one concise localized note", async ({
     const items = page.locator(".package-note .package-note-item");
     await expect(items).toHaveCount(2);
     await expect(items.locator(".package-note-dot")).toHaveCount(0);
+    const bounds = await items.evaluateAll((nodes) =>
+      nodes.map((n) => n.getBoundingClientRect().toJSON()),
+    );
+    expect(bounds[1].top).toBeGreaterThanOrEqual(bounds[0].bottom);
+    expect(bounds[1].left).toBe(bounds[0].left);
     expect(
       await items.evaluateAll((nodes) =>
-        nodes.every((n) => getComputedStyle(n).display === "inline"),
+        nodes.every((n) => getComputedStyle(n).display === "block"),
       ),
     ).toBe(true);
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -365,7 +370,9 @@ test("LTS display and filter follow explicit catalog metadata", async ({
   page,
 }) => {
   await page.goto("./");
-  await expect(page.locator(".version-trigger .version-badge")).toHaveCount(0);
+  await expect(
+    page.locator(".version-trigger-wrap .version-badge"),
+  ).toHaveCount(0);
   await page.locator(".version-trigger").click();
   const popup = page.locator(".version-popup");
   await page.locator('.version-filter-tag[data-filter="lts"]').click();
@@ -374,7 +381,7 @@ test("LTS display and filter follow explicit catalog metadata", async ({
   await expect(rows.first()).toContainText("9.0.2");
   await expect(rows.first()).toContainText("LTS");
   await rows.first().click();
-  await expect(page.locator(".version-trigger .version-badge")).toHaveText(
+  await expect(page.locator(".version-trigger-wrap .version-badge")).toHaveText(
     "LTS",
   );
   await page.goto("./releases/");
@@ -422,10 +429,10 @@ test("major catalog keeps Latest and an independent LTS and exact historical tag
     "href",
     /ffmpeg-9\.1-261125R10\//,
   );
-  await expect(page.locator("#history .release-row")).toHaveCount(1);
-  await expect(page.locator("#builds .release-row")).toHaveCount(2);
+  await expect(page.locator("#history .release-row")).toHaveCount(3);
+  await expect(page.locator("section.history")).toHaveCount(1);
   await expect(
-    page.locator("#builds .release-row-target").first(),
+    page.locator("#history .release-row-target").first(),
   ).toHaveAttribute("href", /\/build\/ffmpeg-9\.1-261125R2\//);
   await expect(page.locator(".build-section > .variant-notice")).toHaveCount(0);
   await page

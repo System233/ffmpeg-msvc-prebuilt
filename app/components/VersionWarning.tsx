@@ -286,3 +286,34 @@ export function VersionWarning({
     <NoticeTrigger kind="warning" lang={lang} inOption={inOption} />
   ) : null;
 }
+
+export function VersionLabels({
+  lang,
+  lts = false,
+  latest = false,
+  snapshot = false,
+  inOption = false,
+}: {
+  lang: Language;
+  lts?: boolean;
+  latest?: boolean;
+  snapshot?: boolean;
+  inOption?: boolean;
+}) {
+  if (!lts && !latest && !snapshot) return null;
+  return (
+    <span className="version-labels">
+      {lts && <LtsBadge lang={lang} inOption={inOption} />}
+      {latest && (
+        <span className="version-latest">
+          {t(lang, "versionPicker.latest")}
+        </span>
+      )}
+      {snapshot && (
+        <span className="version-snapshot">
+          {t(lang, "versionPicker.snapshot")}
+        </span>
+      )}
+    </span>
+  );
+}

@@ -1,4 +1,6 @@
 import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import type { RegistryIndex } from "./integration";
 import type { Index, Shard, Entry, Summary } from "./catalog";
 import {
   compareVersions,
@@ -87,5 +89,14 @@ export function majorEntries(major: string) {
 }
 export function findBuild(tag: string) {
   return allEntries().find((e) => e.tag === tag || legacyId(e) === tag);
+}
+// Local development can preview the actual unpublished registry branch.
+// CI deployments continue to read the moving remote registry in the browser.
+export function localRegistry(): RegistryIndex | undefined {
+  if (process.env.CI) return undefined;
+  const result = spawnSync("git", ["show", "vcpkg-registry:releases.json"], {
+    encoding: "utf8",
+  });
+  if (result.status === 0) return JSON.parse(result.stdout) as RegistryIndex;
 }
 export { repo };

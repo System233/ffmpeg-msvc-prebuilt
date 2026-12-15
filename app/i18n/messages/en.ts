@@ -1,4 +1,23 @@
 const messages = {
+  "integration.registryPreview":
+    "Local registry preview; the referenced revisions require publishing the registry branch.",
+  "integration.title": "Developer integration",
+  "integration.documentation": "Integration guide",
+  "integration.architecture": "SDK architecture",
+  "integration.license": "SDK license",
+  "integration.method": "Build system",
+  "integration.acquisitionMethod": "Acquisition method",
+  "integration.directDownload": "Direct download",
+  "integration.debug": "Include FFmpeg debug libraries and symbols",
+  "integration.cmakeHelp":
+    "Use CMake 3.24 or later. Create `cmake/FFmpegConfig.cmake` in your project root, add the `CMakeLists.txt` fragment below to your existing project, and link your target to `FFmpeg::FFmpeg`. CMake automatically obtains, verifies and loads the selected FFmpeg SDK when configuring your project. Match the target architecture to your selected SDK and deploy matching DLLs for runtime use.",
+  "integration.mesonHelp":
+    "Install CMake 3.24 or later. Create `cmake/FFmpegConfig.cmake` in your project root, add the `meson.build` fragment below to your existing project, and add `ffmpeg` to your target’s `dependencies`. Meson uses CMake to obtain, verify and load the selected FFmpeg SDK during configuration. Match the target architecture to your selected SDK. Run your application with `meson devenv`.",
+  "integration.vcpkgHelp":
+    "For a new project, initialize the manifest with `vcpkg new --application --single-file`. Merge the configuration below into `vcpkg.json`, preserving the existing default registry and baseline. If using a separate `vcpkg-configuration.json`, merge the registry entry there instead. Manifest mode installs the selected prebuilt SDK version. The target triplet determines the architecture.",
+  "integration.registryLoading": "Loading registered versions…",
+  "integration.registryUnavailable":
+    "This build is not currently available in the vcpkg Registry. Use CMake, Meson or direct download.",
   "build.backToVersion": "Back to FFmpeg {version}",
   "build.backToYear": "Back to {year} snapshots",
   "common.architecture": "Architecture",
@@ -41,7 +60,7 @@ const messages = {
   "home.downloadFfmpeg": "Download FFmpeg",
   "home.getFfmpeg": "Get FFmpeg",
   "home.intro":
-    "Native FFmpeg builds for Windows, compiled with Microsoft Visual C++. Ready-to-use binaries and native SDKs.",
+    "Download, integrate and customize FFmpeg for Windows with Microsoft Visual C++.",
   "home.latestStable": "Latest stable",
   "home.license": "License",
   "home.linkage": "Linkage",
@@ -100,21 +119,24 @@ const messages = {
   "package.debugContents": "bin/*.pdb · debug/bin/ · debug/lib/",
   "package.debugDependency":
     "Requires matching Binary. Extract both archives into the same directory.",
-  "package.debugNote": "adds debug libraries and PDBs to the matching Binary",
+  "package.debugNote":
+    "adds debug libraries and PDBs when extracted over the matching Binary",
   "package.debugPurpose": "Optional debug libraries and symbols",
   "package.develop": "Develop",
-  "package.developNote": "additionally includes debug libraries and PDBs",
+  "package.developNote":
+    "provides the full SDK, debug libraries and PDBs for development after extraction",
   "package.legacySdkContents": "EXE · DLL · Headers · LIB · PDB · debug/",
   "package.legacySdkPurpose":
     "Complete package with debug libraries and symbols",
   "package.mixedBinaryNote":
-    "includes executables (Shared also includes DLLs, headers and import libraries)",
+    "provides tools after extraction (Shared also includes DLLs, headers and import libraries)",
   "package.releaseSdkContents":
     "EXE · DLL · Headers · LIB · CMake · pkg-config",
   "package.releaseSdkPurpose": "Runtime and complete Release SDK",
   "package.sharedBinaryNote":
-    "includes executables, DLLs, headers and import libraries",
-  "package.staticBinaryNote": "includes standalone executables",
+    "provides tools and an SDK (DLLs, headers and import libraries) after extraction",
+  "package.staticBinaryNote":
+    "provides standalone command-line tools after extraction",
   "package.staticCliContents": "EXE · Licenses · SBOM",
   "package.staticCliPurpose": "Standalone command-line tools",
   "releaseDetail.buildVariants": "Build variants",
@@ -153,14 +175,13 @@ const messages = {
   "ui.size": "Size",
   "variantNotice.viewDetails": "View details",
   "version.backToAllVersions": "Back to all versions",
-  "version.otherBuilds": "Other builds",
   "version.otherVersions": "Other versions",
   "versionPicker.buildDate": "Build date",
   "versionPicker.latest": "Latest",
   "versionPicker.noMatchingVersions": "No matching versions.",
   "versionPicker.searchVersionOrTag": "Search version or tag…",
   "versionPicker.searchVersions": "Search versions",
-  "versionPicker.snapshot": "Snapshot {version}",
+  "versionPicker.snapshot": "Snapshot",
   "versionPicker.stableVersions": "Stable versions",
   "versionPicker.version": "Version",
   "versionSearch.all": "All",

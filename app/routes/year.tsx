@@ -14,6 +14,7 @@ export function loader({ params }: LoaderFunctionArgs) {
       tag: e.tag,
       date: e.date,
       upstream: e.upstream,
+      channel: e.channel,
       warning: hasWarning(e),
     })),
   };

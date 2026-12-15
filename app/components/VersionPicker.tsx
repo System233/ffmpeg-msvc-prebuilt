@@ -1,4 +1,4 @@
-import { VersionWarning, LtsBadge } from "./VersionWarning";
+import { VersionWarning, VersionLabels } from "./VersionWarning";
 import { VersionSearch } from "./VersionSearch";
 import { OptionTooltip } from "./OptionTooltip";
 import { optionMeaning } from "../lib/option-copy";
@@ -35,13 +35,12 @@ export function VersionPicker({
     { channel: "master", label: t(lang, "nav.snapshots") },
   ] as const;
   const filtered = filterVersionOptions(options, filter, query);
-  const latestTag = defaultVersionOptions(options)[0]?.tag;
+  const latestTag = defaultVersionOptions(options).find(
+    (o) => o.channel === "release",
+  )?.tag;
   const currentTags = new Set(versionHeads(options).map((o) => o.tag));
   const display = (o: VersionOption) =>
-    (o.channel === "master"
-      ? t(lang, "versionPicker.snapshot", { version: o.upstream })
-      : "FFmpeg " + o.upstream) +
-    (!currentTags.has(o.tag) ? " · " + o.tag : "");
+    "FFmpeg " + o.upstream + (!currentTags.has(o.tag) ? " · " + o.tag : "");
   const tags = options.map((o) => o.tag);
   return (
     <div className="field version-picker">
@@ -75,21 +74,22 @@ export function VersionPicker({
               <span className="version-trigger-label">
                 {selected ? display(selected) : label}
               </span>
-              {selected && selected.lts && (
-                <span
-                  className="version-badge version-lts-space"
-                  aria-hidden="true"
-                >
-                  LTS
-                </span>
-              )}
-              {selected?.warning && (
-                <span className="version-warning-space" aria-hidden="true" />
-              )}
-              <ChevronDown size={16} aria-hidden="true" />
+              <span className="version-trigger-tail">
+                {selected?.warning && (
+                  <span className="version-warning-space" aria-hidden="true" />
+                )}
+                <ChevronDown size={16} aria-hidden="true" />
+              </span>
             </Combobox.Trigger>
           </OptionTooltip>
-          {selected?.lts && <LtsBadge lang={lang} />}
+          {selected && (
+            <VersionLabels
+              lang={lang}
+              lts={selected.lts}
+              latest={selected.tag === latestTag}
+              snapshot={selected.channel === "master"}
+            />
+          )}
           <VersionWarning warning={!!selected?.warning} lang={lang} />
         </div>
         <Combobox.Portal>
@@ -140,8 +140,17 @@ export function VersionPicker({
                             data-tag={o.tag}
                           >
                             <span className="version-option-main">
-                              <span className="version-option-title">
-                                {display(o)}
+                              <span className="version-option-heading">
+                                <span className="version-option-title">
+                                  {display(o)}
+                                </span>
+                                <VersionLabels
+                                  lang={lang}
+                                  lts={o.lts}
+                                  latest={o.tag === latestTag}
+                                  snapshot={o.channel === "master"}
+                                  inOption
+                                />
                               </span>
                               <time
                                 className="version-option-date"
@@ -151,17 +160,11 @@ export function VersionPicker({
                                 {o.date}
                               </time>
                             </span>
-                            {o.lts && <LtsBadge lang={lang} inOption />}
                             <VersionWarning
                               warning={o.warning}
                               lang={lang}
                               inOption
                             />
-                            {o.tag === latestTag && o.channel === "release" && (
-                              <span className="version-latest">
-                                {t(lang, "versionPicker.latest")}
-                              </span>
-                            )}
                             <Combobox.ItemIndicator className="version-check">
                               <Check size={16} aria-hidden="true" />
                             </Combobox.ItemIndicator>

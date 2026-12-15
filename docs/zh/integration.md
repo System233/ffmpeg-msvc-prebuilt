@@ -1,5 +1,21 @@
 # 开发集成
 
+## 自动集成（推荐）
+
+打开[首页](../)，选择共享库 SDK，再选择 CMake、vcpkg 或 Meson 获取方式。版本及构建详情页的「开发集成」区域也提供对应发行批次的配置。将生成的配置加入现有项目，即可自动获取指定批次的预编译 SDK，下载时校验 SHA256。
+
+- **CMake**：使用 CMake 3.24 或更高版本。在项目根目录创建生成的 `cmake/FFmpegConfig.cmake`，将 `CMakeLists.txt` 片段加入现有项目，并将应用目标链接到 `FFmpeg::FFmpeg`。配置项目时自动获取、校验并加载 SDK，目标架构须与所选 SDK 一致。
+- **vcpkg / Visual Studio**：新项目先执行 `vcpkg new --application --single-file` 初始化清单及默认注册表基线。将生成的配置合并至项目根目录的 `vcpkg.json`，添加 FFmpeg 注册表、依赖及版本覆盖，保留项目原有的默认 Registry 和 Baseline。已有清单未指定默认注册表基线时，可在合并前执行 `vcpkg x-update-baseline --add-initial-baseline`。若已有独立 `vcpkg-configuration.json`，则将注册表条目合并至该文件，不重复内嵌。使用清单模式安装依赖时自动获取并安装所选 SDK，目标架构由项目使用的 Triplet 决定。
+- **Meson**：安装 CMake 3.24 或更高版本。在项目根目录创建生成的 `cmake/FFmpegConfig.cmake`，将 `meson.build` 片段加入现有项目，并将 `ffmpeg` 加入应用目标的 `dependencies`。Meson 配置项目时通过 CMake 自动获取、校验并加载 SDK，目标架构须与所选 SDK 一致。通过 `meson devenv -C build` 运行。
+
+首页提供的是集成片段，而不是完整的应用工程。下文是示例构建，用于演示如何消费依赖。采用自动获取时，使用生成的配置和依赖片段，无需手动指定 SDK 路径。
+
+生成的集成配置默认包含 FFmpeg 调试库与符号。取消文件名旁的 Debug 选项即可生成仅获取二进制包的配置；应用使用 Debug 构建配置本身不会自动获取额外调试包。直接下载时仍可分别选择二进制包和调试包。裁剪组件或 Nonfree 请[自行构建](../self-build/)。
+
+## 手动集成
+
+以下说明适用于已经下载并解压 SDK 的项目。
+
 ## 前置条件
 
 下载与目标应用架构一致的 **共享库二进制**，按[使用指南](../guide/#下载完整性校验)校验后解压。例如 `C:\Tools\ffmpeg`，该目录应包含 `bin/`、`lib/`、`include/` 和 `share/ffmpeg/`。完整静态 SDK 体积过大，静态库构建仅分发命令行工具；静态链接开发请[自行构建](../self-build/)。

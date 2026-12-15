@@ -9,7 +9,7 @@ import { useHydrated } from "../lib/hydration";
 import { useEffect, useState } from "react";
 import { Link, useLoaderData, useParams, useSearchParams } from "react-router";
 import { ArrowDown, ArrowUpRight } from "lucide-react";
-import { latest } from "../domain/catalog.server";
+import { latest, repo, localRegistry } from "../domain/catalog.server";
 import {
   architectures,
   linkages,
@@ -18,16 +18,26 @@ import {
   parseVariant,
   toEntries,
   variantKey,
+  versionHeads,
   type Entry,
   type Shard,
 } from "../domain/catalog";
 import { localized } from "../i18n/routing";
 import { Segments } from "../components/ui";
+import {
+  PackageIntegration,
+  type IntegrationSelection,
+} from "../components/PackageIntegration";
 import { PackageDownloads } from "../components/PackageDownloads";
 import { language, linkageLabel, t } from "../i18n";
 import { optionMeaning } from "../lib/option-copy";
 export function loader({ params }: LoaderFunctionArgs) {
-  return { ...latest(), faq: loadFAQ(language(params.lang)) };
+  return {
+    ...latest(),
+    repository: repo,
+    previewRegistry: localRegistry(),
+    faq: loadFAQ(language(params.lang)),
+  };
 }
 export function shouldRevalidate({
   currentParams,
@@ -51,7 +61,8 @@ export const meta = ({
   },
 ];
 export default function Home() {
-  const { options, search, initial, faq } = useLoaderData<typeof loader>(),
+  const { options, search, initial, faq, repository, previewRegistry } =
+      useLoaderData<typeof loader>(),
     lang = language(useParams().lang);
   const [urlParams, setParams] = useSearchParams();
   const hydrated = useHydrated();
@@ -82,6 +93,10 @@ export default function Home() {
   const [cache, setCache] = useState<Record<string, Entry>>(() =>
     initial ? { [initial.tag]: initial } : {},
   );
+  const [integration, setIntegration] = useState<IntegrationSelection>({
+    mode: "download",
+    debug: true,
+  });
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
   const entry = cache[tag];
@@ -227,18 +242,34 @@ export default function Home() {
                 </div>
               ) : variant && entry ? (
                 <>
-                  <PackageDownloads
+                  <PackageIntegration
+                    entry={entry}
                     variant={variant}
+                    arch={selection.arch}
                     linkage={selection.linkage}
+                    license={selection.license}
                     lang={lang}
-                    label={
-                      selection.arch.toUpperCase() +
-                      " · " +
-                      linkageLabel(lang, selection.linkage, true) +
-                      " · " +
-                      selection.license.toUpperCase()
+                    repository={repository}
+                    previewRegistry={previewRegistry}
+                    selection={integration}
+                    onChange={(update) =>
+                      setIntegration((current) => ({ ...current, ...update }))
                     }
-                    date={entry.date}
+                    directDownload={
+                      <PackageDownloads
+                        variant={variant}
+                        linkage={selection.linkage}
+                        lang={lang}
+                        date={entry.date}
+                        label={
+                          selection.arch.toUpperCase() +
+                          " · " +
+                          linkageLabel(lang, selection.linkage, true) +
+                          " · " +
+                          selection.license.toUpperCase()
+                        }
+                      />
+                    }
                   />
                   <div className="quick-info">
                     <span className="muted">
@@ -263,7 +294,15 @@ export default function Home() {
               )}
             </div>
             <div className="quick-bottom">
-              <Link to={localized(lang, "/build/" + tag + "/")}>
+              <Link
+                to={localized(
+                  lang,
+                  option.channel === "release" &&
+                    versionHeads(search).some((head) => head.tag === tag)
+                    ? "/releases/" + option.upstream + "/"
+                    : "/build/" + tag + "/",
+                )}
+              >
                 {t(lang, "home.viewAllVariants")} →
               </Link>
               <Link to={localized(lang, "/guide/")}>

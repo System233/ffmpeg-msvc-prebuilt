@@ -1,4 +1,10 @@
-import { VersionWarning, LtsBadge } from "./VersionWarning";
+import { useState } from "react";
+import {
+  PackageIntegration,
+  type IntegrationSelection,
+} from "./PackageIntegration";
+import { integrationVariants, type RegistryIndex } from "../domain/integration";
+import { VersionWarning, VersionLabels } from "./VersionWarning";
 import { VariantNotice } from "./VariantNotice";
 import { PackageNoteText } from "./PackageNoteText";
 import { describeAssets } from "../domain/assets";
@@ -22,10 +28,12 @@ export function ReleaseDetail({
   entry,
   repo,
   lang,
+  previewRegistry,
 }: {
   entry: Entry;
   repo: string;
   lang: Language;
+  previewRegistry?: RegistryIndex;
 }) {
   const keys = Object.keys(entry.variants);
   const note = packageNotes(
@@ -58,6 +66,17 @@ export function ReleaseDetail({
       .flatMap(([k, v]) => describeAssets(v, parseVariant(k).linkage)),
     lang,
   );
+  const sdkVariants = integrationVariants(entry);
+  const [sdkArch, setSdkArch] = useState("x64");
+  const [sdkLicense, setSdkLicense] = useState("lgpl");
+  const [integration, setIntegration] = useState<IntegrationSelection>({
+    mode: "cmake",
+    debug: true,
+  });
+  const sdk =
+    sdkVariants.find((v) => v.arch === sdkArch && v.license === sdkLicense) ??
+    sdkVariants.find((v) => v.arch === sdkArch) ??
+    sdkVariants[0];
   function chooseArch(next: string) {
     const p = new URLSearchParams(params);
     p.set("arch", next);
@@ -99,119 +118,175 @@ export function ReleaseDetail({
       </span>
     );
   return (
-    <section className="build-section">
-      <div className="section-head">
-        <div>
-          <h2>{t(lang, "releaseDetail.buildVariants")}</h2>
-          <p className="muted">
-            {countLabel(lang, "common.variantCount", keys.length)}
-          </p>
-        </div>
-        <a
-          className="subtle-link"
-          href={repo + "/releases/tag/" + encodeURIComponent(entry.tag)}
-        >
-          GitHub Release ↗
-        </a>
-      </div>
-      <VariantNotice
-        note={Object.values(entry.variants).find((v) => v.note)?.note}
-        lang={lang}
-      />
-      <div className="mobile-architecture">
-        <Segments
-          label={t(lang, "common.architecture")}
-          value={arch}
-          options={rows.map((a) => ({
-            value: a,
-            label: a.toUpperCase(),
-            tooltip: optionMeaning(lang, a),
-          }))}
-          onChange={chooseArch}
-        />
-      </div>
-      <div
-        className="build-matrix"
-        style={
-          {
-            "--matrix-columns": groups.reduce(
-              (n, g) => n + g.licenses.length,
-              0,
-            ),
-          } as React.CSSProperties
-        }
-      >
-        {rows.map((a, i) => (
-          <section
-            className={"matrix-row" + (a === arch ? " is-selected" : "")}
-            key={a}
-            aria-label={a.toUpperCase()}
+    <>
+      <section className="build-section">
+        <div className="section-head">
+          <div>
+            <h2>{t(lang, "releaseDetail.buildVariants")}</h2>
+            <p className="muted">
+              {countLabel(lang, "common.variantCount", keys.length)}
+            </p>
+          </div>
+          <a
+            className="subtle-link"
+            href={repo + "/releases/tag/" + encodeURIComponent(entry.tag)}
           >
-            <h3 className="matrix-arch">{a.toUpperCase()}</h3>
-            {groups.map((g) => (
-              <div
-                key={g.linkage}
-                className="matrix-group"
-                style={
-                  {
-                    "--group-columns": g.licenses.length,
-                  } as React.CSSProperties
-                }
-              >
-                <h4
-                  className={"matrix-group-title" + (i === 0 ? " first" : "")}
-                >
-                  {linkageLabel(lang, g.linkage)}
-                </h4>
-                <div className="matrix-group-grid">
-                  {g.licenses.map((l) => (
-                    <div key={l} className="matrix-slot">
-                      <h5
-                        className={"matrix-license" + (i === 0 ? " first" : "")}
-                      >
-                        {l.toUpperCase()}
-                      </h5>
-                      {renderCell(
-                        entry.variants[variantKey(a, g.linkage, l)],
-                        a.toUpperCase() +
-                          " · " +
-                          linkageLabel(lang, g.linkage, true) +
-                          " · " +
-                          l.toUpperCase(),
-                        g.linkage,
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </section>
-        ))}
-      </div>
-      <noscript>
-        <style>
-          {
-            ".matrix-row{display:grid!important}.mobile-architecture{display:none!important}.matrix-note-all{display:inline!important}.matrix-note-current{display:none!important}"
+            GitHub Release ↗
+          </a>
+        </div>
+        <VariantNotice
+          note={Object.values(entry.variants).find((v) => v.note)?.note}
+          lang={lang}
+        />
+        <div className="mobile-architecture">
+          <Segments
+            label={t(lang, "common.architecture")}
+            value={arch}
+            options={rows.map((a) => ({
+              value: a,
+              label: a.toUpperCase(),
+              tooltip: optionMeaning(lang, a),
+            }))}
+            onChange={chooseArch}
+          />
+        </div>
+        <div
+          className="build-matrix"
+          style={
+            {
+              "--matrix-columns": groups.reduce(
+                (n, g) => n + g.licenses.length,
+                0,
+              ),
+            } as React.CSSProperties
           }
-        </style>
-      </noscript>
-      {note && (
-        <p className="matrix-note muted">
-          <span className="matrix-note-all">
-            <PackageNoteText note={note} lang={lang} />
-          </span>
-          <span className="matrix-note-current">
-            <PackageNoteText note={mobileNote} lang={lang} />
-          </span>
-        </p>
+        >
+          {rows.map((a, i) => (
+            <section
+              className={"matrix-row" + (a === arch ? " is-selected" : "")}
+              key={a}
+              aria-label={a.toUpperCase()}
+            >
+              <h3 className="matrix-arch">{a.toUpperCase()}</h3>
+              {groups.map((g) => (
+                <div
+                  key={g.linkage}
+                  className="matrix-group"
+                  style={
+                    {
+                      "--group-columns": g.licenses.length,
+                    } as React.CSSProperties
+                  }
+                >
+                  <h4
+                    className={"matrix-group-title" + (i === 0 ? " first" : "")}
+                  >
+                    {linkageLabel(lang, g.linkage)}
+                  </h4>
+                  <div className="matrix-group-grid">
+                    {g.licenses.map((l) => (
+                      <div key={l} className="matrix-slot">
+                        <h5
+                          className={
+                            "matrix-license" + (i === 0 ? " first" : "")
+                          }
+                        >
+                          {l.toUpperCase()}
+                        </h5>
+                        {renderCell(
+                          entry.variants[variantKey(a, g.linkage, l)],
+                          a.toUpperCase() +
+                            " · " +
+                            linkageLabel(lang, g.linkage, true) +
+                            " · " +
+                            l.toUpperCase(),
+                          g.linkage,
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </section>
+          ))}
+        </div>
+        <noscript>
+          <style>
+            {
+              ".matrix-row{display:grid!important}.mobile-architecture{display:none!important}.matrix-note-all{display:inline!important}.matrix-note-current{display:none!important}"
+            }
+          </style>
+        </noscript>
+        {note && (
+          <p className="matrix-note muted">
+            <span className="matrix-note-all">
+              <PackageNoteText note={note} lang={lang} />
+            </span>
+            <span className="matrix-note-current">
+              <PackageNoteText note={mobileNote} lang={lang} />
+            </span>
+          </p>
+        )}
+      </section>
+      {sdk && (
+        <PackageIntegration
+          entry={entry}
+          variant={sdk.variant}
+          arch={sdk.arch}
+          license={sdk.license}
+          repository={repo}
+          lang={lang}
+          previewRegistry={previewRegistry}
+          selection={integration}
+          onChange={(update) =>
+            setIntegration((current) => ({ ...current, ...update }))
+          }
+        >
+          <div className="integration-variant-options">
+            <Segments
+              label={t(lang, "integration.architecture")}
+              value={sdk.arch}
+              options={architectures
+                .filter((a) => sdkVariants.some((v) => v.arch === a))
+                .map((a) => ({
+                  value: a,
+                  label: a.toUpperCase(),
+                  tooltip: optionMeaning(lang, a),
+                }))}
+              onChange={(a) => {
+                setSdkArch(a);
+                setSdkLicense(
+                  sdkVariants.find(
+                    (v) => v.arch === a && v.license === sdk.license,
+                  )?.license ?? sdkVariants.find((v) => v.arch === a)!.license,
+                );
+              }}
+            />
+            <Segments
+              label={t(lang, "integration.license")}
+              value={sdk.license}
+              options={licenses
+                .filter((l) =>
+                  sdkVariants.some(
+                    (v) => v.arch === sdk.arch && v.license === l,
+                  ),
+                )
+                .map((l) => ({
+                  value: l,
+                  label: l.toUpperCase(),
+                  tooltip: optionMeaning(lang, l),
+                }))}
+              onChange={setSdkLicense}
+            />
+          </div>
+        </PackageIntegration>
       )}
-    </section>
+    </>
   );
 }
 export function EntryLinks({
   entries,
   lang,
-  kind = "build",
 }: {
   entries: {
     tag: string;
@@ -219,9 +294,11 @@ export function EntryLinks({
     upstream: string;
     warning?: boolean;
     lts?: boolean;
+    latest?: boolean;
+    channel?: Entry["channel"];
+    kind?: "version" | "build";
   }[];
   lang: Language;
-  kind?: "version" | "build";
 }) {
   return (
     <div className="release-list">
@@ -232,21 +309,50 @@ export function EntryLinks({
               className="release-row-target"
               to={localized(
                 lang,
-                kind === "version"
+                e.kind === "version"
                   ? "/releases/" + e.upstream + "/"
                   : "/build/" + e.tag + "/",
               )}
             >
               <strong>{e.upstream}</strong>
             </Link>
-            {e.lts && <LtsBadge lang={lang} />}
+            <VersionLabels
+              lang={lang}
+              lts={e.lts}
+              latest={e.latest}
+              snapshot={e.channel === "master"}
+            />
             <VersionWarning warning={!!e.warning} lang={lang} />
             <span className="muted mono">{e.tag}</span>
           </div>
           <time>{e.date}</time>
-          <span aria-hidden>{kind === "version" ? "→" : "↗"}</span>
+          <span aria-hidden>{e.kind === "version" ? "→" : "↗"}</span>
         </div>
       ))}
     </div>
+  );
+}
+
+export function SectionJump({
+  id,
+  children,
+}: {
+  id: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <a
+      href={"#" + id}
+      onClick={(e) => {
+        if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey)
+          return;
+        const section = document.getElementById(id);
+        if (!section) return;
+        e.preventDefault();
+        section.scrollIntoView({ block: "start" });
+      }}
+    >
+      {children} ↓
+    </a>
   );
 }

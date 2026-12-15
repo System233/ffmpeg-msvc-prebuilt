@@ -334,7 +334,9 @@ test("searchable version picker filters LTS and snapshots without changing selec
   await trigger.click();
   await page.locator('.version-filter-tag[data-filter="snapshot"]').click();
   await rows.first().click();
-  await expect(trigger).toContainText("Snapshot");
+  await expect(
+    page.locator(".version-trigger-wrap .version-snapshot"),
+  ).toHaveText("Snapshot");
   await expect(page).toHaveURL(/version=ffmpeg-/);
   await trigger.click();
   await search.press("Escape");
@@ -708,8 +710,12 @@ test("self-build documentation is available in both languages with styled links"
     await expect(page.locator(".prose")).toContainText(
       'python scripts/vcpkg.py 8.1.3 install "ffmpeg[all-gpl]"',
     );
-    await expect(page.locator(".prose")).toContainText("ffmpeg[all-gpl,static]");
-    await expect(page.locator(".prose")).toContainText("_work/installed/8.1.3/x64-windows/");
+    await expect(page.locator(".prose")).toContainText(
+      "ffmpeg[all-gpl,static]",
+    );
+    await expect(page.locator(".prose")).toContainText(
+      "_work/installed/8.1.3/x64-windows/",
+    );
     await expect(page.locator(".prose pre code.hljs").first()).toBeVisible();
     await expect(page.locator(".doc-nav a.active")).toHaveText(
       lang === "zh" ? "自行构建" : "Build from source",
@@ -750,7 +756,7 @@ test("detail back buttons follow browser history, not parent routes", async ({
   await page.goto("./?arch=arm64#download");
   const home = page.url();
   await page.getByRole("link", { name: "View all variants" }).click();
-  await expect(page).toHaveURL(/\/build\//);
+  await expect(page).toHaveURL(/\/releases\/[^/]+\//);
   const build = page.url();
   await page.getByRole("button", { name: "Back", exact: true }).click();
   await expect(page).toHaveURL(home);
@@ -857,12 +863,10 @@ test("older browsers use parent links when in-app history cannot be proven", asy
   await expect(page).toHaveURL(home);
   await page.goForward();
   await expect(back).toHaveText("Back");
-  const href = page.url();
-  const selected = entries.find((e) => href.endsWith("/build/" + e.tag + "/"))!;
   await page.reload();
-  await expect(back).toHaveText("Back to FFmpeg " + selected.upstream);
+  await expect(back).toHaveText("Back to all versions");
   await back.click();
-  await expect(page).toHaveURL(baseURL + "releases/" + selected.upstream + "/");
+  await expect(page).toHaveURL(baseURL + "releases/");
 });
 
 test("localized parent labels and links work without JavaScript", async ({
@@ -1152,7 +1156,7 @@ test("warning icons display one local explanation without changing selection", a
       else await expect(currentNotice).toHaveCount(0);
       await expect(page.locator(".page-head .version-warning")).toHaveCount(0);
       const warningHistory = page
-        .locator("#builds .release-row")
+        .locator("#history .release-row")
         .filter({ hasText: old.tag })
         .locator(".version-warning");
       if (old.tag !== latestForOldVersion?.tag) {
@@ -1278,9 +1282,9 @@ test("configured LTS families are labeled and filterable on real catalog", async
     );
   }
   await page.goto("./zh/");
-  await expect(
-    page.locator(".version-trigger-wrap > .version-badge"),
-  ).toHaveText("LTS");
+  await expect(page.locator(".version-trigger-wrap .version-badge")).toHaveText(
+    "LTS",
+  );
   await page.locator(".version-trigger").click();
   const popup = page.locator(".version-popup");
   await popup.locator('[data-filter="lts"]').click();
@@ -1306,7 +1310,9 @@ test("configured LTS families are labeled and filterable on real catalog", async
     await expect(row.locator(".version-badge")).toHaveText("LTS");
   }
   await page.goto("./zh/releases/4.4.8/");
-  await expect(page.locator(".meta-line .version-badge")).toHaveText("LTS");
+  await expect(page.locator(".version-heading .version-badge")).toHaveText(
+    "LTS",
+  );
 });
 
 test("major entries lead directly to concrete version pages with related version links", async ({
@@ -1330,16 +1336,47 @@ test("major entries lead directly to concrete version pages with related version
       page.locator(".major-version-choices,.page-head .version-warning"),
     ).toHaveCount(0);
     const related = page.locator("#history .release-row");
-    await expect(related).toHaveCount(3);
-    await expect(related.locator(".version-warning")).toHaveCount(3);
-    await expect(
-      related.locator(".release-row-target").first(),
-    ).toHaveAttribute(
+    const previousBuilds = entries.filter(
+      (e) =>
+        e.channel === "release" && e.upstream === "9.1" && e.tag !== stable.tag,
+    );
+    const otherVersions = [
+      ...new Set(
+        entries
+          .filter(
+            (e) =>
+              e.channel === "release" &&
+              e.upstream.startsWith("9.") &&
+              e.upstream !== "9.1",
+          )
+          .map((e) => e.upstream),
+      ),
+    ];
+    await expect(related).toHaveCount(
+      previousBuilds.length + otherVersions.length,
+    );
+    await expect(page.locator("section.history")).toHaveCount(1);
+    await expect(page.locator(".meta-line a[href='#builds']")).toHaveCount(0);
+    for (const build of previousBuilds) {
+      await expect(
+        related.filter({ hasText: build.tag }).locator(".release-row-target"),
+      ).toHaveAttribute(
+        "href",
+        new URL(
+          (lang === "zh" ? "zh/" : "") + "build/" + build.tag + "/",
+          baseURL,
+        ).pathname,
+      );
+    }
+    const next = related
+      .locator(".release-row-target")
+      .filter({ hasText: "9.0.2" });
+    await expect(next).toHaveAttribute(
       "href",
       new URL((lang === "zh" ? "zh/" : "") + "releases/9.0.2/", baseURL)
         .pathname,
     );
-    await related.first().click();
+    await next.click();
     await expect(page).toHaveURL(
       baseURL + (lang === "zh" ? "zh/" : "") + "releases/9.0.2/",
     );
@@ -1381,8 +1418,35 @@ test("version badges share adaptive positioning and do not change selection", as
       await page.setViewportSize({ width, height: 640 });
       await page.goto("./" + (lang === "zh" ? "zh/" : "") + "");
       const url = page.url();
-      const badge = page.locator(".version-trigger-wrap > .version-badge");
+      const badge = page.locator(".version-trigger-wrap .version-badge");
       const tip = page.locator(".version-lts-popover");
+      const label = await page.locator(".version-trigger-label").boundingBox();
+      const badgeBox = await badge.boundingBox();
+      expect(badgeBox!.x - (label!.x + label!.width)).toBeGreaterThanOrEqual(0);
+      expect(badgeBox!.x - (label!.x + label!.width)).toBeLessThanOrEqual(5);
+      const wrapper = page.locator(".version-trigger-wrap");
+      await expect(wrapper).toHaveCSS("border-top-width", "1px");
+      await expect(wrapper).toHaveCSS("border-radius", "8px");
+      await expect(badge).toHaveCSS("border-top-width", "0px");
+      for (const theme of ["light", "dark"] as const) {
+        await page.emulateMedia({ colorScheme: theme });
+        const styles = await wrapper.evaluate((node) => {
+          const style = getComputedStyle(node);
+          const segment = getComputedStyle(
+            document.querySelector(".quick-filters .segments")!,
+          );
+          return {
+            background: style.backgroundColor,
+            segmentBackground: segment.backgroundColor,
+          };
+        });
+        expect(styles.background).toBe(styles.segmentBackground);
+        const boundary = await wrapper.boundingBox();
+        const trigger = await wrapper.locator(".version-trigger").boundingBox();
+        expect(trigger!.x).toBeCloseTo(boundary!.x + 1, 0);
+        expect(trigger!.width).toBeCloseTo(boundary!.width - 2, 0);
+      }
+      await page.emulateMedia({ colorScheme: "light" });
       await badge.hover();
       await expect(tip).toBeVisible();
       await expect(tip).toContainText(
@@ -1404,6 +1468,42 @@ test("version badges share adaptive positioning and do not change selection", as
       const optionBadge = popup
         .locator(".version-option .version-badge")
         .first();
+      const latestBadge = popup.locator(".version-latest");
+      await expect(
+        page.locator(".version-trigger-wrap .version-latest"),
+      ).toBeVisible();
+      await expect(popup.locator(".version-snapshot")).toHaveCount(1);
+      await expect(
+        popup.locator(".version-option-heading .version-latest"),
+      ).toHaveCount(1);
+      await expect(
+        popup.locator(".version-option-heading .version-snapshot"),
+      ).toHaveCount(1);
+      for (const theme of ["light", "dark"] as const) {
+        await page.emulateMedia({ colorScheme: theme });
+        const ltsColor = await optionBadge.evaluate(
+          (node) => getComputedStyle(node).color,
+        );
+        const latestColor = await latestBadge.evaluate(
+          (node) => getComputedStyle(node).color,
+        );
+        expect(ltsColor).toBe(
+          theme === "light" ? "rgb(29, 78, 216)" : "rgb(147, 197, 253)",
+        );
+        expect(latestColor).toBe(
+          theme === "light" ? "rgb(22, 101, 52)" : "rgb(134, 239, 172)",
+        );
+        await expect(badge).toHaveCSS("color", ltsColor);
+      }
+      await page.emulateMedia({ colorScheme: "light" });
+      const optionTitle = await optionBadge
+        .locator("../..")
+        .locator(".version-option-title")
+        .boundingBox();
+      const optionBadgeBox = await optionBadge.boundingBox();
+      expect(
+        optionBadgeBox!.x - (optionTitle!.x + optionTitle!.width),
+      ).toBeLessThanOrEqual(5);
       await optionBadge.click();
       await expect(tip).toBeVisible();
       await expect(popup).toBeVisible();

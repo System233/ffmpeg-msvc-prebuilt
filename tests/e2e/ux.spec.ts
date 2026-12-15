@@ -39,7 +39,7 @@ test("mobile architecture selection and URL restoration", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(detail);
   await page
-    .getByRole("group", { name: "Architecture" })
+    .getByRole("group", { name: "Architecture", exact: true })
     .getByRole("button", { name: "ARM64", exact: true })
     .click();
   await expect(page).toHaveURL(/arch=arm64/);
@@ -58,7 +58,7 @@ test("home config is shareable and language switch preserves it", async ({
 }) => {
   await page.goto("./");
   await page
-    .getByRole("group", { name: "Architecture" })
+    .getByRole("group", { name: "Architecture", exact: true })
     .getByRole("button", { name: "ARM64", exact: true })
     .click();
   if (process.env.CATALOG_FIXTURE === "1") {

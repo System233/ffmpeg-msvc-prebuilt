@@ -2,7 +2,7 @@ import { VersionSearch } from "../components/VersionSearch";
 import { useHydrated } from "../lib/hydration";
 import { useLoaderData, useParams, Link, useSearchParams } from "react-router";
 import { ChevronRight } from "lucide-react";
-import { VersionWarning, LtsBadge } from "../components/VersionWarning";
+import { VersionWarning, VersionLabels } from "../components/VersionWarning";
 import { searchOptions } from "../domain/catalog.server";
 import {
   localized,
@@ -101,12 +101,11 @@ export default function Releases() {
                     {rows.map((v) => (
                       <span key={v.tag} className="release-series-item">
                         {v.upstream}
-                        {v.tag === latestTag && (
-                          <span className="latest-label">
-                            {t(lang, "versionPicker.latest")}
-                          </span>
-                        )}
-                        {v.lts && <LtsBadge lang={lang} />}
+                        <VersionLabels
+                          lang={lang}
+                          lts={v.lts}
+                          latest={v.tag === latestTag}
+                        />
                       </span>
                     ))}
                   </span>
@@ -144,15 +143,14 @@ export default function Releases() {
                       >
                         <strong>FFmpeg {v.upstream}</strong>
                       </Link>
-                      {v.tag === latestTag && (
-                        <span className="latest-label">
-                          {t(lang, "versionPicker.latest")}
-                        </span>
-                      )}
+                      <VersionLabels
+                        lang={lang}
+                        lts={v.lts}
+                        latest={v.tag === latestTag}
+                      />
                       {!headTags.has(v.tag) && (
                         <span className="muted mono">{v.tag}</span>
                       )}
-                      {v.lts && <LtsBadge lang={lang} />}
                       <VersionWarning warning={v.warning} lang={lang} />
                     </div>
                     <span className="release-count">
