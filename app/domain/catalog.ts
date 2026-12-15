@@ -5,6 +5,7 @@ export type Shard = CatalogShard;
 export type Release = Shard["releases"][number];
 export type Variant = Release["variants"][string];
 export type Asset = Variant["binary"];
+export type Notice = NonNullable<Variant["note"]>;
 export type Entry = Release & {
   upstream: string;
   channel: "release" | "master";
@@ -14,7 +15,7 @@ export type Summary = Pick<
   Entry,
   "tag" | "date" | "upstream" | "channel" | "lts"
 > & {
-  warning: boolean;
+  warning: Notice[];
   variants: { key: string; develop: boolean; debug: boolean }[];
 };
 export const architectures = ["x64", "arm64", "x86", "arm"] as const;
@@ -108,7 +109,7 @@ export function selectVariant(
 export type VersionOption = {
   tag: string;
   date: string;
-  warning: boolean;
+  warning: Notice[];
   upstream: string;
   channel: Entry["channel"];
   lts: boolean;
@@ -123,8 +124,20 @@ export function majorVersion(version: string) {
 export function releaseSeries(version: string) {
   return version.split(".").slice(0, 2).join(".");
 }
-export function hasWarning(entry: Pick<Entry, "variants">) {
-  return Object.values(entry.variants).some((v) => !!v.note);
+export function notices(note?: string): Notice[] {
+  return [
+    ...new Set(
+      note
+        ?.split(",")
+        .map((code) => code.trim())
+        .filter(Boolean),
+    ),
+  ];
+}
+export function buildNotices(entry: Pick<Entry, "variants">): Notice[] {
+  return [
+    ...new Set(Object.values(entry.variants).flatMap((v) => notices(v.note))),
+  ].sort();
 }
 export function compareOptions(a: VersionOption, b: VersionOption) {
   if (a.channel !== b.channel) return a.channel === "release" ? -1 : 1;

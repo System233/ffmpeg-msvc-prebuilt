@@ -1,7 +1,7 @@
 import { VariantNotice } from "./VariantNotice";
 import { PackageNoteText } from "./PackageNoteText";
 import { describeAssets } from "../domain/assets";
-import type { Variant } from "../domain/catalog";
+import { notices, type Variant } from "../domain/catalog";
 import { type Language } from "../i18n";
 import { AssetLink, AssetInspector } from "./ui";
 import { assetLabel, packageNotes } from "../lib/asset-copy";
@@ -47,7 +47,7 @@ export function PackageDownloads({
           date={date}
         />
       </div>
-      <VariantNotice note={variant.note} lang={lang} />
+      <VariantNotice note={notices(variant.note)} lang={lang} />
       {note && (
         <p className="package-note muted">
           <PackageNoteText note={note} lang={lang} multiline />

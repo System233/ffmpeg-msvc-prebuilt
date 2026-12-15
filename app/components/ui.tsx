@@ -4,7 +4,7 @@ import { Check, Download, Copy, Info, X } from "lucide-react";
 import { useEffect, useRef, useState, useId } from "react";
 import type { ReactNode } from "react";
 import type { Asset, Variant } from "../domain/catalog";
-import { formatSize } from "../domain/catalog";
+import { formatSize, notices } from "../domain/catalog";
 import { t, type Language } from "../i18n";
 import { describeAssets, type AssetKind } from "../domain/assets";
 import {
@@ -251,7 +251,7 @@ export function AssetInspector({
               </a>
             )}
           </div>
-          <VariantNotice note={variant.note} lang={lang} />
+          <VariantNotice note={notices(variant.note)} lang={lang} />
           <div className="info-body">
             {value(t(lang, "ui.filename"), asset.file, true)}
             {value(t(lang, "ui.size"), formatSize(asset.size))}

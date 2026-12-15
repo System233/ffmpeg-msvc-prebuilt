@@ -1,6 +1,11 @@
 import { test, expect } from "@playwright/test";
 import { allEntries, searchOptions } from "../../app/domain/catalog.server";
-import { legacyId, defaultVersionOptions } from "../../app/domain/catalog";
+import {
+  legacyId,
+  defaultVersionOptions,
+  buildNotices,
+  notices,
+} from "../../app/domain/catalog";
 const entries = allEntries();
 const stable = entries.find((e) => e.channel === "release")!;
 const legacy = entries.find((e) => e.channel === "release" && legacyId(e));
@@ -363,15 +368,17 @@ test("Chinese navigation, FAQ and package copy", async ({ page }) => {
   await page.goto("./zh/releases/");
   await page.locator('.version-filter-tag[data-filter="lts"]').click();
   await expect(page).toHaveURL(/lts=1/);
-  expect(
-    await page
-      .locator(".release-row")
-      .evaluateAll(
-        (nodes) =>
-          nodes.length > 0 &&
-          nodes.every((n) => n.querySelector(".version-badge")),
-      ),
-  ).toBe(true);
+  await expect
+    .poll(() =>
+      page
+        .locator(".release-row")
+        .evaluateAll(
+          (nodes) =>
+            nodes.length > 0 &&
+            nodes.every((n) => n.querySelector(".version-badge")),
+        ),
+    )
+    .toBe(true);
 });
 
 test("inline filter tags and stable search geometry", async ({ page }) => {
@@ -913,8 +920,11 @@ test("historical LGPL notice is scoped to the selected variant and links to loca
   const old = entries.find(
     (entry) =>
       entry.channel === "release" &&
-      Object.values(entry.variants).some(
-        (v) => v.note === "legacy-lgpl-licensing",
+      Object.values(entry.variants).some((v) =>
+        notices(v.note).includes("legacy-lgpl-licensing"),
+      ) &&
+      Object.values(entry.variants).every(
+        (v) => !notices(v.note).includes("ci-rebuild-20261128"),
       ),
   )!;
   expect(old).toBeDefined();
@@ -979,6 +989,7 @@ test("historical LGPL notice is scoped to the selected variant and links to loca
     );
     await expect(page.locator(".prose h2")).toHaveText([
       "2026-12-11",
+      "2026-11-28",
       "2026-11-27",
       "2026-11-26",
       "2026-11-25",
@@ -1042,18 +1053,83 @@ test("historical LGPL notice is scoped to the selected variant and links to loca
   }
 });
 
+test("historical rebuild notices match the published variant metadata", async ({
+  page,
+}) => {
+  const entry = entries.find((e) => e.tag === "ffmpeg-4.4.8")!;
+  for (const lang of ["en", "zh"]) {
+    const prefix = "./" + (lang === "zh" ? "zh/" : "");
+    const anchors = {
+      "ci-rebuild-20261128":
+        lang === "zh" ? "历史-ci-重建" : "historical-ci-rebuild",
+      "legacy-lgpl-licensing":
+        lang === "zh" ? "历史-lgpl-构建" : "legacy-lgpl-builds",
+    };
+    await page.goto(prefix + "build/" + entry.tag + "/");
+    const summary = page.locator(".build-section > .variant-notice");
+    await expect(summary.locator(".notice-message")).toHaveCount(
+      buildNotices(entry).length,
+    );
+    for (const linkage of ["shared", "static"]) {
+      for (const license of ["lgpl", "gpl"]) {
+        const expected = notices(
+          entry.variants["x64-windows-" + linkage + "-" + license].note,
+        );
+        await page.goto(
+          prefix +
+            "?version=" +
+            entry.tag +
+            "&arch=x64&linkage=" +
+            linkage +
+            "&license=" +
+            license,
+        );
+        await expect(
+          page.locator(".package-downloads a.download-link").first(),
+        ).toBeVisible();
+        const notice = page.locator(".package-downloads + .variant-notice");
+        await expect(notice.locator(".notice-message")).toHaveCount(
+          expected.length,
+        );
+        for (const code of expected) {
+          await expect(
+            notice.locator(
+              'a[href$="#' + anchors[code as keyof typeof anchors] + '"]',
+            ),
+          ).toHaveCount(1);
+        }
+      }
+    }
+    await page.locator(".version-trigger-wrap > .version-warning").click();
+    await expect(
+      page.locator(".version-warning-popover:popover-open .notice-message"),
+    ).toHaveCount(buildNotices(entry).length);
+  }
+});
+
 test("warning icons display one local explanation without changing selection", async ({
   page,
 }) => {
   const old = entries.find(
     (e) =>
-      e.channel === "release" && Object.values(e.variants).some((v) => v.note),
+      e.channel === "release" &&
+      Object.values(e.variants).some((v) =>
+        notices(v.note).includes("legacy-lgpl-licensing"),
+      ) &&
+      Object.values(e.variants).every(
+        (v) => !notices(v.note).includes("ci-rebuild-20261128"),
+      ),
   )!;
   const other = entries.find(
     (e) =>
       e.tag !== old.tag &&
       e.channel === "release" &&
-      Object.values(e.variants).some((v) => v.note),
+      Object.values(e.variants).some((v) =>
+        notices(v.note).includes("legacy-lgpl-licensing"),
+      ) &&
+      Object.values(e.variants).every(
+        (v) => !notices(v.note).includes("ci-rebuild-20261128"),
+      ),
   )!;
   // Version detail renders the newest build for that upstream version.
   // Depending on catalog history, the newest build may itself carry the notice.
@@ -1063,7 +1139,7 @@ test("warning icons display one local explanation without changing selection", a
   const latestHasWarning =
     !!latestForOldVersion &&
     Object.values(latestForOldVersion.variants).some((v) => v.note);
-  const pop = page.locator(".version-warning-popover");
+  const pop = page.locator(".version-warning-popover:popover-open");
   for (const lang of ["en", "zh"]) {
     for (const width of [320, 390, 1280]) {
       await page.setViewportSize({ width, height: 844 });
@@ -1075,7 +1151,7 @@ test("warning icons display one local explanation without changing selection", a
           "&arch=x64&linkage=shared&license=lgpl",
       );
       const url = page.url();
-      await expect(pop).toHaveCount(1);
+      await expect(pop).toHaveCount(0);
       await expect(pop).not.toBeVisible();
       const assertNotice = async (before: string) => {
         await expect(pop).toBeVisible();
@@ -1206,7 +1282,7 @@ test("warning details work without JavaScript", async ({
     await page.goto("./zh/releases/9.1/");
     const url = page.url();
     await page.locator(".release-row .version-warning").first().click();
-    const pop = page.locator(".version-warning-popover");
+    const pop = page.locator(".version-warning-popover:popover-open");
     await expect(pop).toBeVisible();
     await expect(pop).toContainText("此构建的 LGPL 版本存在许可证兼容性问题");
     await expect(page).toHaveURL(url);
@@ -1250,7 +1326,7 @@ test("warning hover dismisses on exit but permits reading and following its link
 }) => {
   await page.goto("./zh/releases/9.1/");
   const icon = page.locator(".release-row .version-warning").first();
-  const popup = page.locator(".version-warning-popover");
+  const popup = page.locator(".version-warning-popover:popover-open");
   await icon.hover();
   await expect(popup).toBeVisible();
   await popup.hover();
@@ -1568,7 +1644,7 @@ test("warning flips above the anchor near the viewport bottom", async ({
     window.scrollTo(0, window.scrollY + rect.bottom - (innerHeight - 24));
   });
   await icon.hover();
-  const tip = page.locator(".version-warning-popover");
+  const tip = page.locator(".version-warning-popover:popover-open");
   await expect(tip).toBeVisible();
   await expect(tip).toHaveAttribute("data-side", "top");
   const a = (await icon.boundingBox())!,

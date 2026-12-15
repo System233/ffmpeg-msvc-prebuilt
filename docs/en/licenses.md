@@ -16,6 +16,8 @@ Run `ffmpeg -buildconf` to inspect configuration and `ffmpeg -encoders` to inspe
 
 Historical LGPL builds have license compatibility issues involving LAME's MPGLIB decoder, Lensfun, and OpenSSL support in FFmpeg 3.4. If your project requires LGPL libraries, choose a corrected build and avoid archives carrying a license warning. See the [licensing notice in the update history](../history/#legacy-lgpl-builds) for the fixes.
 
+The [November 28 CI rebuild](../history/#historical-ci-rebuild) did not resolve these known licensing issues. Updated checksums identify the current archives; they do not establish license compliance.
+
 ## Redistribution checklist
 
 When embedding FFmpeg or distributing its binaries with your application:

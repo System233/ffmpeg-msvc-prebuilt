@@ -2207,6 +2207,12 @@ input[type="search"] {
   align-items: flex-start;
   gap: 6px;
 }
+.notice-message {
+  display: block;
+}
+.notice-message + .notice-message {
+  margin-top: 6px;
+}
 .notice-icon {
   color: var(--warning);
   flex: none;

@@ -1,7 +1,7 @@
 import { HistoryBack } from "../components/HistoryBack";
 import { useLoaderData, useParams } from "react-router";
 import type { LoaderFunctionArgs } from "react-router";
-import { hasWarning } from "../domain/catalog";
+import { buildNotices } from "../domain/catalog";
 import { entries } from "../domain/catalog.server";
 import { EntryLinks } from "../components/ReleaseDetail";
 import { language, t, countLabel } from "../i18n";
@@ -15,7 +15,7 @@ export function loader({ params }: LoaderFunctionArgs) {
       date: e.date,
       upstream: e.upstream,
       channel: e.channel,
-      warning: hasWarning(e),
+      warning: buildNotices(e),
     })),
   };
 }

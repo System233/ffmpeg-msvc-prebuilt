@@ -1,7 +1,13 @@
-import { VersionWarningNotice } from "../components/VersionWarning";
+import { VersionWarningNotice, noticeId } from "../components/VersionWarning";
 import { Tooltip } from "@base-ui/react/tooltip";
 import { SiteHistory } from "../lib/site-history";
-import { Outlet, useParams, useLocation, Link } from "react-router";
+import {
+  Outlet,
+  useParams,
+  useLocation,
+  Link,
+  useLoaderData,
+} from "react-router";
 import {
   Github,
   Menu,
@@ -15,8 +21,19 @@ import { useEffect, useRef, useState } from "react";
 import { stripLanguage } from "../i18n/routing";
 import { language, languageRegistry, languages, t } from "../i18n";
 import { localized } from "../i18n/routing";
+import { allEntries } from "../domain/catalog.server";
+import { buildNotices } from "../domain/catalog";
+
+export function loader() {
+  const notes = allEntries()
+    .map(buildNotices)
+    .filter((note) => note.length);
+  return [...new Map(notes.map((note) => [noticeId(note), note])).values()];
+}
+
 type Theme = "system" | "light" | "dark";
 export default function Site() {
+  const notes = useLoaderData<typeof loader>();
   const lang = language(useParams().lang),
     { pathname, search, hash } = useLocation();
   const [theme, setTheme] = useState<Theme>("system"),
@@ -225,7 +242,7 @@ export default function Site() {
           <Tooltip.Provider delay={350} closeDelay={0}>
             <Outlet />
           </Tooltip.Provider>
-          <VersionWarningNotice key={pathname} lang={lang} />
+          <VersionWarningNotice key={pathname} lang={lang} notes={notes} />
         </SiteHistory>
       </main>
       <footer className="container footer">

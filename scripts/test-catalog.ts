@@ -100,13 +100,14 @@ const shards: Record<string, Shard> = {
         date: "2026-09-21",
         variants: {
           "x86-windows-shared-lgpl": {
-            note: "legacy-lgpl-licensing",
+            note: "legacy-lgpl-licensing,ci-rebuild-20261128",
             binary: asset("ffmpeg-8.1.3-r1_x86-windows-shared-lgpl.zip"),
             develop: asset(
               "ffmpeg-8.1.3-r1_x86-windows-shared-lgpl-develop.zip",
             ),
           },
           "x86-windows-shared-gpl": {
+            note: "ci-rebuild-20261128",
             binary: asset("ffmpeg-8.1.3-r1_x86-windows-shared-gpl.zip"),
             develop: asset(
               "ffmpeg-8.1.3-r1_x86-windows-shared-gpl-develop.zip",

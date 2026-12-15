@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { describe, it, expect } from "vitest";
+import Ajv2020 from "ajv/dist/2020.js";
+import addFormats from "ajv-formats";
 
 const workflow = readFileSync(".github/workflows/pages.yml", "utf8");
 
@@ -52,4 +54,45 @@ describe("Release catalog validation", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+});
+
+it("accepts new notice identifiers without schema changes", () => {
+  const schema = JSON.parse(
+    readFileSync(
+      resolve(process.env.SCHEMA_DIR ?? "schema", "shard.schema.json"),
+      "utf8",
+    ),
+  );
+  const ajv = new Ajv2020({ strict: false });
+  addFormats(ajv);
+  const validate = ajv.compile({
+    $defs: schema.$defs,
+    $ref: "#/$defs/variant",
+  });
+  const binary = {
+    file: "test.zip",
+    url: "https://example.com/test.zip",
+    size: 1,
+    sha256: "a".repeat(64),
+  };
+  expect(validate({ binary })).toBe(true);
+  for (const note of [
+    "legacy-lgpl-licensing",
+    "ci-rebuild-20261128",
+    "legacy-lgpl-licensing,ci-rebuild-20261128",
+    "new-notice,another-notice",
+  ]) {
+    expect(validate({ binary, note })).toBe(true);
+  }
+  for (const note of [[], ["legacy-lgpl-licensing"], 1, null]) {
+    expect(validate({ binary, note })).toBe(false);
+  }
+  expect(
+    validate({
+      binary,
+      format: 1,
+      abi: "b".repeat(64),
+      note: "future-notice",
+    }),
+  ).toBe(true);
 });

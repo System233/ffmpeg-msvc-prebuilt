@@ -180,6 +180,10 @@ const messages = {
   "warning.legacyLgplAnchor": "#历史-lgpl-构建",
   "warning.legacyLgplDescription":
     "此构建的 LGPL 版本存在许可证兼容性问题，请改用修复后的构建。",
+  "warning.ciRebuildTitle": "2026 年 11 月 28 日：历史 CI 重建与许可证公告",
+  "warning.ciRebuildAnchor": "#历史-ci-重建",
+  "warning.ciRebuildDescription":
+    "受影响的归档于 2026 年 11 月 28 日由项目 CI 重新构建并覆盖原始下载文件，文件内容和 SHA-256 校验值已改变。",
   "warning.ltsDescription":
     "长期支持（LTS）版本系列，建议使用该系列最新的可用补丁版本。",
   "year.backToSnapshots": "返回快照版本",

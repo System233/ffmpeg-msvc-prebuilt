@@ -14,11 +14,13 @@ import { Link, useSearchParams } from "react-router";
 import { AssetLink, AssetInspector, Segments } from "./ui";
 import {
   architectures,
+  buildNotices,
   linkages,
   licenses,
   parseVariant,
   variantKey,
   type Entry,
+  type Notice,
   type Variant,
 } from "../domain/catalog";
 import { localized } from "../i18n/routing";
@@ -134,10 +136,7 @@ export function ReleaseDetail({
             GitHub Release ↗
           </a>
         </div>
-        <VariantNotice
-          note={Object.values(entry.variants).find((v) => v.note)?.note}
-          lang={lang}
-        />
+        <VariantNotice note={buildNotices(entry)} lang={lang} />
         <div className="mobile-architecture">
           <Segments
             label={t(lang, "common.architecture")}
@@ -292,7 +291,7 @@ export function EntryLinks({
     tag: string;
     date: string;
     upstream: string;
-    warning?: boolean;
+    warning?: readonly Notice[];
     lts?: boolean;
     latest?: boolean;
     channel?: Entry["channel"];
@@ -322,7 +321,7 @@ export function EntryLinks({
               latest={e.latest}
               snapshot={e.channel === "master"}
             />
-            <VersionWarning warning={!!e.warning} lang={lang} />
+            <VersionWarning warning={e.warning} lang={lang} />
             <span className="muted mono">{e.tag}</span>
           </div>
           <time>{e.date}</time>

@@ -6,7 +6,7 @@ import {
   compareVersions,
   legacyId,
   toEntries,
-  hasWarning,
+  buildNotices,
   defaultVersionOptions,
   majorVersion,
   type VersionOption,
@@ -51,7 +51,7 @@ function summary(e: Entry): Summary {
     upstream: e.upstream,
     channel: e.channel,
     lts: e.lts,
-    warning: hasWarning(e),
+    warning: buildNotices(e),
     variants: Object.entries(e.variants).map(([key, value]) => ({
       key,
       develop: !!value.develop,
@@ -66,7 +66,7 @@ export function searchOptions(): VersionOption[] {
     upstream: e.upstream,
     channel: e.channel,
     lts: e.lts,
-    warning: hasWarning(e),
+    warning: buildNotices(e),
     shard:
       e.channel === "release"
         ? "releases/" + e.upstream

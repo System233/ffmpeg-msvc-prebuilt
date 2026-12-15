@@ -1,16 +1,17 @@
 import { CircleAlert } from "lucide-react";
 import { useEffect } from "react";
 import { t, type Language } from "../i18n";
-import { LicensingNoticeContent, licensingNoticeText } from "./VariantNotice";
+import { NoticeContent, noticeText } from "./VariantNotice";
+import type { Notice } from "../domain/catalog";
 
-type NoticeKind = "warning" | "lts";
-const noticeIds = {
-  warning: "build-warning-notice",
-  lts: "lts-version-notice",
-};
-let activeKind: NoticeKind | null = null;
+export function noticeId(note?: readonly Notice[]) {
+  return note
+    ? "build-warning-" + encodeURIComponent(note.join(","))
+    : "lts-version-notice";
+}
+let activeId: string | null = null;
 function activePopup() {
-  return activeKind ? document.getElementById(noticeIds[activeKind]) : null;
+  return activeId ? document.getElementById(activeId) : null;
 }
 function ltsText(lang: Language) {
   return t(lang, "warning.ltsDescription");
@@ -26,7 +27,7 @@ function closeNotice() {
   cancelDismiss();
   const popup = activePopup();
   activeAnchor = null;
-  activeKind = null;
+  activeId = null;
   if (popup?.matches(":popover-open")) popup.hidePopover();
 }
 function scheduleDismiss(anchor?: HTMLElement) {
@@ -97,8 +98,8 @@ function positionNotice() {
     Math.max(top + pad, Math.min(y, bottom - pad - measured.height)) + "px";
   popup.dataset.side = side;
 }
-function openNotice(anchor: HTMLElement, kind: NoticeKind) {
-  const popup = document.getElementById(noticeIds[kind]);
+function openNotice(anchor: HTMLElement, id: string) {
+  const popup = document.getElementById(id);
   if (!popup) return;
   cancelDismiss();
   if (popup.matches(":popover-open") && activeAnchor === anchor) {
@@ -107,12 +108,18 @@ function openNotice(anchor: HTMLElement, kind: NoticeKind) {
   }
   closeNotice();
   activeAnchor = anchor;
-  activeKind = kind;
+  activeId = id;
   if (!popup.matches(":popover-open")) popup.showPopover();
   positionNotice();
 }
 
-export function VersionWarningNotice({ lang }: { lang: Language }) {
+export function VersionWarningNotice({
+  lang,
+  notes,
+}: {
+  lang: Language;
+  notes: Notice[][];
+}) {
   useEffect(() => {
     const dismiss = (e: PointerEvent) => {
       const popup = activePopup();
@@ -152,19 +159,15 @@ export function VersionWarningNotice({ lang }: { lang: Language }) {
   }, []);
   return (
     <>
-      {(["warning", "lts"] as const).map((kind) => (
+      {[undefined, ...notes].map((note) => (
         <div
-          key={kind}
-          id={noticeIds[kind]}
+          key={noticeId(note)}
+          id={noticeId(note)}
           popover="auto"
-          className={
-            kind === "warning"
-              ? "version-warning-popover"
-              : "version-lts-popover"
-          }
+          className={!!note ? "version-warning-popover" : "version-lts-popover"}
           role="region"
           aria-label={
-            kind === "warning"
+            !!note
               ? t(lang, "versionWarning.buildWarning")
               : t(lang, "versionWarning.longtermSupport")
           }
@@ -176,18 +179,18 @@ export function VersionWarningNotice({ lang }: { lang: Language }) {
           }}
           onToggle={(e) => {
             if (
-              activeKind === kind &&
+              activeId === noticeId(note) &&
               !e.currentTarget.matches(":popover-open")
             ) {
               cancelDismiss();
               activeAnchor = null;
-              activeKind = null;
+              activeId = null;
             }
           }}
         >
           <p>
-            {kind === "warning" ? (
-              <LicensingNoticeContent lang={lang} onDetails={closeNotice} />
+            {!!note ? (
+              <NoticeContent note={note} lang={lang} onDetails={closeNotice} />
             ) : (
               ltsText(lang)
             )}
@@ -199,15 +202,16 @@ export function VersionWarningNotice({ lang }: { lang: Language }) {
 }
 
 function NoticeTrigger({
-  kind,
+  note,
   lang,
   inOption = false,
 }: {
-  kind: NoticeKind;
+  note?: readonly Notice[];
   lang: Language;
   inOption?: boolean;
 }) {
-  const warning = kind === "warning";
+  const warning = !!note;
+  const id = noticeId(note);
   const label = warning
     ? t(lang, "versionWarning.viewWarning")
     : t(lang, "versionWarning.ltsLongtermSupport");
@@ -219,7 +223,7 @@ function NoticeTrigger({
   const className = warning ? "version-warning" : "version-badge";
   const hover = {
     onPointerEnter: (event: React.PointerEvent<HTMLElement>) => {
-      if (event.pointerType === "mouse") openNotice(event.currentTarget, kind);
+      if (event.pointerType === "mouse") openNotice(event.currentTarget, id);
     },
     onPointerLeave: (event: React.PointerEvent<HTMLElement>) => {
       if (event.pointerType === "mouse") scheduleDismiss(event.currentTarget);
@@ -229,15 +233,15 @@ function NoticeTrigger({
     return (
       <span
         className={className}
-        data-version-notice={kind}
+        data-version-notice={warning ? "warning" : "lts"}
         {...hover}
         role="img"
-        aria-label={warning ? licensingNoticeText(lang) : ltsText(lang)}
+        aria-label={warning ? noticeText(note!, lang) : ltsText(lang)}
         onMouseUp={(e) => e.stopPropagation()}
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          openNotice(e.currentTarget, kind);
+          openNotice(e.currentTarget, id);
         }}
       >
         {content}
@@ -247,15 +251,15 @@ function NoticeTrigger({
     <button
       type="button"
       className={className}
-      data-version-notice={kind}
+      data-version-notice={warning ? "warning" : "lts"}
       {...hover}
       aria-label={label}
-      aria-controls={noticeIds[kind]}
-      popoverTarget={noticeIds[kind]}
+      aria-controls={id}
+      popoverTarget={id}
       onClick={(e) => {
         e.preventDefault();
         e.stopPropagation();
-        openNotice(e.currentTarget, kind);
+        openNotice(e.currentTarget, id);
       }}
     >
       {content}
@@ -270,7 +274,7 @@ export function LtsBadge({
   lang: Language;
   inOption?: boolean;
 }) {
-  return <NoticeTrigger kind="lts" lang={lang} inOption={inOption} />;
+  return <NoticeTrigger lang={lang} inOption={inOption} />;
 }
 
 export function VersionWarning({
@@ -278,12 +282,12 @@ export function VersionWarning({
   lang,
   inOption = false,
 }: {
-  warning: boolean;
+  warning?: readonly Notice[];
   lang: Language;
   inOption?: boolean;
 }) {
-  return warning ? (
-    <NoticeTrigger kind="warning" lang={lang} inOption={inOption} />
+  return warning?.length ? (
+    <NoticeTrigger note={warning} lang={lang} inOption={inOption} />
   ) : null;
 }
 

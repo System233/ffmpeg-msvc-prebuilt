@@ -182,6 +182,18 @@ export default function Home() {
             {t(lang, "home.allReleases")} <ArrowUpRight size={14} />
           </Link>
         </div>
+        {search.some((o) => o.warning.includes("ci-rebuild-20261128")) && (
+          <p className="muted">
+            <Link
+              to={
+                localized(lang, "/history/") +
+                t(lang, "warning.ciRebuildAnchor")
+              }
+            >
+              {t(lang, "warning.ciRebuildTitle")} <ArrowUpRight size={14} />
+            </Link>
+          </p>
+        )}
         {option ? (
           <>
             <div className="quick-filters">

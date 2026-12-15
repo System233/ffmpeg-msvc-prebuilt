@@ -500,3 +500,42 @@ test("catalog search reveals older batches and the picker displays batch dates",
   await rows.locator('a[href$="/build/ffmpeg-9.1-261125R2/"]').click();
   await expect(page).toHaveURL(baseURL + "build/ffmpeg-9.1-261125R2/");
 });
+
+test("independent historical notices render together without production metadata", async ({
+  page,
+}) => {
+  for (const lang of ["en", "zh"]) {
+    const prefix = "./" + (lang === "zh" ? "zh/" : "");
+    const lgpl = lang === "zh" ? "历史-lgpl-构建" : "legacy-lgpl-builds";
+    const rebuild = lang === "zh" ? "历史-ci-重建" : "historical-ci-rebuild";
+    const tag = "ffmpeg-8.1.3-r1";
+    await page.goto(prefix + "build/" + tag + "/");
+    await expect(
+      page.locator(".build-section > .variant-notice .notice-message"),
+    ).toHaveCount(2);
+    for (const [license, anchors] of [
+      ["lgpl", [lgpl, rebuild]],
+      ["gpl", [rebuild]],
+    ] as const) {
+      await page.goto(
+        prefix +
+          "?version=" +
+          tag +
+          "&arch=x86&linkage=shared&license=" +
+          license,
+      );
+      const notice = page.locator(".package-downloads + .variant-notice");
+      await expect(notice.locator(".notice-message")).toHaveCount(
+        anchors.length,
+      );
+      for (const anchor of anchors)
+        await expect(notice.locator('a[href$="#' + anchor + '"]')).toHaveCount(
+          1,
+        );
+    }
+    await page.locator(".version-trigger-wrap > .version-warning").click();
+    await expect(
+      page.locator(".version-warning-popover:popover-open .notice-message"),
+    ).toHaveCount(2);
+  }
+});

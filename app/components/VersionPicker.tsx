@@ -75,7 +75,7 @@ export function VersionPicker({
                 {selected ? display(selected) : label}
               </span>
               <span className="version-trigger-tail">
-                {selected?.warning && (
+                {!!selected?.warning.length && (
                   <span className="version-warning-space" aria-hidden="true" />
                 )}
                 <ChevronDown size={16} aria-hidden="true" />
@@ -90,7 +90,7 @@ export function VersionPicker({
               snapshot={selected.channel === "master"}
             />
           )}
-          <VersionWarning warning={!!selected?.warning} lang={lang} />
+          <VersionWarning warning={selected?.warning} lang={lang} />
         </div>
         <Combobox.Portal>
           <Combobox.Positioner

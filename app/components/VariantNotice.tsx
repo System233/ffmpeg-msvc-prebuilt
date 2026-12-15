@@ -1,20 +1,41 @@
 import { CircleAlert } from "lucide-react";
 import { Link } from "react-router";
-import type { Variant } from "../domain/catalog";
+import type { Notice } from "../domain/catalog";
 import { localized } from "../i18n/routing";
 import { t, type Language } from "../i18n";
 
-export function licensingNoticePath(lang: Language) {
-  return localized(lang, "/history/") + t(lang, "warning.legacyLgplAnchor");
-}
-export function licensingNoticeText(lang: Language) {
-  return t(lang, "warning.legacyLgplDescription");
+const messages = {
+  "legacy-lgpl-licensing": [
+    "warning.legacyLgplDescription",
+    "warning.legacyLgplAnchor",
+  ],
+  "ci-rebuild-20261128": [
+    "warning.ciRebuildDescription",
+    "warning.ciRebuildAnchor",
+  ],
+} as const;
+
+function message(code: Notice) {
+  return Object.hasOwn(messages, code)
+    ? messages[code as keyof typeof messages]
+    : undefined;
 }
 
-export function LicensingNoticeContent({
+export function noticeText(note: readonly Notice[], lang: Language) {
+  return note
+    .map((code) => {
+      const m = message(code);
+      return m ? t(lang, m[0]) : code;
+    })
+    .join(" ");
+}
+
+export function NoticeContent({
+  note,
   lang,
   onDetails,
 }: {
+  note: readonly Notice[];
   lang: Language;
   onDetails?: () => void;
 }) {
@@ -22,10 +43,25 @@ export function LicensingNoticeContent({
     <>
       <CircleAlert className="notice-icon" size={16} aria-hidden="true" />
       <span>
-        {licensingNoticeText(lang)}{" "}
-        <Link to={licensingNoticePath(lang)} onClick={onDetails}>
-          {t(lang, "variantNotice.viewDetails")} ↗
-        </Link>
+        {note.map((code) => {
+          const m = message(code);
+          return (
+            <span className="notice-message" key={code}>
+              {m ? t(lang, m[0]) : code}
+              {m && (
+                <>
+                  {" "}
+                  <Link
+                    to={localized(lang, "/history/") + t(lang, m[1])}
+                    onClick={onDetails}
+                  >
+                    {t(lang, "variantNotice.viewDetails")} ↗
+                  </Link>
+                </>
+              )}
+            </span>
+          );
+        })}
       </span>
     </>
   );
@@ -35,13 +71,13 @@ export function VariantNotice({
   note,
   lang,
 }: {
-  note: Variant["note"];
+  note?: readonly Notice[];
   lang: Language;
 }) {
-  if (note !== "legacy-lgpl-licensing") return null;
+  if (!note?.length) return null;
   return (
     <p className="variant-notice">
-      <LicensingNoticeContent lang={lang} />
+      <NoticeContent note={note} lang={lang} />
     </p>
   );
 }

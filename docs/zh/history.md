@@ -4,6 +4,28 @@
 
 - 新增 vcpkg 包装器，支持一条命令构建指定 FFmpeg 版本并自动隔离安装目录。
 
+## 2026-11-28
+
+### 历史 CI 重建
+
+定时工作流 [Build All #218](https://github.com/System233/ffmpeg-msvc-prebuilt/actions/runs/46156421113) 重新构建了历史 FFmpeg 版本，并意外覆盖了原有 Release 下已经发布的归档。文件名和下载地址未变，但文件内容及 SHA-256 校验值已经改变。下载索引已更正为当前可下载归档的校验值和大小，原始发布日期保持不变。
+
+| Release 标签 | 重新构建的归档 |
+|---|---:|
+| [ffmpeg-9.1](https://github.com/System233/ffmpeg-msvc-prebuilt/releases/tag/ffmpeg-9.1) | 24 |
+| [ffmpeg-9.0.2](https://github.com/System233/ffmpeg-msvc-prebuilt/releases/tag/ffmpeg-9.0.2) | 24 |
+| [ffmpeg-8.1.3](https://github.com/System233/ffmpeg-msvc-prebuilt/releases/tag/ffmpeg-8.1.3) | 24 |
+| [ffmpeg-8.0.1-r3](https://github.com/System233/ffmpeg-msvc-prebuilt/releases/tag/ffmpeg-8.0.1-r3) | 24 |
+| [ffmpeg-7.1.5](https://github.com/System233/ffmpeg-msvc-prebuilt/releases/tag/ffmpeg-7.1.5) | 24 |
+| [ffmpeg-7.0.2-r2](https://github.com/System233/ffmpeg-msvc-prebuilt/releases/tag/ffmpeg-7.0.2-r2) | 24 |
+| [ffmpeg-6.1.6](https://github.com/System233/ffmpeg-msvc-prebuilt/releases/tag/ffmpeg-6.1.6) | 24 |
+| [ffmpeg-5.1.10](https://github.com/System233/ffmpeg-msvc-prebuilt/releases/tag/ffmpeg-5.1.10) | 24 |
+| [ffmpeg-4.4.8](https://github.com/System233/ffmpeg-msvc-prebuilt/releases/tag/ffmpeg-4.4.8) | 16 |
+| [ffmpeg-3.4.14](https://github.com/System233/ffmpeg-msvc-prebuilt/releases/tag/ffmpeg-3.4.14) | 24 |
+| **合计** | **232** |
+
+FFmpeg 4.4.8 仅 Shared Binary 和 Develop 归档被覆盖，Static 归档保持不变。此前下载的归档可能与当前文件不同；固定旧校验值的项目应核查变更后的产物再更新校验值。本次重建未解决已知的历史 LGPL 许可证问题，详见[历史 LGPL 构建](#历史-lgpl-构建)。后续将使用不可变发布，防止任何已发布文件被修改。
+
 ## 2026-11-27
 
 - 为历史 LGPL 构建补充许可证警告。

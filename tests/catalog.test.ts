@@ -1,3 +1,6 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { NoticeContent, noticeText } from "../app/components/VariantNotice";
 import { packageNote } from "../app/lib/asset-copy";
 import { describe, it, expect } from "vitest";
 import { describeAssets, validAssetSet } from "../app/domain/assets";
@@ -15,6 +18,8 @@ import {
   selectVariant,
   type Entry,
   type Variant,
+  buildNotices,
+  notices,
 } from "../app/domain/catalog";
 import {
   allEntries,
@@ -230,14 +235,57 @@ it("only historical LGPL variants carry the licensing notice", () => {
   for (const entry of allEntries()) {
     for (const [slot, variant] of Object.entries(entry.variants)) {
       if (slot.endsWith("-lgpl") && !variant.abi) {
-        expect(variant.note).toBe("legacy-lgpl-licensing");
+        expect(notices(variant.note)).toContain("legacy-lgpl-licensing");
         count++;
       } else {
-        expect(variant.note).toBeUndefined();
+        expect(notices(variant.note)).not.toContain("legacy-lgpl-licensing");
       }
     }
   }
   expect(count).toBeGreaterThan(0);
+});
+
+it("aggregates independent notices without leaking them to other variants", () => {
+  const binary = {
+    file: "test.zip",
+    url: "https://example.com/test.zip",
+    size: 1,
+    sha256: "a".repeat(64),
+  };
+  const variants: Record<string, Variant> = {
+    sharedLgpl: {
+      binary,
+      note: "legacy-lgpl-licensing,ci-rebuild-20261128",
+    },
+    sharedGpl: { binary, note: "ci-rebuild-20261128" },
+    staticLgpl: { binary, note: "legacy-lgpl-licensing" },
+    staticGpl: { binary },
+  };
+  expect(buildNotices({ variants })).toEqual([
+    "ci-rebuild-20261128",
+    "legacy-lgpl-licensing",
+  ]);
+  expect(notices(variants.sharedLgpl.note)).toEqual([
+    "legacy-lgpl-licensing",
+    "ci-rebuild-20261128",
+  ]);
+  expect(notices(variants.sharedGpl.note)).toEqual(["ci-rebuild-20261128"]);
+  expect(notices(variants.staticLgpl.note)).toEqual(["legacy-lgpl-licensing"]);
+  expect(notices(variants.staticGpl.note)).toEqual([]);
+  expect(notices("future-notice, legacy-lgpl-licensing,future-notice")).toEqual(
+    ["future-notice", "legacy-lgpl-licensing"],
+  );
+});
+
+it("renders newly introduced notice identifiers without a Web mapping", () => {
+  const note = notices("future-notice,constructor");
+  expect(noticeText(note, "en")).toBe("future-notice constructor");
+  const html = renderToStaticMarkup(
+    createElement(NoticeContent, { note, lang: "zh" }),
+  );
+  expect(html).toContain("future-notice");
+  expect(html).toContain("constructor");
+  expect(html).not.toContain("<a ");
 });
 
 describe("major and maintenance series visibility", () => {
@@ -251,7 +299,7 @@ describe("major and maintenance series visibility", () => {
     upstream,
     lts,
     date,
-    warning,
+    warning: warning ? ["legacy-lgpl-licensing"] : [],
     channel: "release",
     tag: "ffmpeg-" + upstream + "-261127" + (revision ? "R" + revision : ""),
     shard: "releases/" + upstream,
@@ -339,8 +387,8 @@ describe("major and maintenance series visibility", () => {
       previous,
     ]);
     expect(filterVersionOptions(builds, "all", "9.2")).toEqual([next]);
-    expect(next.warning).toBe(false);
-    expect(previous.warning).toBe(true);
+    expect(next.warning).toEqual([]);
+    expect(previous.warning).toEqual(["legacy-lgpl-licensing"]);
     expect(next.keys).toEqual(["arm64-windows-static-gpl"]);
   });
   it("does not sort lower upstream branches ahead by build date", () => {
