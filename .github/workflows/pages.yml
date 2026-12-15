@@ -1,10 +1,8 @@
 name: Deploy GitHub Pages
 
 on:
-  workflow_call:
-  workflow_dispatch:
   push:
-    branches: [web, data]
+    branches: [data]
 
 concurrency:
   group: pages

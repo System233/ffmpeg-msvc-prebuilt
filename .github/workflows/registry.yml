@@ -1,0 +1,47 @@
+name: Update vcpkg Registry
+
+on:
+  push:
+    branches: [data]
+    paths:
+      - 'releases/**'
+
+concurrency:
+  group: vcpkg-registry
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+      - uses: actions/checkout@v6
+        with:
+          ref: data
+          path: data
+      - uses: actions/create-github-app-token@v3
+        id: bot
+        with:
+          client-id: ${{ secrets.CI_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.CI_BOT_PRIVATE_KEY }}
+          permission-contents: write
+      - uses: actions/checkout@v6
+        with:
+          ref: vcpkg-registry
+          path: registry
+          fetch-depth: 0
+          token: ${{ steps.bot.outputs.token }}
+      - name: Update registry
+        env:
+          GIT_AUTHOR_NAME: ffmpeg-dev
+          GIT_AUTHOR_EMAIL: ffmpeg-dev@users.noreply.github.com
+          GIT_COMMITTER_NAME: ffmpeg-dev
+          GIT_COMMITTER_EMAIL: ffmpeg-dev@users.noreply.github.com
+        run: |
+          python scripts/registry.py
+          git -C registry push origin vcpkg-registry
