@@ -247,6 +247,30 @@ class DistributionScripts(unittest.TestCase):
                 self.assertEqual(len(json.loads((data / "releases/9.1.json").read_text())["releases"]), 1)
                 self.assertEqual(plan(["9.1"], data), [])
 
+                shard = data / "releases/9.1.json"
+                history = json.loads(shard.read_text())
+                recorded = history["releases"][0]["variants"]
+                for variant in recorded.values():
+                    variant["note"] = "ordinary-notice"
+                shard.write_text(json.dumps(history))
+                self.assertEqual(plan(["9.1"], data), [])
+                recorded.pop(next(iter(recorded)))
+                shard.write_text(json.dumps(history))
+                partial = plan(["9.1"], data)[0]
+                self.assertEqual(len(partial["jobs"]), 1)
+
+                def download(*args):
+                    self.assertEqual(args[:3], ("gh", "release", "download"))
+                    name = args[args.index("--pattern") + 1]
+                    destination = Path(args[args.index("--dir") + 1]) / name
+                    destination.write_bytes((output / name).read_bytes())
+
+                with patch.object(release, "run", side_effect=download):
+                    collected = release.collect(partial, artifacts, day, root / "mixed", repo)
+                self.assertEqual(len(collected), 16)
+                self.assertTrue(all("note" not in variant for variant in collected.values()))
+                self.assertEqual(json.loads(shard.read_text()), history)
+
     def test_data_publication_uses_git_push(self):
         from unittest.mock import Mock, call, patch
         from release import push_data

@@ -49,10 +49,13 @@ class RegistryTest(unittest.TestCase):
             shard("10.0", [latest])
             self.assertTrue(sync(data, registry))
             initial = git("rev-parse", "HEAD")
+            next(iter(old["variants"].values()))["note"] = "ordinary-notice"
+            shard("9.1", [old])
             self.assertFalse(sync(data, registry))
             self.assertEqual(initial, git("rev-parse", "HEAD"))
             initial_map = json.loads((registry / "releases.json").read_text())
             old_revision = release("9.1", "R2")
+            next(iter(old_revision["variants"].values()))["note"] = "ordinary-notice"
             shard("9.1", [old_revision, old])
             self.assertTrue(sync(data, registry))
             catalog = json.loads((registry / "releases.json").read_text())

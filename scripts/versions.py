@@ -54,7 +54,7 @@ def predecessor(version, data):
             continue
         for release in published(data, name):
             if set(release["variants"]) == slots and all(
-                not v.get("note") and (v.get("recipe_hash") or v.get("abi")) for v in release["variants"].values()):
+                (v.get("recipe_hash") or v.get("abi")) for v in release["variants"].values()):
                 return name, release["tag"]
     return None
 

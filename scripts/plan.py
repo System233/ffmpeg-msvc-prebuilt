@@ -120,13 +120,14 @@ def automatic_master_pin():
 def matching_variant(releases, row, source=None):
     for release in releases:
         variant = release["variants"].get(row["slot"], {})
-        if (variant.get("format") == 1 and not variant.get("note")
+        if (variant.get("format") == 1
                 and variant.get("recipe_hash") == row["recipe_hash"]
                 and variant.get("source_pin")
                 and (source is None or variant["source_pin"] == source)
                 and all(variant.get(kind, {}).get("sha256") and variant[kind].get("url")
                         for kind in (["binary", "debug"] if row["linkage"] == "shared" else ["binary"]))):
-            return variant
+            return {key: variant[key] for key in ("format", "date", "recipe_hash", "source_pin", "abi", "binary", "debug")
+                    if key in variant}
     return None
 
 

@@ -39,7 +39,7 @@ def eligible(data):
             variants = release["variants"]
             if all(
                 (variant := variants.get(f"{arch}-windows-shared-{license}", {})).get("format") == 1
-                and not variant.get("note") and "binary" in variant and "debug" in variant
+                and "binary" in variant and "debug" in variant
                 for arch in ARCHITECTURES for license in LICENSES
             ):
                 yield version, release

@@ -228,11 +228,26 @@ class CoreScripts(unittest.TestCase):
             self.assertEqual(plan(["9.1"], data), [])
             self.assertEqual(len(plan(["9.1"], data, validation=True)[0]["jobs"]), 16)
             self.assertEqual(len(plan(["9.1"], data, force=True)[0]["jobs"]), 16)
+            from versions import predecessor
+            self.assertEqual(predecessor("9.1.1", data), ("9.1", release["tag"]))
+            for variant in variants.values():
+                variant["note"] = "ordinary-notice"
+            shard.write_text(json.dumps({"releases": [release]}))
+            self.assertEqual(plan(["9.1"], data), [])
+            self.assertEqual(predecessor("9.1.1", data), ("9.1", release["tag"]))
             variants.pop(next(iter(variants)))
             shard.write_text(json.dumps({"releases": [release]}))
             partial = plan(["9.1"], data)[0]
             self.assertEqual(len(partial["jobs"]), 1)
             self.assertEqual(len(partial["targets"]), 16)
+            for row in partial["targets"]:
+                if row["reuse"] is not None:
+                    self.assertEqual(row["reuse"], {key: value for key, value in variants[row["slot"]].items()
+                                                    if key != "note"})
+            for variant in variants.values():
+                del variant["note"]
+            shard.write_text(json.dumps({"releases": [release]}))
+            self.assertEqual(plan(["9.1"], data)[0], partial)
 
     def test_master_recipe_does_not_depend_on_snapshot(self):
         with tempfile.TemporaryDirectory() as folder:

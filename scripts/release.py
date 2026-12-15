@@ -58,7 +58,7 @@ def collect(plan, artifacts, day, output, repository, *, build=None):
                 raise ValueError(f"Artifact was not built from the validated PR checkout: {slot}")
         variant = dict(reuse) if reuse else json.loads((folder / "variant.json").read_text(encoding="utf-8"))
         if (variant["format"] != 1 or variant["recipe_hash"] != row["recipe_hash"]
-                or variant["source_pin"] != plan["source"] or variant.get("note")):
+                or variant["source_pin"] != plan["source"]):
             raise ValueError(f"Wrong artifact identity: {slot}")
         if not reuse and variant["date"] != day:
             raise ValueError(f"Wrong build date: {slot}")
