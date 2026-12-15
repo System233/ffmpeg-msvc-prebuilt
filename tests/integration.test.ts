@@ -23,6 +23,13 @@ const entry = { tag: "ffmpeg-9.1-261201", upstream: "9.1" } as Entry;
 describe("integration configuration", () => {
   it("only offers supported shared SDKs", () => {
     expect(supportsIntegration(variant, "shared", "lgpl")).toBe(true);
+    expect(
+      supportsIntegration(
+        { ...variant, note: "ordinary-notice" },
+        "shared",
+        "lgpl",
+      ),
+    ).toBe(true);
     expect(supportsIntegration(variant, "static", "lgpl")).toBe(false);
     expect(supportsIntegration(variant, "shared", "nonfree")).toBe(false);
     expect(

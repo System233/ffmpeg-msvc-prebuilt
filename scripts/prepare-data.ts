@@ -1,4 +1,3 @@
-import { notices } from "../app/domain/catalog";
 import { validAssetSet } from "../app/domain/assets";
 import {
   readFileSync,
@@ -45,13 +44,6 @@ for (const [kind, ids] of [
         if (!validAssetSet(v, key.split("-")[2])) {
           throw Error("Invalid asset set: " + record.tag + "/" + key);
         }
-        if (
-          notices(v.note).includes("legacy-lgpl-licensing") &&
-          (v.format || !key.endsWith("-lgpl"))
-        )
-          throw Error(
-            "Invalid historical LGPL notice: " + record.tag + "/" + key,
-          );
         if (v.date && v.date > record.date)
           throw Error("Asset date later than publication: " + record.tag);
       }

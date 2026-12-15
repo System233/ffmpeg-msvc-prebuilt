@@ -25,7 +25,6 @@ export function supportsIntegration(
   return (
     linkage === "shared" &&
     variant.format === 1 &&
-    !variant.note &&
     (license === "lgpl" || license === "gpl")
   );
 }
