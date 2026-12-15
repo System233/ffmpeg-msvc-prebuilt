@@ -247,6 +247,23 @@ class DistributionScripts(unittest.TestCase):
                 self.assertEqual(len(json.loads((data / "releases/9.1.json").read_text())["releases"]), 1)
                 self.assertEqual(plan(["9.1"], data), [])
 
+    def test_data_publication_uses_git_push(self):
+        from unittest.mock import Mock, call, patch
+        from release import push_data
+        data = Path("data")
+        with patch("release.run") as run, \
+             patch("release.subprocess.run", return_value=Mock(returncode=1)):
+            push_data(data, "test")
+            self.assertEqual(run.call_args_list, [
+                call("git", "add", "-A", cwd=data),
+                call("git", "commit", "-m", "Release test", cwd=data),
+                call("git", "push", "origin", "HEAD:data", cwd=data),
+            ])
+        with patch("release.run") as run, \
+             patch("release.subprocess.run", return_value=Mock(returncode=0)):
+            push_data(data, "test")
+            run.assert_called_once_with("git", "add", "-A", cwd=data)
+
     def test_manual_index_recovery_only_registers_missing_release(self):
         from unittest.mock import patch
         from plan import digest
