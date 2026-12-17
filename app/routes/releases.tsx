@@ -96,19 +96,19 @@ export default function Releases() {
                     to={localized(lang, "/releases/" + rows[0].upstream + "/")}
                   >
                     <strong>FFmpeg {f}</strong>
+                    <span className="release-series-summary">
+                      {rows.map((v) => (
+                        <span key={v.tag} className="release-series-item">
+                          {v.upstream}
+                          <VersionLabels
+                            lang={lang}
+                            lts={v.lts}
+                            latest={v.tag === latestTag}
+                          />
+                        </span>
+                      ))}
+                    </span>
                   </Link>
-                  <span className="release-series-summary">
-                    {rows.map((v) => (
-                      <span key={v.tag} className="release-series-item">
-                        {v.upstream}
-                        <VersionLabels
-                          lang={lang}
-                          lts={v.lts}
-                          latest={v.tag === latestTag}
-                        />
-                      </span>
-                    ))}
-                  </span>
                 </div>
                 <span className="release-count">
                   {countLabel(lang, "common.variantCount", rows[0].keys.length)}
@@ -142,12 +142,12 @@ export default function Releases() {
                         )}
                       >
                         <strong>FFmpeg {v.upstream}</strong>
+                        <VersionLabels
+                          lang={lang}
+                          lts={v.lts}
+                          latest={v.tag === latestTag}
+                        />
                       </Link>
-                      <VersionLabels
-                        lang={lang}
-                        lts={v.lts}
-                        latest={v.tag === latestTag}
-                      />
                       {!headTags.has(v.tag) && (
                         <span className="muted mono">{v.tag}</span>
                       )}

@@ -317,13 +317,13 @@ export function EntryLinks({
               )}
             >
               <strong>{e.upstream}</strong>
+              <VersionLabels
+                lang={lang}
+                lts={e.lts}
+                latest={e.latest}
+                snapshot={e.channel === "master"}
+              />
             </Link>
-            <VersionLabels
-              lang={lang}
-              lts={e.lts}
-              latest={e.latest}
-              snapshot={e.channel === "master"}
-            />
             <VersionWarning warning={e.warning} lang={lang} />
             <span className="muted mono">{e.tag}</span>
             {e.channel === "master" && (

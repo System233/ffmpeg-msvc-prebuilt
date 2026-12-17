@@ -74,6 +74,14 @@ export function VersionPicker({
               <span className="version-trigger-label">
                 {selected ? display(selected) : label}
               </span>
+              {selected && (
+                <VersionLabels
+                  lang={lang}
+                  lts={selected.lts}
+                  latest={selected.tag === latestTag}
+                  snapshot={selected.channel === "master"}
+                />
+              )}
               <span className="version-trigger-tail">
                 {!!selected?.warning.length && (
                   <span className="version-warning-space" aria-hidden="true" />
@@ -82,14 +90,6 @@ export function VersionPicker({
               </span>
             </Combobox.Trigger>
           </OptionTooltip>
-          {selected && (
-            <VersionLabels
-              lang={lang}
-              lts={selected.lts}
-              latest={selected.tag === latestTag}
-              snapshot={selected.channel === "master"}
-            />
-          )}
           <VersionWarning warning={selected?.warning} lang={lang} />
         </div>
         <Combobox.Portal>
@@ -149,7 +149,6 @@ export function VersionPicker({
                                   lts={o.lts}
                                   latest={o.tag === latestTag}
                                   snapshot={o.channel === "master"}
-                                  inOption
                                 />
                               </span>
                               <time

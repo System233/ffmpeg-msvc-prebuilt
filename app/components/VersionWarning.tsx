@@ -128,7 +128,7 @@ export function VersionWarningNotice({
         !popup.contains(e.target as Node) &&
         !(
           e.target instanceof Element &&
-          e.target.closest("[data-version-notice]")
+          e.target.closest('[data-version-notice="warning"]')
         )
       )
         closeNotice();
@@ -201,27 +201,8 @@ export function VersionWarningNotice({
   );
 }
 
-function NoticeTrigger({
-  note,
-  lang,
-  inOption = false,
-}: {
-  note?: readonly Notice[];
-  lang: Language;
-  inOption?: boolean;
-}) {
-  const warning = !!note;
-  const id = noticeId(note);
-  const label = warning
-    ? t(lang, "versionWarning.viewWarning")
-    : t(lang, "versionWarning.ltsLongtermSupport");
-  const content = warning ? (
-    <CircleAlert size={16} aria-hidden="true" />
-  ) : (
-    "LTS"
-  );
-  const className = warning ? "version-warning" : "version-badge";
-  const hover = {
+function noticeHover(id: string) {
+  return {
     onPointerEnter: (event: React.PointerEvent<HTMLElement>) => {
       if (event.pointerType === "mouse") openNotice(event.currentTarget, id);
     },
@@ -229,14 +210,27 @@ function NoticeTrigger({
       if (event.pointerType === "mouse") scheduleDismiss(event.currentTarget);
     },
   };
+}
+
+function NoticeTrigger({
+  note,
+  lang,
+  inOption = false,
+}: {
+  note: readonly Notice[];
+  lang: Language;
+  inOption?: boolean;
+}) {
+  const id = noticeId(note);
+  const content = <CircleAlert size={16} aria-hidden="true" />;
   if (inOption)
     return (
       <span
-        className={className}
-        data-version-notice={warning ? "warning" : "lts"}
-        {...hover}
+        className="version-warning"
+        data-version-notice="warning"
+        {...noticeHover(id)}
         role="img"
-        aria-label={warning ? noticeText(note!, lang) : ltsText(lang)}
+        aria-label={noticeText(note, lang)}
         onMouseUp={(e) => e.stopPropagation()}
         onClick={(e) => {
           e.preventDefault();
@@ -250,10 +244,10 @@ function NoticeTrigger({
   return (
     <button
       type="button"
-      className={className}
-      data-version-notice={warning ? "warning" : "lts"}
-      {...hover}
-      aria-label={label}
+      className="version-warning"
+      data-version-notice="warning"
+      {...noticeHover(id)}
+      aria-label={t(lang, "versionWarning.viewWarning")}
       aria-controls={id}
       popoverTarget={id}
       onClick={(e) => {
@@ -267,14 +261,18 @@ function NoticeTrigger({
   );
 }
 
-export function LtsBadge({
-  lang,
-  inOption = false,
-}: {
-  lang: Language;
-  inOption?: boolean;
-}) {
-  return <NoticeTrigger lang={lang} inOption={inOption} />;
+function LtsBadge({ lang }: { lang: Language }) {
+  return (
+    <span
+      className="version-badge"
+      data-version-notice="lts"
+      role="img"
+      aria-label={ltsText(lang)}
+      {...noticeHover(noticeId())}
+    >
+      LTS
+    </span>
+  );
 }
 
 export function VersionWarning({
@@ -296,18 +294,16 @@ export function VersionLabels({
   lts = false,
   latest = false,
   snapshot = false,
-  inOption = false,
 }: {
   lang: Language;
   lts?: boolean;
   latest?: boolean;
   snapshot?: boolean;
-  inOption?: boolean;
 }) {
   if (!lts && !latest && !snapshot) return null;
   return (
     <span className="version-labels">
-      {lts && <LtsBadge lang={lang} inOption={inOption} />}
+      {lts && <LtsBadge lang={lang} />}
       {latest && (
         <span className="version-latest">
           {t(lang, "versionPicker.latest")}

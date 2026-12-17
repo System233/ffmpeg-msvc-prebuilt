@@ -2118,14 +2118,8 @@ input[type="search"] {
   border: 1px solid var(--line);
   border-radius: 8px;
 }
-.version-trigger-wrap > .version-labels {
-  grid-area: 1 / 2 / 2 / 3;
-  align-self: center;
-  z-index: 1;
-  pointer-events: none;
-}
-.version-trigger-wrap > .version-labels .version-badge {
-  pointer-events: auto;
+.version-trigger > .version-labels {
+  grid-column: 2;
 }
 .version-trigger-wrap > .version-warning {
   position: absolute;
@@ -2133,15 +2127,18 @@ input[type="search"] {
   top: 50%;
   transform: translateY(-50%);
 }
-[data-version-notice="lts"] {
-  cursor: pointer;
-  flex: none;
-}
 [data-version-notice="lts"]:hover {
   background: color-mix(in srgb, var(--link) 18%, transparent);
 }
 .release-row {
   position: relative;
+}
+.release-row-target {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: inherit;
+  min-width: 0;
 }
 .release-row-target::after {
   content: "";

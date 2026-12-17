@@ -1486,7 +1486,7 @@ test("major entries lead directly to concrete version pages with related version
   expect(await sitemap.text()).not.toContain("/releases/9.x/");
 });
 
-test("version badges share adaptive positioning and do not change selection", async ({
+test("version badges share adaptive positioning and activate their parent controls", async ({
   page,
 }) => {
   for (const lang of ["en", "zh"]) {
@@ -1534,13 +1534,10 @@ test("version badges share adaptive positioning and do not change selection", as
       expect(bounds!.y).toBeGreaterThanOrEqual(11);
       expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(629);
       await badge.click();
-      await expect(tip).toBeVisible();
-      await expect(page).toHaveURL(url);
-      await expect(page.locator(".version-popup")).not.toBeVisible();
-      await page.keyboard.press("Escape");
       await expect(tip).not.toBeVisible();
-      await page.locator(".version-trigger").click();
+      await expect(page).toHaveURL(url);
       const popup = page.locator(".version-popup");
+      await expect(popup).toBeVisible();
       const optionBadge = popup
         .locator(".version-option .version-badge")
         .first();
@@ -1580,21 +1577,28 @@ test("version badges share adaptive positioning and do not change selection", as
       expect(
         optionBadgeBox!.x - (optionTitle!.x + optionTitle!.width),
       ).toBeLessThanOrEqual(5);
-      await optionBadge.click();
+      const otherOption = popup
+        .locator(".version-option:not([data-selected])")
+        .filter({ has: page.locator(".version-badge") })
+        .first();
+      const otherTag = await otherOption.getAttribute("data-tag");
+      const otherBadge = otherOption.locator(".version-badge");
+      await otherBadge.hover();
       await expect(tip).toBeVisible();
-      await expect(popup).toBeVisible();
-      await expect(page).toHaveURL(url);
-      await page.keyboard.press("Escape");
-      await expect(tip).not.toBeVisible();
-      await page.keyboard.press("Escape");
+      await otherBadge.click();
       await expect(popup).not.toBeVisible();
+      await expect(page).toHaveURL(
+        (url) => url.searchParams.get("version") === otherTag,
+      );
+      await expect(tip).not.toBeVisible();
       await page.goto("./" + (lang === "zh" ? "zh/" : "") + "releases/");
       const rowBadge = page.locator(".release-row .version-badge").first();
-      const listUrl = page.url();
-      await rowBadge.click();
+      const rowLink = rowBadge.locator("xpath=ancestor::a");
+      const destination = await rowLink.getAttribute("href");
+      await rowBadge.hover();
       await expect(tip).toBeVisible();
-      await expect(page).toHaveURL(listUrl);
-      await page.locator("h1").hover();
+      await rowBadge.click();
+      await expect(page).toHaveURL(new URL(destination!, page.url()).href);
       await expect(tip).not.toBeVisible();
     }
   }
