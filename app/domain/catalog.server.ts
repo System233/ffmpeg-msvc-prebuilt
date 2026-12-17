@@ -48,6 +48,7 @@ function summary(e: Entry): Summary {
   return {
     tag: e.tag,
     date: e.date,
+    expires_at: e.expires_at,
     upstream: e.upstream,
     channel: e.channel,
     lts: e.lts,
@@ -63,6 +64,7 @@ export function searchOptions(): VersionOption[] {
   return allEntries().map((e) => ({
     tag: e.tag,
     date: e.date,
+    expires_at: e.expires_at,
     upstream: e.upstream,
     channel: e.channel,
     lts: e.lts,

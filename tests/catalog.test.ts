@@ -1,4 +1,5 @@
 import { createElement } from "react";
+import { Retention, retentionLabel } from "../app/components/Retention";
 import { renderToStaticMarkup } from "react-dom/server";
 import { NoticeContent, noticeText } from "../app/components/VariantNotice";
 import { packageNote } from "../app/lib/asset-copy";
@@ -28,6 +29,27 @@ import {
 } from "../app/domain/catalog.server";
 describe("catalog domain", () => {
   const entries = allEntries();
+  it("displays the recorded snapshot expiry without calculating retention", () => {
+    const expires = "2027-01-09T17:36:16Z";
+    expect(retentionLabel("en", expires)).toBe(
+      "Scheduled deletion: 2027-01-09 17:36:16 UTC",
+    );
+    expect(retentionLabel("zh")).toBe("永久保留");
+    expect(retentionLabel("en")).toBe("Permanently retained");
+    const html = renderToStaticMarkup(
+      createElement(Retention, {
+        lang: "en",
+        expires,
+      }),
+    );
+    expect(html).toContain("Git tag is preserved");
+    const summaries = catalogSummary().master.flatMap((x) => x.records);
+    for (const row of summaries) {
+      expect(row.expires_at).toBe(
+        entries.find((e) => e.tag === row.tag)?.expires_at,
+      );
+    }
+  });
   it("distinguishes historical standalone Develop from Debug add-on", () => {
     const binary = {
       file: "binary.zip",

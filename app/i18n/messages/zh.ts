@@ -1,5 +1,10 @@
 import type { MessageKey } from "./en";
 const messages = {
+  "retention.permanent": "永久保留",
+  "retention.expires": "计划删除：{date} UTC",
+  "retention.policy":
+    "快照留存期限在发布时根据构建日期确定：每个自然季度的首个快照永久保留，否则每月首个快照保留 365 天，每个 ISO 自然周首个快照保留 30 天，其余保留 7 天。每日清理任务删除到期 Release 及其下载文件，保留 Git Tag。",
+  "retention.detail": "到期后自动删除 Release 及其下载文件，Git Tag 继续保留。",
   "integration.registryPreview":
     "本地注册表预览；对应修订需在注册表分支发布后才能远程安装。",
   "integration.title": "开发集成",

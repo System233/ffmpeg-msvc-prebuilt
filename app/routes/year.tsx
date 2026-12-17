@@ -13,6 +13,7 @@ export function loader({ params }: LoaderFunctionArgs) {
     records: data.map((e) => ({
       tag: e.tag,
       date: e.date,
+      expires_at: e.expires_at,
       upstream: e.upstream,
       channel: e.channel,
       warning: buildNotices(e),

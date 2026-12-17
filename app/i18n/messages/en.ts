@@ -1,4 +1,10 @@
 const messages = {
+  "retention.permanent": "Permanently retained",
+  "retention.expires": "Scheduled deletion: {date} UTC",
+  "retention.policy":
+    "Snapshot retention is fixed at publication, using the build date: the first snapshot of each calendar quarter is permanent, otherwise the first of each month is retained for 365 days, the first of each ISO week for 30 days, and all others for 7 days. Daily cleanup removes expired releases and downloadable assets, but preserves Git tags.",
+  "retention.detail":
+    "The release and its downloadable assets are removed after expiration. The Git tag is preserved.",
   "integration.registryPreview":
     "Local registry preview; the referenced revisions require publishing the registry branch.",
   "integration.title": "Developer integration",

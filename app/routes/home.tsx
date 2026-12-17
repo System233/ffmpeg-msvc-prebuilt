@@ -4,6 +4,7 @@ import type {
   ShouldRevalidateFunctionArgs,
 } from "react-router";
 import { VersionPicker } from "../components/VersionPicker";
+import { Retention } from "../components/Retention";
 import { HomeFAQ } from "../components/HomeFAQ";
 import { useHydrated } from "../lib/hydration";
 import { useEffect, useState } from "react";
@@ -222,6 +223,7 @@ export default function Home() {
                 onChange={(v) => change("license", v)}
               />
             </div>
+            <Retention lang={lang} expires={option.expires_at} />
             <div className="quick-result" aria-live="polite">
               {!available ? (
                 <div className="unavailable-box">

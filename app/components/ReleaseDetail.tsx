@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Retention, retentionLabel } from "./Retention";
 import {
   PackageIntegration,
   type IntegrationSelection,
@@ -136,6 +137,7 @@ export function ReleaseDetail({
             GitHub Release ↗
           </a>
         </div>
+        <Retention lang={lang} expires={entry.expires_at} />
         <VariantNotice note={buildNotices(entry)} lang={lang} />
         <div className="mobile-architecture">
           <Segments
@@ -290,6 +292,7 @@ export function EntryLinks({
   entries: {
     tag: string;
     date: string;
+    expires_at?: string;
     upstream: string;
     warning?: readonly Notice[];
     lts?: boolean;
@@ -323,6 +326,11 @@ export function EntryLinks({
             />
             <VersionWarning warning={e.warning} lang={lang} />
             <span className="muted mono">{e.tag}</span>
+            {e.channel === "master" && (
+              <span className="muted">
+                {retentionLabel(lang, e.expires_at)}
+              </span>
+            )}
           </div>
           <time>{e.date}</time>
           <span aria-hidden>{e.kind === "version" ? "→" : "↗"}</span>

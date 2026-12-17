@@ -13,7 +13,7 @@ export type Entry = Release & {
 };
 export type Summary = Pick<
   Entry,
-  "tag" | "date" | "upstream" | "channel" | "lts"
+  "tag" | "date" | "upstream" | "channel" | "lts" | "expires_at"
 > & {
   warning: Notice[];
   variants: { key: string; develop: boolean; debug: boolean }[];
@@ -109,6 +109,7 @@ export function selectVariant(
 export type VersionOption = {
   tag: string;
   date: string;
+  expires_at?: Release["expires_at"];
   warning: Notice[];
   upstream: string;
   channel: Entry["channel"];

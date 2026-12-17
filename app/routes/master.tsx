@@ -24,6 +24,7 @@ export default function Master() {
       <div className="page-head">
         <h1>{t(lang, "nav.snapshots")}</h1>
         <p>{t(lang, "master.description")}</p>
+        <p>{t(lang, "retention.policy")}</p>
       </div>
       {data.map((y, i) => (
         <section key={y.year} className="master-year">
