@@ -128,7 +128,7 @@ class DistributionScripts(unittest.TestCase):
                 upload_release("example/ffmpeg", release, Path("out"), "notes", True)
             run.assert_not_called()
 
-    def test_publication_revision_uses_only_registered_releases(self):
+    def test_publication_revision_preserves_snapshot_tags(self):
         import os
         import subprocess
         from release import publication_tag
@@ -165,6 +165,12 @@ class DistributionScripts(unittest.TestCase):
                 next_record = publication_tag(entry, variants, "2026-12-07", "example/ffmpeg", data)
                 self.assertEqual(next_record["tag"], "ffmpeg-9.1-261207R2")
                 self.assertEqual(git("rev-parse", "refs/tags/" + record["tag"] + "^{commit}"), commit)
+                snapshot = {"version": "master", "pin": {"version": "9.2-dev", "ref": commit}}
+                for tag in ("ffmpeg-master-261207", "ffmpeg-master-261207R2"):
+                    git("tag", tag, commit)
+                    git("push", "origin", "refs/tags/" + tag)
+                self.assertEqual(publication_tag(snapshot, {}, "2026-12-07", "example/ffmpeg", data)["tag"],
+                                 "ffmpeg-master-261207R3")
             finally:
                 os.chdir(previous)
 
@@ -239,7 +245,10 @@ class DistributionScripts(unittest.TestCase):
                 for asset in remote["assets"]:
                     self.assertEqual(notes.count("(" + asset["browser_download_url"] + ")"), 1)
                 self.assertIn("https://github.com/ffmpeg/ffmpeg/tree/n9.1", notes)
-                self.assertEqual(len(json.loads((data / "releases/9.1.json").read_text())["releases"][0]["variants"]), 16)
+                record = json.loads((data / "releases/9.1.json").read_text())["releases"][0]
+                self.assertEqual(len(record["variants"]), 16)
+                self.assertNotIn("expires_at", record)
+                self.assertIn("retained permanently", notes)
                 before = list(calls)
                 with self.assertRaisesRegex(ValueError, "Release already exists"):
                     release.upload_release(repo, json.loads((data / "releases/9.1.json").read_text())["releases"][0], output, notes, True)
@@ -362,7 +371,8 @@ class DistributionScripts(unittest.TestCase):
                     variants[slot] = {kind: {"url": "https://example.invalid/" + name}
                                       for kind, name in asset_names("master", slot, "2026-12-01").items()}
         release = {"tag": "ffmpeg-master-261207R2", "date": "2026-12-07",
-                   "version": "9.2-dev-1", "commit": pin, "variants": variants}
+                   "version": "9.2-dev-1", "commit": pin, "variants": variants,
+                   "expires_at": "2027-01-06T09:00:00Z"}
         with patch.dict("os.environ", {"GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}):
             notes = release_notes(release, {"repository": "ffmpeg/ffmpeg", "ref": pin}, "example/ffmpeg")
         self.assertEqual(release_title(release), "FFmpeg Master (MSVC Prebuilt) — 2026-12-07 R2")
@@ -371,6 +381,9 @@ class DistributionScripts(unittest.TestCase):
         self.assertIn(variants["x64-windows-shared-lgpl"]["debug"]["url"], notes)
         self.assertEqual(notes.count("[Binary]("), 16)
         self.assertEqual(notes.count("[Debug]("), 8)
+
+        self.assertIn("2027-01-06T09:00:00Z", notes)
+        self.assertIn("Git tag will be preserved", notes)
 
     def test_release_rejects_incomplete_or_corrupt_assets(self):
         with tempfile.TemporaryDirectory() as tmp:

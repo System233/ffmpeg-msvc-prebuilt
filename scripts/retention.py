@@ -1,42 +1,27 @@
-"""Retain recent Master snapshots, then weekly, monthly and quarterly snapshots."""
+"""Remove Master snapshots after their fixed publication-time expiry."""
 import argparse
 import json
 import os
 import re
 import subprocess
-from datetime import date, timezone, datetime
+from datetime import timezone, datetime
 from pathlib import Path
 
 from release import push_data, release_by_tag
 
 
-def keep(releases, today):
-    retained = {}
-    for item in releases:
-        day = date.fromisoformat(item["date"])
-        age = (today - day).days
-        tag = item["tag"]
-        revision = re.search(r"(?:R|-r)(\d+)$", tag)
-        order = (day, int(revision[1]) if revision else 1, tag)
-        if age < 7:
-            bucket = ("recent", tag)
-        elif age < 30:
-            bucket = ("week", day.isocalendar()[:2])
-        elif age < 365:
-            bucket = ("month", day.year, day.month)
-        else:
-            bucket = ("quarter", day.year, (day.month - 1) // 3)
-        retained[bucket] = max(order, retained.get(bucket, order))
-    return {order[2] for order in retained.values()}
+def expired(release, now):
+    expires = release.get("expires_at")
+    return expires is not None and datetime.fromisoformat(expires) <= now
 
 
-def prune(data, today, apply=False):
+def prune(data, now, apply=False):
     paths = sorted((data / "master").glob("*.json"))
     shards = {path: json.loads(path.read_text(encoding="utf-8")) for path in paths}
     releases = [r for shard in shards.values() for r in shard["releases"]]
-    remove = {r["tag"] for r in releases} - keep(releases, today)
+    remove = {r["tag"] for r in releases if expired(r, now)}
     print("Expired Master snapshots:", sorted(remove))
-    if not apply:
+    if not apply or not remove:
         return remove
     repo = os.environ["GITHUB_REPOSITORY"]
     # Preflight every candidate before deleting any Release. Preserve Git tags.
@@ -78,4 +63,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.apply and os.environ.get("GITHUB_REF") != "refs/heads/main":
         parser.error("Retention writes require main")
-    prune(args.data, datetime.now(timezone.utc).date(), args.apply)
+    prune(args.data, datetime.now(timezone.utc), args.apply)

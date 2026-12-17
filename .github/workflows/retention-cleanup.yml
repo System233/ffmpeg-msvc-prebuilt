@@ -7,7 +7,7 @@ concurrency:
 
 on:
   schedule:
-    - cron: '0 0 * * 0'   # Sunday midnight UTC
+    - cron: '0 0 * * *'   # Daily midnight UTC
   workflow_dispatch:
 
 env:

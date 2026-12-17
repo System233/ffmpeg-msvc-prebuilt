@@ -5,7 +5,7 @@ import os
 import re
 import shutil
 import subprocess
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from package import asset_names, file_hash
@@ -155,9 +155,38 @@ def release_title(release):
     return f"{name} (MSVC Prebuilt) — {release['date']}" + (f" {revision[0]}" if revision else "")
 
 
+def retention_fields(version, day, now, previous):
+    """Choose a snapshot's lifetime once, at publication (UTC)."""
+    if version != "master":
+        return {}
+    day = date.fromisoformat(day)
+    def quarter(d):
+        return d.year, (d.month - 1) // 3
+    days = [date.fromisoformat(r["date"]) for r in previous]
+    if not any(quarter(d) == quarter(day) for d in days):
+        return {}
+    elif not any((d.year, d.month) == (day.year, day.month) for d in days):
+        lifetime = 365
+    elif not any(d.isocalendar()[:2] == day.isocalendar()[:2] for d in days):
+        lifetime = 30
+    else:
+        lifetime = 7
+    expires = now.astimezone(timezone.utc).replace(microsecond=0) + timedelta(days=lifetime)
+    return {"expires_at": expires.isoformat().replace("+00:00", "Z")}
+
+
+def retention_notes(release):
+    expires = release.get("expires_at")
+    if expires is None:
+        return "This release is retained permanently and is not subject to automatic cleanup."
+    return (f"This snapshot is scheduled for automatic deletion after **{expires}** (UTC). "
+            "The Release and its downloadable assets will be removed; the Git tag will be preserved.")
+
+
 def release_notes(release, source, repository, *, build_run=None):
     variants = release["variants"]
     lines = ["Prebuilt FFmpeg binaries for Windows, built with MSVC and vcpkg.",
+             "", "## Retention", "", retention_notes(release),
              "", "## Downloads", "",
              "| Architecture | Shared LGPL | Shared GPL | Static LGPL | Static GPL |",
              "| --- | --- | --- | --- | --- |"]
@@ -226,6 +255,10 @@ def release_record(plan, variants, day, tag, repository):
 def publication_tag(plan, variants, day, repository, data):
     base = f"ffmpeg-{plan['version']}-{day[2:].replace('-', '')}"
     tags = {release["tag"] for release in published(data, plan["version"])}
+    if plan["version"] == "master":
+        # Expired Releases are removed from Data, but their Git tags remain.
+        refs = git("ls-remote", "--tags", "--refs", "origin", f"refs/tags/{base}", f"refs/tags/{base}R*")
+        tags.update(line.split()[1].removeprefix("refs/tags/") for line in refs.splitlines())
     revision = 1
     while True:
         tag = base if revision == 1 else base + "R" + str(revision)
@@ -242,6 +275,8 @@ def publish(plan, artifacts, day, data, output, *, commit=None, build=None, buil
     if git("rev-parse", "HEAD") != commit:
         raise ValueError("Publication checkout differs from build checkout")
     release = publication_tag(plan, variants, day, repository, data)
+    release.update(retention_fields(version, day, datetime.now(timezone.utc),
+                                    published(data, version) if version == "master" else []))
     tag = release["tag"]
     notes = release_notes(release, plan["source"], repository, build_run=build_run)
     index = json.loads((data / "index.json").read_text(encoding="utf-8"))

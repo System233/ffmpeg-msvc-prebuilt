@@ -292,6 +292,12 @@
           "additionalProperties": {
             "$ref": "#/$defs/variant"
           }
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$",
+          "description": "Fixed earliest automatic deletion time in UTC; omission means no automatic cleanup."
         }
       }
     }
