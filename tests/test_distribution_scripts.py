@@ -10,10 +10,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from license import compatible, collect as collect_licenses, sha
 from package import archive, asset_names, file_hash, payload
 from plan import plan
-from release import collect, register
+from release import collect, register, release_title
 
 
 class DistributionScripts(unittest.TestCase):
+    def test_release_title(self):
+        for tag, metadata, expected in (
+            ("ffmpeg-9.1-261207", {}, "FFmpeg 9.1 - 2026-12-07"),
+            ("ffmpeg-8.1.3-261207R2", {}, "FFmpeg 8.1.3 - 2026-12-07 R2"),
+            ("ffmpeg-master-261207", {"version": "9.2-dev-2710-g8f210b5"},
+             "FFmpeg 9.2-dev-2710-g8f210b5 - 2026-12-07"),
+            ("ffmpeg-master-261207R2", {"version": "9.2-dev-2710-g8f210b5"},
+             "FFmpeg 9.2-dev-2710-g8f210b5 - 2026-12-07 R2"),
+        ):
+            with self.subTest(tag=tag):
+                title = release_title({"tag": tag, "date": "2026-12-07", **metadata})
+                self.assertEqual(title, expected)
+                self.assertTrue(title.isascii())
+
     def test_spdx_policy(self):
         self.assertTrue(compatible("MIT AND (GPL-2.0-only OR BSD-2-Clause)", "LGPL-2.1-or-later"))
         self.assertFalse(compatible("MIT AND GPL-2.0-only", "LGPL-2.1-or-later"))
@@ -235,7 +249,7 @@ class DistributionScripts(unittest.TestCase):
                 release.publish(entry, artifacts, day, data, output)
                 self.assertFalse(remote["draft"])
                 self.assertEqual(len(remote["assets"]), 24)
-                self.assertEqual(remote["name"], "FFmpeg 9.1 (MSVC Prebuilt) — 2026-12-07")
+                self.assertEqual(remote["name"], "FFmpeg 9.1 - 2026-12-07")
                 notes = remote["body"]
                 rows = [line for line in notes.splitlines() if line.startswith("|")]
                 self.assertEqual(rows[0], "| Architecture | Shared LGPL | Shared GPL | Static LGPL | Static GPL |")
@@ -361,7 +375,7 @@ class DistributionScripts(unittest.TestCase):
 
     def test_master_release_notes_use_pinned_source_and_reused_urls(self):
         from unittest.mock import patch
-        from release import release_notes, release_title
+        from release import release_notes
         pin = "a" * 40
         variants = {}
         for arch in ("x64", "arm64", "x86", "arm"):
@@ -375,7 +389,7 @@ class DistributionScripts(unittest.TestCase):
                    "expires_at": "2027-01-06T09:00:00Z"}
         with patch.dict("os.environ", {"GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}):
             notes = release_notes(release, {"repository": "ffmpeg/ffmpeg", "ref": pin}, "example/ffmpeg")
-        self.assertEqual(release_title(release), "FFmpeg Master (MSVC Prebuilt) — 2026-12-07 R2")
+        self.assertEqual(release_title(release), "FFmpeg 9.2-dev-1 - 2026-12-07 R2")
         self.assertIn(f"https://github.com/ffmpeg/ffmpeg/commit/{pin}", notes)
         self.assertIn("https://github.com/example/ffmpeg/actions/runs/123", notes)
         self.assertIn(variants["x64-windows-shared-lgpl"]["debug"]["url"], notes)

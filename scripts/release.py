@@ -150,9 +150,9 @@ def verify_remote(repository, release):
 
 
 def release_title(release):
-    name = "FFmpeg Master" if "version" in release else f"FFmpeg {release['tag'].split('-')[1]}"
+    version = release.get("version") or release["tag"].split("-")[1]
     revision = re.search(r"R\d+$", release["tag"])
-    return f"{name} (MSVC Prebuilt) — {release['date']}" + (f" {revision[0]}" if revision else "")
+    return f"FFmpeg {version} - {release['date']}" + (f" {revision[0]}" if revision else "")
 
 
 def retention_fields(version, day, now, previous):
