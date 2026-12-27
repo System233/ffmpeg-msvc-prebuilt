@@ -9,7 +9,7 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-from generate import generate, recipe, versions
+from generate import ROOT, generate, recipe, versions
 from plan import automatic_master_pin
 
 
@@ -21,6 +21,46 @@ def source_entry(version):
         "ref": pin["ref"] if pin else source["ref"].replace("${VERSION}", version),
         "sha512": pin["sha512"] if pin else source["sha512"],
     }}
+
+
+def patch_inputs(version, directory):
+    config = recipe(version, directory)
+    source = config["source"]
+    return (source["repo"], source["ref"].replace("${VERSION}", version),
+            source.get("sha512")), config.get("patches", [])
+
+
+def changed_versions(base, head):
+    revisions = subprocess.check_output(["git", "rev-parse", head, "HEAD"],
+                                        cwd=ROOT, text=True).splitlines()
+    if revisions[0] != revisions[1]:
+        raise ValueError("Check Patches requires the head revision to be checked out")
+    if base == "0" * 40:
+        return [*versions(), "master"]
+    changes = set(subprocess.check_output(
+        ["git", "diff", "--name-only", "--no-renames", "-z", base, head, "--",
+         "ffmpeg", "patches", "scripts/generate.py", "scripts/check_patches.py"],
+        cwd=ROOT).decode("utf-8").split("\0")) - {""}
+    if not changes:
+        return []
+    names = [*versions(), "master"]
+    if changes & {"scripts/generate.py", "scripts/check_patches.py"}:
+        return names
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        archive = root / "recipes.tar"
+        subprocess.run(["git", "archive", "--format=tar", "-o", str(archive), base, "--", "ffmpeg"],
+                       cwd=ROOT, check=True)
+        with tarfile.open(archive) as stream:
+            stream.extractall(root, filter="data")
+        affected = []
+        for name in names:
+            current = patch_inputs(name, ROOT / "ffmpeg")
+            if (any(f"patches/{patch}" in changes for patch in current[1])
+                    or not (root / "ffmpeg" / f"{name}.yaml").is_file()
+                    or current != patch_inputs(name, root / "ffmpeg")):
+                affected.append(name)
+        return affected
 
 
 def check(entry, failures):
@@ -67,13 +107,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("versions", nargs="*")
     parser.add_argument("--plan", type=Path)
+    parser.add_argument("--changed", nargs=2, metavar=("BASE", "HEAD"))
     parser.add_argument("--failures", type=Path, required=True)
     args = parser.parse_args()
-    if bool(args.versions) == bool(args.plan):
-        parser.error("Specify versions or --plan")
-    names = [*versions(), "master"] if args.versions == ["all"] else args.versions
-    if not set(names) <= set(versions()) | {"master"}:
-        parser.error("Unknown source-backed version")
+    if sum(map(bool, (args.versions, args.plan, args.changed))) != 1:
+        parser.error("Specify versions, --plan or --changed")
+    if args.changed:
+        names = changed_versions(*args.changed)
+        print("Affected versions: " + (", ".join(names) or "none"), flush=True)
+    elif args.versions == ["all"]:
+        names = [*versions(), "master"]
+    else:
+        names = args.versions
+        if names and not set(names) <= set(versions()) | {"master"}:
+            parser.error("Unknown source-backed version")
     entries = json.loads(args.plan.read_text(encoding="utf-8")) if args.plan else (
         source_entry(name) for name in names)
     passed, failed = [], False

@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import tarfile
 import sys
 import tempfile
@@ -66,6 +67,84 @@ class CoreScripts(unittest.TestCase):
                     check_patches.check({**stable, "source": {**source, "sha512": "0" * 128}}, root / "bad-checksum")
                 self.assertFalse((root / "bad-checksum").exists())
 
+    def test_changed_patch_scope_uses_effective_recipes(self):
+        import check_patches
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+            def write(path, content):
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+
+            def commit():
+                git("add", "--all")
+                git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "test")
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q")
+            base_recipe = "source: {repo: ffmpeg/ffmpeg, ref: 'n${VERSION}'}\npatches: [shared.patch, other.patch]\n"
+            write("ffmpeg/base.yaml", base_recipe)
+            write("ffmpeg/8.1.yaml", "source: {sha512: a}\n")
+            write("ffmpeg/8.1.1.yaml", "source: {sha512: b}\npatches: [isolated.patch]\n")
+            write("ffmpeg/9.1.yaml", "source: {sha512: c}\n")
+            write("ffmpeg/master.yaml", "source: {ref: master}\n")
+            for name in ("shared", "other", "isolated", "unused"):
+                write(f"patches/{name}.patch", "initial\n")
+            names = ["8.1", "8.1.1", "9.1"]
+            baseline = commit()
+            with patch.object(check_patches, "ROOT", root), \
+                 patch.object(check_patches, "versions", side_effect=lambda: names) as enumerate_versions, \
+                 patch.object(check_patches, "source_entry", side_effect=lambda name: {"version": name}) as source_entry, \
+                 patch.object(check_patches, "check", return_value=True) as check:
+                write("README.md", "unrelated\n")
+                head = commit()
+                output = root / "outputs"
+                with patch.object(sys, "argv", ["check_patches", "--changed", baseline, head,
+                                                "--failures", str(root / "failures")]), \
+                     patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}):
+                    self.assertEqual(check_patches.main(), 0)
+                self.assertEqual(output.read_text().strip(), "patch_failure=false")
+                enumerate_versions.assert_not_called()
+                source_entry.assert_not_called()
+                check.assert_not_called()
+                output.unlink()
+                write("ffmpeg/base.yaml", base_recipe + "build: {options: changed}\n")
+                write("patches/unused.patch", "unused change\n")
+                previous = commit()
+                self.assertEqual(check_patches.changed_versions(baseline, previous), [])
+                write("patches/shared.patch", "shared change\n")
+                head = commit()
+                expected = ["8.1", "9.1", "master"]
+                self.assertEqual(check_patches.changed_versions(baseline, head), expected)
+                with patch.object(sys, "argv", ["check_patches", "--changed", previous, head,
+                                                "--failures", str(root / "failures")]), \
+                     patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}):
+                    self.assertEqual(check_patches.main(), 0)
+                self.assertEqual([call.args[0] for call in source_entry.call_args_list], expected)
+                self.assertEqual([call.args[0]["version"] for call in check.call_args_list], expected)
+                output.unlink()
+                write("ffmpeg/8.1.yaml", "source: {sha512: a}\npatches: [other.patch, shared.patch]\n")
+                previous, head = head, commit()
+                self.assertEqual(check_patches.changed_versions(previous, head), ["8.1"])
+                write("ffmpeg/8.1.1.yaml", "source: {sha512: d}\npatches: [isolated.patch]\n")
+                write("ffmpeg/9.1.1.yaml", "source: {sha512: e}\n")
+                names.append("9.1.1")
+                previous, head = head, commit()
+                self.assertEqual(check_patches.changed_versions(previous, head), ["8.1.1", "9.1.1"])
+                (root / "patches/isolated.patch").unlink()
+                previous, head = head, commit()
+                self.assertEqual(check_patches.changed_versions(previous, head), ["8.1.1"])
+                write("scripts/generate.py", "changed\n")
+                previous, head = head, commit()
+                self.assertEqual(check_patches.changed_versions(previous, head), [*names, "master"])
+                write("scripts/check_patches.py", "changed\n")
+                previous, head = head, commit()
+                self.assertEqual(check_patches.changed_versions(previous, head), [*names, "master"])
+
     def test_workflow_push_only_validates_and_build_all_is_manual(self):
         import yaml
         workflows = ROOT / ".github/workflows"
@@ -75,7 +154,15 @@ class CoreScripts(unittest.TestCase):
         self.assertEqual(set(push[True]), {"push"})
         steps = push["jobs"]["check"]["steps"]
         self.assertFalse(any("setup-vcpkg" in step.get("uses", "") for step in steps))
-        self.assertTrue(any("scripts/check_patches.py all" in step.get("run", "") for step in steps))
+        self.assertEqual(steps[0]["with"]["fetch-depth"], 0)
+        check = next(s for s in steps if s.get("name") == "Check Patches")
+        self.assertEqual(check["env"]["BASE"], "${{ github.event.before }}")
+        self.assertIn('scripts/check_patches.py --changed "$BASE" "$GITHUB_SHA"', check["run"])
+        validate = yaml.safe_load((workflows / "validate.yml").read_text())["jobs"]["validate"]["steps"]
+        self.assertEqual(validate[0]["with"]["fetch-depth"], 0)
+        check = next(s for s in validate if s.get("name") == "Check Patches")
+        self.assertEqual(check["env"]["BASE"], "${{ github.event.pull_request.base.sha }}")
+        self.assertIn('scripts/check_patches.py --changed "$env:BASE" "$env:GITHUB_SHA"', check["run"])
         build = yaml.safe_load((workflows / "build-release.yml").read_text())["jobs"]
         steps = build["plan"]["steps"]
         ids = [step.get("id") for step in steps]
